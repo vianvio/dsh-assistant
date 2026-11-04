@@ -373,6 +373,40 @@ test('领域层不产出用户可见文案（依赖方向是"文案依赖领域"
 
 /* ---------------------------------------------------------- 完成通知 */
 
+test('完成通知：正在查看的会话完成时不发通知，也不进入补发账本', () => {
+  const reducer = new PetReducer()
+  const current = session('viewed')
+  reducer.handle(current, { type: 'turn/start', seq: 1 })
+  const messages = reducer.handle(current,
+    { type: 'turn/end', seq: 2, data: { reason: { kind: 'completed' } } },
+    { viewedSessionId: 'viewed' })
+  assert.equal(messages.some((message) => message.kind === 'notice'), false)
+  assert.deepEqual(reducer.pendingNotices(), [])
+  assert.equal(reducer.snapshot().some((message) => message.kind === 'notice'), false,
+    '换 helper 时也不能补出已经被查看的完成提醒')
+  assert.deepEqual(statesOf(messages), [PetState.SUCCESS], '任务状态正常更新')
+  assert.ok(messages.some((message) => message.kind === 'pulse' && message.state === PetState.SUCCESS))
+})
+
+test('完成通知：只抑制正在查看会话的成功提醒，后台完成、出错和等待仍然通知', () => {
+  for (const { id, reason, expected } of [
+    { id: 'background', reason: 'completed', expected: PetState.SUCCESS },
+    { id: 'viewed', reason: 'failed', expected: PetState.ERROR },
+    { id: 'viewed', reason: 'blocked', expected: PetState.WAITING },
+  ]) {
+    const reducer = new PetReducer()
+    const current = session(id)
+    reducer.handle(current, { type: 'turn/start', seq: 1 })
+    const messages = reducer.handle(current,
+      { type: 'turn/end', seq: 2, data: { reason: { kind: reason } } },
+      { viewedSessionId: 'viewed' })
+    const notices = messages.filter((message) => message.kind === 'notice')
+    assert.equal(notices.length, 1, `${id} / ${reason} 仍应通知`)
+    assert.equal(notices[0].state, expected)
+    assert.equal(notices[0].sessionId, id)
+  }
+})
+
 test('完成通知：并行时也要发，且只在被查看后清除', () => {
   const reducer = new PetReducer()
   const sessionA = { id: 'session-a', cwd: '/tmp/project-a', title: '项目A' }

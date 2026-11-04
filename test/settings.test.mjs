@@ -480,6 +480,13 @@ test('查看上报：客户端说"我在看这个会话"，端点转给宿主清
   assert.equal(JSON.parse(ok.state.body).cleared, 1)
   assert.deepEqual(seen, ['s1'], 'sessionId 要原样传给宿主（大小写/前缀都不能改）')
 
+  // 离开窗口或关闭会话：null 必须原样传给宿主，不能变成字符串。
+  const left = fakeResponse()
+  await handler(fakeRequest({ method: 'POST', url: VIEWED_ENDPOINT, body: { sessionId: null } }), left)
+  assert.equal(left.state.status, 200)
+  assert.deepEqual(JSON.parse(left.state.body), { sessionId: null, cleared: 0 })
+  assert.deepEqual(seen, ['s1', null])
+
   // helper 没起来时宿主句柄是 undefined：不报错，只是没清掉
   const offline = makeHandler(createMemoryScope(defaults), () => undefined)
   const none = fakeResponse()

@@ -204,7 +204,7 @@ export class PetReducer {
   }
 
   /** 消费一条 DSH 会话事件，返回要下发给原生端的消息。 */
-  handle(session, event) {
+  handle(session, event, { viewedSessionId } = {}) {
     const normalized = normalize(event)
     if (!normalized) return []
     const subagent = isSubagent(session)
@@ -243,10 +243,10 @@ export class PetReducer {
       }))
     }
 
-    // 完成通知：**独立于状态气泡**，且不看焦点。
-    // 并行时一旦有别的项目在跑，SUCCESS 立刻被更高优先级抢走，
-    // 用户不切回 DSH 就看不到"某个任务跑完了"。
-    if (outcome.pulse) {
+    // 完成通知独立于宠物主角；用户正在前台查看的会话无需额外提醒。
+    // 其他会话完成以及出错时仍然通知，宠物状态与庆祝动画照常更新。
+    if (outcome.pulse
+      && !(outcome.pulse.state === PetState.SUCCESS && entry.machine.id === viewedSessionId)) {
       const state = outcome.pulse.state
       // 通知第二行：项目 + 当时的任务/阶段（状态机有就带上，没有就只报项目）
       const copy = noticeCopy(state, {

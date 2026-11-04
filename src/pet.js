@@ -40,6 +40,8 @@ export function mountPet({ ctx, settings, eventCtx, logger = console, tuning = {
 
   let process
   let reducer
+  // 客户端当前正在查看的会话；独立于 helper，关闭再开启小助理时仍然有效。
+  let viewedSessionId = null
   /**
    * 会话投影的缓存（「今天干了什么」那一层的扫描账本）。
    *
@@ -381,7 +383,7 @@ export function mountPet({ ctx, settings, eventCtx, logger = console, tuning = {
     if (event?.type === SessionEventKind.COMPACTION_END) void backgroundSummarise(session, event)
     if (!process || !reducer) return
     try {
-      for (const message of reducer.handle(session, event)) process.send(message)
+      for (const message of reducer.handle(session, event, { viewedSessionId })) process.send(message)
     } catch (error) {
       logger.error?.(`dsh-assistant: 处理会话事件失败: ${errorText(error)}`)
     }
@@ -494,10 +496,14 @@ export function mountPet({ ctx, settings, eventCtx, logger = console, tuning = {
     /** 挂着的完成通知（设置面板/测试查看） */
     notices: () => reducer?.pendingNotices() ?? [],
     /**
-     * 客户端上报"用户正在看这个会话" → 清掉它的完成通知。
+     * 客户端上报当前查看的会话：清理已有通知，并抑制后续完成通知。
+     * null 表示已离开 DSH 或没有选中会话。
      * @returns 清掉了几条（0 表示本来就没有挂着的）
      */
-    viewed: (sessionId) => markSeen(sessionId, 'client'),
+    viewed: (sessionId) => {
+      viewedSessionId = sessionId
+      return sessionId === null ? 0 : markSeen(sessionId, 'client')
+    },
 
     /**
      * 客户端取一条待执行命令（长轮询；没命令就等到超时或者下一条命令到达）。

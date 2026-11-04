@@ -4,7 +4,7 @@
  *   GET   <endpoint>          读配置（含 helper 是否在跑、当前主角、并行名单）
  *   PATCH <endpoint>          改配置（只允许 WRITABLE_FIELDS）
  *   POST  <endpoint>/action   触发一次互动（原生动作）或跑一次「今日干了什么」
- *   POST  <endpoint>/viewed   客户端上报"用户正在看哪个会话" → 消掉它的完成通知
+ *   POST  <endpoint>/viewed   上报当前查看的会话（null = 离开），清理并抑制完成通知
  *   GET   <endpoint>/pending  客户端长轮询取宿主命令（如"打开这个会话"）
  *
  * 路由注册成 prefix，所以上面这些路径都进这一个 handler。
@@ -308,7 +308,8 @@ async function handlePending(req, res, petHandle, rejects) {
 }
 
 /**
- * 客户端上报"用户正在看这个会话" → 清掉它挂着的完成通知。
+ * 客户端上报当前查看的会话 → 清理已有通知，并抑制后续完成通知。
+ * sessionId: null 表示已离开窗口或关闭会话，恢复完成提醒。
  *
  * 为什么需要这条：宿主侧只有 `session/created` 能用，而它**每个会话只发一次**
  * （DSH 的 `announce()` 带 announced 标记），刚跑完任务的会话本来就在内存里，
@@ -318,8 +319,10 @@ async function handlePending(req, res, petHandle, rejects) {
 async function handleViewed(req, res, petHandle, rejects) {
   try {
     const body = await readJsonBody(req)
-    const sessionId = String(body.sessionId ?? '')
-    if (!sessionId) throw new Error('viewed 需要 sessionId')
+    const { sessionId } = body
+    if (sessionId !== null && (typeof sessionId !== 'string' || sessionId === '')) {
+      throw new Error('viewed 需要非空 sessionId 或 null')
+    }
     const cleared = petHandle?.()?.viewed?.(sessionId) ?? 0
     jsonResponse(res, 200, { sessionId, cleared })
   } catch (error) {

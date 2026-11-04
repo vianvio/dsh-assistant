@@ -443,7 +443,8 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * 上报"用户正在看哪个会话"，让宿主清掉它的完成通知。
+     * 上报前台正在查看的会话，让宿主清理已有通知并抑制后续完成提醒。
+     * 离开窗口或没有选中会话时上报 null，恢复后台完成提醒。
      *
      * 为什么必须由客户端上报：宿主侧只有 `session/created`（会话**第一次**载入内存
      * 时发一次），而**刚跑完任务的会话本来就在内存里** —— 用户点它不会再有任何事件，
@@ -461,10 +462,11 @@ window.__ModuleLoader__.load({
 
         let reported
         let reportedAt = 0
+        let focused = typeof document === 'undefined' || document.hasFocus?.() !== false
         /** @param {boolean} force 同一个会话也再报一次（回到 DSH 时用） */
         const report = (force = false) => {
-          const id = activeSessionId(list.getSnapshot())
-          if (typeof id !== 'string' || id === '' ) return
+          const visible = typeof document === 'undefined' || document.visibilityState === 'visible'
+          const id = focused && visible ? (activeSessionId(list.getSnapshot()) ?? null) : null
           const now = Date.now()
           if (!force && id === reported) return
           // focus 与 visibilitychange 回到窗口时几乎同时触发，别发两遍
@@ -475,27 +477,43 @@ window.__ModuleLoader__.load({
             method: 'POST',
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({ sessionId: id }),
+            keepalive: true,
           }).catch(() => { /* 端点不可用不影响界面 */ })
         }
 
-        // 任务是在你去别的应用时完成的 → 回到 DSH 也算"已查看"（当前会话没变，
-        // 所以不能只靠列表变更触发）。
-        const onReturn = () => {
-          if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return
+        const onFocus = () => {
+          focused = true
+          report(true)
+        }
+        const onBlur = () => {
+          focused = false
+          report()
+        }
+        const onVisibility = () => {
+          if (typeof document?.hasFocus === 'function') focused = document.hasFocus()
           report(true)
         }
 
         try {
           const dispose = list.subscribe(() => report())
-          if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onReturn)
-          if (typeof window !== 'undefined') window.addEventListener('focus', onReturn)
+          if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibility)
+          if (typeof window !== 'undefined') {
+            window.addEventListener('focus', onFocus)
+            window.addEventListener('blur', onBlur)
+            window.addEventListener('pagehide', onBlur)
+          }
           report()          // 订阅之前可能已经有选中的会话
           // 注意箭头是**两层**：`ctx.effect(cb)` 会立即执行 cb，并把它**返回**的函数
           // 当作回收器。写成 `() => { dispose() }` 会在订阅的同一瞬间就取消订阅。
           ctx.effect?.(() => () => {
             dispose()
-            if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onReturn)
-            if (typeof window !== 'undefined') window.removeEventListener('focus', onReturn)
+            onBlur()
+            if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibility)
+            if (typeof window !== 'undefined') {
+              window.removeEventListener('focus', onFocus)
+              window.removeEventListener('blur', onBlur)
+              window.removeEventListener('pagehide', onBlur)
+            }
           }, 'dsh-assistant: 上报当前会话')
         } catch (cause) {
           console.warn('[dsh-assistant] 订阅当前会话失败（不影响设置页）:', cause)
@@ -527,7 +545,7 @@ window.__ModuleLoader__.load({
         console.error('[dsh-assistant] 设置页槽位注入失败:', cause)
       }
 
-      // ② 会话切换上报（消完成通知）
+      // ② 会话切换与窗口焦点上报（管理完成通知）
       watchActiveSession(ctx)
 
       // ③ 命令通道：接收"打开某个会话"（点宠物上的完成通知时由宿主派发）。

@@ -21,7 +21,7 @@ import { fileURLToPath } from 'node:url'
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 
 /** 按浏览器的方式加载 src/client.js，拿到它的模块导出。 */
-function loadClientModule({ withDom = false } = {}) {
+function loadClientModule({ withDom = false, focused = true, visibilityState = 'visible' } = {}) {
   const source = readFileSync(resolve(root, 'src/client.js'), 'utf8')
   const react = {
     createElement: (type) => ({ type }),
@@ -38,7 +38,9 @@ function loadClientModule({ withDom = false } = {}) {
   }
   const document = withDom
     ? {
-      visibilityState: 'visible',
+      visibilityState,
+      focused,
+      hasFocus() { return this.focused },
       addEventListener: (name, fn) => listeners.set(`doc:${name}`, fn),
       removeEventListener: (name) => listeners.delete(`doc:${name}`),
     }
@@ -53,6 +55,7 @@ function loadClientModule({ withDom = false } = {}) {
     throw new Error(`未预期的依赖: ${id}`)
   })
   module.__listeners = listeners
+  module.__document = document
   return module
 }
 
@@ -144,10 +147,10 @@ test('客户端（0.2）：当前会话由"主视图保留"表达 —— 手动�
     await new Promise((done) => setTimeout(done, 0))
     assert.deepEqual(posted.map(([, body]) => body.sessionId), ['session-a', 'session-b'])
 
-    // 切走的那一瞬间可能"谁都没被保留"：那时不该报，也不该炸
+    // 主视图不再保留任何会话时，清掉正在查看的状态，恢复完成提醒。
     list.push({ ids: [], byId: {} })
     await new Promise((done) => setTimeout(done, 0))
-    assert.deepEqual(posted.map(([, body]) => body.sessionId), ['session-a', 'session-b'])
+    assert.deepEqual(posted.map(([, body]) => body.sessionId), ['session-a', 'session-b', null])
   } finally {
     globalThis.fetch = originalFetch
     harness.stop()
@@ -173,9 +176,9 @@ test('客户端：切换会话会向宿主上报"我在看这个会话"', async 
     list.push({ current: 'session-b' })
     await new Promise((done) => setTimeout(done, 0))
 
-    assert.deepEqual(posted.map(([, body]) => body.sessionId), ['session-a', 'session-b'])
+    assert.deepEqual(posted.map(([, body]) => body.sessionId), [null, 'session-a', 'session-b'])
     assert.equal(posted[0][0], VIEWED_ENDPOINT, '测试引用端点常量，不再手抄一份字面量')
-    assert.equal(posted[0][1].sessionId, 'session-a')
+    assert.equal(posted[1][1].sessionId, 'session-a')
   } finally {
     globalThis.fetch = originalFetch
     harness.stop()
@@ -208,6 +211,84 @@ test('客户端：回到 DSH 时（当前会话没变）也会重新上报一次
   }
 })
 
+test('客户端：离开窗口、隐藏页面和卸载时解除查看状态，返回前台后再恢复', () => {
+  const module = loadClientModule({ withDom: true })
+  const list = fakeSessionList({ current: 'session-a' })
+  const harness = fakeClientContext({ sessions: { list } })
+  const posted = []
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async (url, options) => {
+    posted.push(JSON.parse(options.body).sessionId)
+    return { ok: true }
+  }
+  try {
+    module.apply(harness.ctx)
+    assert.deepEqual(posted, ['session-a'])
+
+    module.__document.focused = false
+    module.__listeners.get('blur')()
+    list.push({ current: 'session-b' })
+    assert.deepEqual(posted, ['session-a', null], '窗口仍可见但失去焦点，也必须恢复通知')
+
+    module.__document.focused = true
+    module.__listeners.get('focus')()
+    module.__listeners.get('doc:visibilitychange')()
+    assert.deepEqual(posted, ['session-a', null, 'session-b'], '返回时上报当前会话，重复事件合并')
+
+    module.__document.visibilityState = 'hidden'
+    module.__listeners.get('doc:visibilitychange')()
+    list.push({ current: 'session-c' })
+    assert.deepEqual(posted, ['session-a', null, 'session-b', null], '隐藏页里的会话变化不算正在查看')
+
+    module.__document.visibilityState = 'visible'
+    module.__document.focused = false
+    module.__listeners.get('doc:visibilitychange')()
+    assert.equal(posted.at(-1), null, '仅恢复可见、没有焦点时仍不算正在查看')
+    module.__document.focused = true
+    module.__listeners.get('focus')()
+    assert.equal(posted.at(-1), 'session-c')
+
+    module.__listeners.get('pagehide')()
+    assert.equal(posted.at(-1), null, '页面关闭时解除查看状态')
+    module.__listeners.get('focus')()
+    assert.equal(posted.at(-1), 'session-c')
+    harness.stop()
+    assert.equal(posted.at(-1), null, '客户端卸载时解除查看状态')
+    assert.equal(module.__listeners.size, 0, '窗口和文档监听器一起释放')
+    const count = posted.length
+    list.push({ current: 'session-d' })
+    assert.equal(posted.length, count, '卸载后不再上报')
+  } finally {
+    harness.stop()
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('客户端：启动时不在前台，不能把已选中的会话当作正在查看', () => {
+  for (const state of [
+    { focused: false, visibilityState: 'visible' },
+    { focused: true, visibilityState: 'hidden' },
+  ]) {
+    const module = loadClientModule({ withDom: true, ...state })
+    const list = fakeSessionList({ current: 'session-a' })
+    const harness = fakeClientContext({ sessions: { list } })
+    const posted = []
+    const originalFetch = globalThis.fetch
+    globalThis.fetch = async (url, options) => {
+      posted.push(JSON.parse(options.body).sessionId)
+      return { ok: true }
+    }
+    try {
+      module.apply(harness.ctx)
+      list.push({ current: 'session-b' })
+      assert.deepEqual(posted, [null], '只有可见且获得焦点的窗口才能上报正在查看')
+    } finally {
+      harness.stop()
+      globalThis.fetch = originalFetch
+    }
+  }
+})
+
 test('客户端：没有选中会话 / 端点失败都不该抛', async () => {
   const module = loadClientModule()
   const list = fakeSessionList({ current: undefined })
@@ -225,11 +306,11 @@ test('客户端：没有选中会话 / 端点失败都不该抛', async () => {
     list.push({ current: undefined })
     list.push({ current: '' })
     await new Promise((done) => setTimeout(done, 0))
-    assert.equal(viewed.length, 0, '没有会话 id 就不该发请求')
+    assert.equal(viewed.length, 1, '没有选中会话时上报一次 null，清掉旧的查看状态')
 
     list.push({ current: 'session-c' })
     await new Promise((done) => setTimeout(done, 0))
-    assert.equal(viewed.length, 1, '有 id 就发一次（失败被吞掉，不影响界面）')
+    assert.equal(viewed.length, 2, '有 id 就再报一次（失败被吞掉，不影响界面）')
   } finally {
     globalThis.fetch = originalFetch
     harness.stop()
