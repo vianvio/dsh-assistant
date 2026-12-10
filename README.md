@@ -6,7 +6,7 @@
 
 入口属于 DSH，生命周期属于 DSH，显示层属于桌面。
 
-[信息工作台](#信息工作台) · [使用](#使用) · [外观与互动](#外观与互动) · [参考与致谢](#参考与致谢) · [已知边界](#已知边界)
+[信息工作台](#信息工作台) · [初始化配置手册](docs/setup-guide.md) · [使用](#使用) · [外观与互动](#外观与互动) · [参考与致谢](#参考与致谢) · [已知边界](#已知边界)
 
 [![npm](https://img.shields.io/npm/v/dsh-assistant?label=npm)](https://www.npmjs.com/package/dsh-assistant) · [![license](https://img.shields.io/badge/license-MIT-success)](LICENSE) · ![platform](https://img.shields.io/badge/platform-macOS%2013%2B-lightgrey) · ![DSH](https://img.shields.io/badge/DSH-plugin-4B6BFB)
 
@@ -74,6 +74,8 @@ DSH 左侧导航 → **小助理**，采用「左侧结构化工作台 + 右侧�
 | ![完成通知](assets/readme/notice.png) | ![等你确认通知](assets/readme/waiting-notice.png) |
 
 ## 使用
+
+> 首次接入推荐先看完整 [新用户初始化配置手册](docs/setup-guide.md)（包含最小 5 分钟接入、本地 MLX ASR、Mac/A1 听觉采集、钉钉 DWS、远端 GPU 语音中枢与 rclone 加密双区云备配置）。
 
 ### 装到 DSH 里
 

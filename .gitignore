@@ -26,8 +26,9 @@ package-lock.json
 minutes-*/
 
 # 内部文档与开发过程产出：不对外发布，本地保留照常使用
-# 仅保留 README 引用的公开架构文档（docs/workbench-v3-architecture-plan.md）
+# 仅保留 README 引用的公开文档（初始化配置手册与 v3 架构文档）
 docs/*
+!docs/setup-guide.md
 !docs/workbench-v3-architecture-plan.md
 
 # 开发期 UI 截图产物（仅本地验收使用）
