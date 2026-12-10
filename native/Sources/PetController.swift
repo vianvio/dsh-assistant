@@ -77,7 +77,7 @@ final class PetController: NSObject {
     /// 按它判定会把循环永久停住。
     private var hiddenByRequest = false
 
-    // MARK: - 文案与总结
+    // MARK: - 文案
 
     /// 称呼：宿主在 hello 里给（`label`）。旧版两边字段名对不上（宿主发 label、
     /// 原生读 selfName），于是它一直停在默认值。
@@ -88,14 +88,6 @@ final class PetController: NSObject {
     private var bubbleDetail: String?
     /// 上一次真正画出去的气泡签名（文案 + 明细）
     private var lastDrawnBubble: String?
-    /// 「今天干了什么」的正文（本地持有，点通知/菜单打开弹窗）
-    private var summaryTitle = "今天干了什么"
-    private var summaryMarkdown = ""
-    /// 结果页底部那行提示（宿主按"后台总结开没开"决定发不发，空 = 不显示）。
-    ///
-    /// 刻意不写进正文：正文会被「复制 Markdown」带走，提示混进去会污染日报。
-    private var summaryHint = ""
-    private let summaryWindow = PetSummaryWindow()
 
     private var lastDrawnClip: String?
     private var lastDrawnFrame: String?
@@ -504,8 +496,6 @@ final class PetController: NSObject {
                 message: PetProtocol.stringValue(message["message"]),
                 ttlMs: PetProtocol.intValue(message["ttlMs"]) ?? 2000
             )
-        case "summary":
-            handleSummary(message)
         case "notice":
             handleNotice(message)
         case "notice-clear":
@@ -557,27 +547,6 @@ final class PetController: NSObject {
         animation.autoInteractMs = autoInteract ? autoInteractSeconds * 1000 : 0
     }
 
-    /// 「今天干了什么」总结：正文留在本地，点通知/菜单即可打开弹窗。
-    private func handleSummary(_ message: [String: Any]) {
-        summaryTitle = PetProtocol.stringValue(message["title"]) ?? "今天干了什么"
-        summaryMarkdown = PetProtocol.stringValue(message["markdown"]) ?? ""
-        // 底部提示随正文一起换：宿主每次都会重发（后台总结开关的状态可能变了）
-        summaryHint = PetSummaryText.hint(PetProtocol.stringValue(message["hint"]))
-        // 回执：宿主/探针据此确认消息真的到了（不是"发了但没人收"）
-        emit(["kind": "interaction", "source": "host", "action": "summary-stored",
-              "chars": summaryMarkdown.count, "hintChars": summaryHint.count])
-    }
-
-    private func openSummary() {
-        guard !summaryMarkdown.isEmpty else {
-            emit(["kind": "interaction", "source": "menu", "action": "summary-empty"])
-            return
-        }
-        summaryWindow.present(title: summaryTitle, markdown: summaryMarkdown, hint: summaryHint)
-        emit(["kind": "interaction", "source": "menu", "action": "summary-opened",
-              "panel": summaryWindow.debugInfo])
-    }
-
     /// 处理完成通知相关的协议消息。
     private func handleNotice(_ message: [String: Any]) {
         let changed = animation.applyNotice(
@@ -617,8 +586,6 @@ final class PetController: NSObject {
             resetToHomePosition()
         case "hide":
             hidePet()
-        case "open-summary":
-            openSummary()
         case "where":
             emit(["kind": "interaction", "source": "probe", "action": "where", "position": positionSummary])
         default:
@@ -681,9 +648,6 @@ final class PetController: NSObject {
             // 三种点法都要回报 noticeId（宿主侧的通知账本才不会一直挂着）。
             // 具体是哪种由 Notice.clickAction 判断（纯逻辑，单测覆盖）。
             switch notice.clickAction {
-            case .openSummary:
-                openSummary()
-                emit(["kind": "interaction", "source": "click", "action": "notice-open", "noticeId": notice.id])
             case .openSession(let sessionId):
                 // 用户点通知的意图是"我要去看那个任务" → 先把 DSH 拉到前台，
                 // 剩下的切会话交给宿主+客户端（它们才拿得到 DSH 的界面接口）
@@ -759,7 +723,6 @@ final class PetController: NSObject {
         for (label, action) in [("投喂点心", "feed"), ("戳一下", "poke"), ("夸夸它", "praise"), ("摸摸头", "pat")] {
             menu.addItem(interaction(label, action: action))
         }
-        menu.addItem(interaction("今天干了什么", action: "summary-request"))
 
         let homeItem = NSMenuItem(title: "回到原位", action: #selector(resetPosition(_:)), keyEquivalent: "")
         homeItem.target = self

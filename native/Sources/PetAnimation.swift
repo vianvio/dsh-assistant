@@ -24,13 +24,12 @@ final class PetAnimation {
         let state: PetState
         let title: String
         let detail: String
-        /// 点击后的动作：空 = 只是"已查看"就消失；`open-summary` = 打开总结弹窗。
+        /// 点击后的动作（预留扩展；空 = 普通通知）
         let action: String?
         /// 这条通知属于哪个会话 —— 点击时把它回报给宿主，由客户端切到那个会话。
         let sessionId: String?
 
         var clickAction: NoticeClick {
-            if action == "open-summary" { return .openSummary }
             if let sessionId, !sessionId.isEmpty { return .openSession(sessionId) }
             return .dismiss
         }
@@ -39,8 +38,6 @@ final class PetAnimation {
     /// 点击一条完成通知要做什么 —— 纯判断，放在内核里是为了能被 `npm run test:swift` 覆盖
     /// （PetController 需要真窗口，测不到这条分支）。
     enum NoticeClick: Equatable {
-        /// 日报通知：本地打开总结弹窗
-        case openSummary
         /// 普通完成通知：让宿主告诉客户端切到这个会话
         case openSession(String)
         /// 没有会话信息的：只当"已查看"

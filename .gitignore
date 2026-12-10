@@ -14,14 +14,24 @@ __pycache__/
 # 使用者不需要 —— 想自己生成跑 `npm run motion:all`（需要 DASHSCOPE_API_KEY）
 assets/motion/
 
-# 内部文档：不对外发布，本地保留照常使用
-# （HANDOFF.md = 会话交接笔记，含作者其它项目名；DECISIONS.md = 待决清单）
-docs/HANDOFF.md
-docs/DECISIONS.md
+# 依赖目录与本地锁文件（本插件运行时零外部 npm 依赖，前端图谱库已打包至 src/vendor/）
+node_modules/
+package-lock.json
 
-# 调参期的对比图（16 个 gif/png，6MB，README 从不引用；只是开发过程的
-# before/after 记录）—— 同样本地保留，想恢复见 DECISIONS.md 第 5 条
-docs/motion-samples/
+# 本机 Agent 会话数据、临时音频/调试/会议纪要目录（含私有工作记录，绝不入库）
+.agent/
+.tmp-audio/
+.tmp-debug/
+.tmp_minutes/
+minutes-*/
+
+# 内部文档与开发过程产出：不对外发布，本地保留照常使用
+# 仅保留 README 引用的公开架构文档（docs/workbench-v3-architecture-plan.md）
+docs/*
+!docs/workbench-v3-architecture-plan.md
+
+# 开发期 UI 截图产物（仅本地验收使用）
+test/artifacts/
 
 # browser-harness 的 tab 状态（本机工具产物）
 .browser/

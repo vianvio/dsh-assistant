@@ -1,0 +1,76 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { createModelPickerDirectory, registeredModelSelect } from '../src/workbench-model-picker.js'
+
+const catalog = {
+  default: { provider: 'conversation-provider', model: 'chat-model', reasoningEffort: 'high' },
+  routableProviders: ['analysis-provider'],
+  groups: [{ id: 'analysis-provider', name: 'Analysis', models: [
+    { id: 'worker-model', name: 'Worker', reasoning: { efforts: [{ id: 'off', name: '关闭' }, { id: 'high', name: '高' }], defaultEffort: 'off' } },
+    { id: 'no-effort', name: 'Simple' },
+  ] }], failures: [],
+}
+const logger = { warn() {} }
+
+test('原生组件复用不调用会话 inject 或 selectModel', () => {
+  function ModelSelect() {}
+  let injected = 0
+  const entry = { locale: 'model', children: { 'conversation.input.model.label': {} }, component: ModelSelect, inject() { injected++; throw new Error('must not resume a conversation') } }
+  const selected = registeredModelSelect({ entries: () => [{ component() {}, locale: 'other' }, entry] })
+  assert.equal(selected, ModelSelect)
+  assert.equal(injected, 0)
+  assert.equal(registeredModelSelect({ entries: () => [] }), undefined)
+})
+
+test('工作台模型目录忽略对话默认值，选择只更新本地草稿', async () => {
+  const changes = []
+  const currentChat = structuredClone(catalog.default)
+  const picker = createModelPickerDirectory({ value: {}, loadCatalog: async () => ({ modelCatalog: catalog }), onChange: (value) => changes.push(value), logger })
+  await picker.load()
+  assert.equal(picker.directory.getSnapshot().current, null)
+  const selected = await picker.select({ provider: 'analysis-provider', model: 'worker-model', reasoningEffort: 'high' })
+  assert.equal(selected.ok, true)
+  assert.deepEqual(changes, [{ provider: 'analysis-provider', model: 'worker-model', reasoningEffort: 'high' }])
+  assert.deepEqual(picker.directory.getSnapshot().current, changes[0])
+  assert.deepEqual(catalog.default, currentChat)
+  picker.dispose()
+})
+
+test('思考强度只允许目录声明值，切换无强度模型可清除旧值', async () => {
+  const changes = []
+  const picker = createModelPickerDirectory({ value: { provider: 'analysis-provider', model: 'worker-model', reasoningEffort: 'high' }, loadCatalog: async () => catalog, onChange: (v) => changes.push(v), logger })
+  await picker.load()
+  const invalid = await picker.select({ provider: 'analysis-provider', model: 'worker-model', reasoningEffort: 'invented' })
+  assert.equal(invalid.ok, false)
+  assert.equal(changes.length, 0)
+  assert.equal(picker.directory.getSnapshot().current.reasoningEffort, 'high')
+  assert.equal((await picker.select({ provider: 'analysis-provider', model: 'no-effort' })).ok, true)
+  assert.equal(changes[0].reasoningEffort, '')
+  assert.equal(picker.directory.getSnapshot().current.reasoningEffort, undefined)
+  picker.dispose()
+})
+
+test('目录失败可重试且取消后不接收迟到响应', async () => {
+  let calls = 0, complete
+  const picker = createModelPickerDirectory({ value: {}, loadCatalog: async () => { calls++; if (calls === 1) throw new Error('offline'); return new Promise(resolve => { complete = resolve }) }, logger })
+  await picker.load()
+  assert.equal(picker.directory.getSnapshot().status, 'error')
+  assert.equal(picker.directory.getSnapshot().error, 'offline')
+  const loading = picker.load()
+  await Promise.resolve()
+  picker.dispose()
+  complete(catalog)
+  await loading
+  assert.equal(picker.directory.getSnapshot().groups.length, 0)
+  assert.equal(await picker.select({ provider: 'analysis-provider', model: 'worker-model' }), undefined)
+})
+
+test('外部草稿更新不采用对话目录的默认模型', async () => {
+  const picker = createModelPickerDirectory({ value: {}, loadCatalog: async () => catalog, logger })
+  await picker.load()
+  picker.update({ provider: 'analysis-provider', model: 'worker-model', reasoningEffort: '' })
+  assert.deepEqual(picker.directory.getSnapshot().current, { provider: 'analysis-provider', model: 'worker-model' })
+  picker.update({})
+  assert.equal(picker.directory.getSnapshot().current, null)
+  picker.dispose()
+})

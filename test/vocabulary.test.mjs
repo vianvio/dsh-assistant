@@ -87,8 +87,8 @@ test('词表：事件类型清单覆盖生产在用的每一种（不能再用�
   // 用法侧不许再拿裸字面量判事件类型：漏改一个就是静默读不到正文
   const offenders = []
   for (const file of [
-    'src/pet.js', 'src/pet-summary-corpus.js', 'src/pet-summary-digest.js', 'src/pet-summary-agent.js',
-    'scripts/verify.mjs', 'scripts/probe.mjs', 'scripts/inspect-report.mjs',
+    'src/pet.js',
+    'scripts/verify.mjs', 'scripts/probe.mjs',
   ]) {
     const source = read(file)
     for (const match of source.matchAll(/(?:type\s*[!=]==?\s*|case\s+)'((?:turn|step|tool|todo|approval|user|assistant|compaction)\/[a-z-]+)'/gu)) {

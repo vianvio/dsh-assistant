@@ -7,16 +7,13 @@
  *   · 配置变更 → config 消息（不重启进程，滑块拖动不闪断）；
  *   · helper 反向上报的互动（点分区 / 原生菜单）→ 台词与动作由宿主裁决。
  *
- * 互动台词在 pet-interactions.js，"今日干了什么"的编排在 pet-summary.js。
+ * 互动台词在 pet-interactions.js，宠物端保持纯消息透传与状态展示（不承载 LLM 总结）。
  */
 
 import { PetProcess, defaultAssetRoot, helperAvailable, resolveHelperPath } from './pet-process.js'
 import { PetReducer } from './pet-reducer.js'
-import { SessionEventKind, isSubagent, sessionId } from './events.js'
+import { sessionId } from './events.js'
 import { INTERACTIONS, createPatTracker, interactionMessage, zoneToAction } from './pet-interactions.js'
-import {
-  createDigestCache, generateTodaySummary, generateTodaySummaryStepped, refinePendingParts, summaryHint,
-} from './pet-summary.js'
 import { PetMessageKind, PetState, createMessage } from './protocol.js'
 import { noticeMessage } from './pet-reducer.js'
 import { NATIVE_FIELDS, WRITABLE_FIELDS, normalizeField } from './pet-settings.js'
@@ -34,7 +31,7 @@ import { createWindowRaiser } from './pet-window.js'
  * @param {() => boolean} [options.raiseWindow] 把 DSH 窗口抬到最前（默认见 pet-window.js；测试可注入）
  * @returns {PetHandle}
  */
-export function mountPet({ ctx, settings, eventCtx, logger = console, tuning = {}, raiseWindow } = {}) {
+export function mountPet({ ctx, settings, eventCtx, logger = console, tuning = {}, raiseWindow, isIgnoredSession = null } = {}) {
   if (!settings) throw new TypeError('mountPet 需要 settings 作用域（见 createSettingsScope）')
   const raise = raiseWindow ?? createWindowRaiser(logger)
 
@@ -42,14 +39,6 @@ export function mountPet({ ctx, settings, eventCtx, logger = console, tuning = {
   let reducer
   // 客户端当前正在查看的会话；独立于 helper，关闭再开启小助理时仍然有效。
   let viewedSessionId = null
-  /**
-   * 会话投影的缓存（「今天干了什么」那一层的扫描账本）。
-   *
-   * 每个会话一份 digest + 一个脏标记：只有"这一轮变过的会话"才重读。
-   * 后台总结是**每次会话压缩**都会跑的，没有这一层就是每轮全量重扫 ——
-   * 实测 179 个会话、1.09 GB 解压内容、83 万条事件，而真正进日报的只有 0.8%。
-   */
-  const digests = createDigestCache()
   /**
    * 这一次 ready 是不是"进程刚起来的那一次"。
    *
@@ -155,8 +144,7 @@ export function mountPet({ ctx, settings, eventCtx, logger = console, tuning = {
    *
    * 有几种 action 不属于互动动作，而是状态同步：
    *   · notice-dismiss / notice-seen / notice-open —— 用户看过某条通知了（原生已本地清掉），
-   *     宿主侧的通知账本要跟着清，否则它会一直挂在 pendingNotices 里；
-   *   · summary-request —— 原生菜单点「今天干了什么」。
+   *     宿主侧的通知账本要跟着清，否则它会一直挂在 pendingNotices 里。
    */
   const handleInteraction = (message) => {
     const action = String(message.action ?? '')
@@ -176,10 +164,6 @@ export function mountPet({ ctx, settings, eventCtx, logger = console, tuning = {
         // 顺手把窗口抬起来（网页版没有窗口可抬，那边靠客户端自己的 window.focus）。
         if (!raise()) logger.debug?.('dsh-assistant: 当前环境没有可抬起的 DSH 窗口')
       }
-      return
-    }
-    if (action === 'summary-request') {
-      void runTodaySummary()
       return
     }
     // 点击分区上报的是 zone，菜单上报的是动作名
@@ -255,133 +239,18 @@ export function mountPet({ ctx, settings, eventCtx, logger = console, tuning = {
     })
   }
 
-  /** 生成中标志：避免连点重复开隐藏会话（每次都要真跑一轮 agent，贵）。 */
-  let summarising = false
-
-  /**
-   * 「今天干了什么」：开一个**隐藏会话**（origin: subagent）回顾今天的对话，
-   * 产出 markdown，然后把正文交给原生端弹窗展示。
-   *
-   * 过程用通知层反馈：先挂一条"正在整理…"，完成后换成可点击的"已生成"。
-   */
-  const runTodaySummary = async () => {
-    if (summarising) {
-      logger.info?.('dsh-assistant: 总结已在生成中，忽略重复触发')
-      return false
-    }
-    if (!process) return false
-    summarising = true
-    const progressId = `summary-progress:${Date.now()}`
-    // 通知统一由 reducer 记账（postNotice）：这样它同样受条数上限约束、
-    // 同样能被 dismissNotice 清掉、换 helper 时同样会补发 —— 以前这三条直发，
-    // 宿主账本里根本没有它们
-    const progress = (title, detail) => send(postNotice({
-      id: progressId,
-      project: '今日总结',
-      state: PetState.WORKING,
-      title,
-      detail,
-    }))
-    progress('正在整理今天的对话…', '生成完会在这里提示')
-    try {
-      // 后台总结开着 → 只补"还没被压缩的增量"；关着 → 全量重读一遍
-      const stepped = settings.get().backgroundSummary === true
-      const { markdown, sessions } = stepped
-        ? await generateTodaySummaryStepped(ctx, {
-          logger,
-          digests,
-          onPart: ({ index, total, title }) => progress(`正在整理今天的对话…（${index}/${total}）`, title),
-        })
-        : await generateTodaySummary(ctx, { logger, digests })
-
-      // 长度合规只在门面里判一次（summariseWithinLimits 已经判过并会重写）；
-      // 这里再判一次会让同一条日报打两条"超出限制"日志，也没人负责收敛
-      const title = `今天干了什么 · ${new Date().toLocaleDateString('zh-CN')}`
-      // 先清进度条，再挂正文 + 可点击通知（点击开弹窗）
-      send(clearNotice(progressId, 'done'))
-      // hint 是给结果页底部那行提示用的（后台总结关着时告诉用户有开关）：
-      // 正文一个字都不加 —— 日报会被复制出去，提示不该混进去
-      send(createMessage(PetMessageKind.SUMMARY, {
-        title,
-        markdown,
-        hint: summaryHint(settings.get()),
-      }))
-      send(postNotice({
-        id: `summary:${new Date().toDateString()}`,
-        project: '今日总结',
-        state: PetState.SUCCESS,
-        title: '今天干了什么 · 已生成',
-        detail: `${sessions} 个会话 · 点击查看 / 复制 Markdown`,
-        action: 'open-summary',
-      }))
-      return true
-    } catch (error) {
-      const detail = errorText(error)
-      logger.warn?.(`dsh-assistant: 生成今日总结失败: ${detail}`)
-      send(clearNotice(progressId, 'failed'))
-      send(postNotice({
-        id: `summary-error:${Date.now()}`,
-        project: '今日总结',
-        state: PetState.ERROR,
-        title: '总结没生成出来',
-        detail,
-      }))
-      return false
-    } finally {
-      summarising = false
-    }
-  }
-
-  /**
-   * 后台总结：会话**每次压缩**时，把这轮已完成的部分单独提炼一次并留存。
-   *
-   * 好处是"今天干了什么"时只需补最后没压缩的那一小段增量，再和留存片段合并 ——
-   * 既避免一整天上下文塞进一个 prompt（互相干扰 + 超长丢失），也不用每次重读全天。
-   *
-   * 三条纪律（都是踩过/算过账的）：
-   *   · **只提炼、不汇总**：后台路径不需要日报正文，走 `refinePendingParts()`
-   *     （原先复用了完整的分步总结，那次汇总的结果被直接丢掉 —— 每次压缩白花一次调用）；
-   *   · **全局单飞**：同时压缩两个会话不该并发跑两整套（水位在跑完后才推进）；
-   *   · **与 helper 无关**：这段服务的是"今天干了什么"，helper 没编译也要能攒。
-   *     只有用户显式把宠物关掉（enabled = false）才停 —— 那是"我不想为它花钱"的明确信号。
-   *
-   * 开关：设置里的「任务后台总结」，默认关。
-   */
-  let backgroundBusy = false
-  const backgroundSummarise = async (session, event) => {
-    if (settings.get().backgroundSummary !== true) return
-    if (settings.get().enabled === false) return
-    if (isSubagent(session)) return
-    if (backgroundBusy) {
-      logger.debug?.('dsh-assistant: 后台总结还在跑，这次压缩先跳过')
-      return
-    }
-    backgroundBusy = true
-    try {
-      const startedAt = Date.now()
-      const result = await refinePendingParts(ctx, { logger, digests })
-      // 账要能对上：补几段 + 读了几个会话 + 预筛跳过几个 + 用时。
-      // 以前只有"补 N 段"——N 是 0 的原因（没增量？预筛跳光了？全读失败？）一个字都没有。
-      logger.info?.(
-        `dsh-assistant: 压缩后已后台总结并留存（触发 ${event?.type ?? '?'}，补 ${result.parts.length} 段`
-        + `，读 ${result.scan?.read ?? '?'} 个 / 预筛跳过 ${result.scan?.skipped ?? '?'} 个`
-        + `，用时 ${Date.now() - startedAt}ms）`,
-      )
-    } catch (error) {
-      logger.warn?.(`dsh-assistant: 后台总结失败: ${errorText(error)}`)
-    } finally {
-      backgroundBusy = false
-    }
-  }
-
   // 事件订阅：用未限定作用域的 root 总线，显式随插件生命周期释放
   const bus = eventCtx ?? ctx?.root ?? ctx
+  const shouldIgnore = (session) => {
+    try {
+      return Boolean(isIgnoredSession?.(session))
+    } catch (error) {
+      logger.debug?.(`dsh-assistant: 判断忽略会话失败: ${errorText(error)}`)
+      return false
+    }
+  }
   const offEvent = bus?.on?.('session/event', (session, event) => {
-    // 这个会话今天有新内容了 —— 下一轮总结要重读它（缓存靠这一句才敢跳读）
-    digests.touch(sessionId(session))
-    // 后台总结与宠物状态无关：helper 缺失时也要能攒（它服务的是"今天干了什么"）
-    if (event?.type === SessionEventKind.COMPACTION_END) void backgroundSummarise(session, event)
-    if (!process || !reducer) return
+    if (!process || !reducer || shouldIgnore(session)) return
     try {
       for (const message of reducer.handle(session, event, { viewedSessionId })) process.send(message)
     } catch (error) {
@@ -418,11 +287,12 @@ export function mountPet({ ctx, settings, eventCtx, logger = console, tuning = {
   }
 
   const offCreated = bus?.on?.('session/created', (session) => {
+    if (shouldIgnore(session)) return
     markSeen(sessionId(session), 'session/created')
   }, { global: true })
 
   const offDisposed = bus?.on?.('session/disposed', (session) => {
-    if (!process || !reducer) return
+    if (!process || !reducer || shouldIgnore(session)) return
     try {
       for (const message of reducer.disposeSession(session)) process.send(message)
     } catch (error) {
@@ -511,12 +381,13 @@ export function mountPet({ ctx, settings, eventCtx, logger = console, tuning = {
      */
     nextCommand: (timeoutMs) => nextCommand(timeoutMs),
 
-    /** 跑一次「今天干了什么」。true = 已经开跑。 */
-    summarize: () => {
-      if (summarising || !process) return false
-      void runTodaySummary()
+    /** 透传工作台/外部轻量通知到宠物气泡（纯展示，不做模型总结）。 */
+    pushNotice(payload) {
+      if (!process) return false
+      send(postNotice(payload))
       return true
     },
+
     /** 宿主/设置面板触发一次互动。 */
     act(action) {
       if (!process) return false

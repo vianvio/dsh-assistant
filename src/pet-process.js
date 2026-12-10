@@ -110,7 +110,12 @@ export class PetProcess {
 
   /** 启动（幂等）：已被显式停止或 helper 缺失时不会拉起。 */
   start() {
-    if (this.child || this.stopped) return this.child
+    if (this.stopped) return undefined
+    if (this.restartTimer) {
+      clearTimeout(this.restartTimer)
+      this.restartTimer = undefined
+    }
+    if (this.child && this.child.exitCode === null && !this.child.killed) return this.child
     const helperPath = resolveHelperPath(this.options.helperPath)
     if (!helperAvailable(helperPath)) {
       this.stopped = true
@@ -121,12 +126,13 @@ export class PetProcess {
       return undefined
     }
 
+    const spawnImpl = this.options.spawnImpl ?? spawn
     let child
     try {
       if (process.platform !== 'win32') {
         try { chmodSync(helperPath, 0o755) } catch { /* 最优努力 */ }
       }
-      child = spawn(helperPath, this.options.args ?? [], {
+      child = spawnImpl(helperPath, this.options.args ?? [], {
         cwd: this.options.cwd ?? packageRoot,
         env: {
           ...process.env,
@@ -151,9 +157,15 @@ export class PetProcess {
     // 现象：新 helper 一个字节都收不到 → 不回 pong → 每十几秒被杀一次，
     // 而气泡文案（state 消息）也永远停在初始状态。2026-10-01 那天刷了 591 次。
     this.writeBlocked = false
-    for (const stream of [child.stdin, child.stdout, child.stderr]) {
-      stream.on('error', () => { /* 通道断裂不能冒泡到宿主 */ })
+    for (const [name, stream] of [['stdin', child.stdin], ['stdout', child.stdout], ['stderr', child.stderr]]) {
+      stream?.on('error', (err) => {
+        /* 通道断裂（如 EPIPE / ERR_STREAM_DESTROYED）不能冒泡到宿主 */
+        this.logger.debug?.(`dsh-assistant: helper ${name} 通道错误（已忽略）: ${err?.code ?? err?.message ?? err}`)
+      })
     }
+
+    const stdoutRl = child.stdout ? createInterface({ input: child.stdout }) : null
+    const stderrRl = child.stderr ? createInterface({ input: child.stderr }) : null
 
     child.once('spawn', () => {
       this.everStarted = true
@@ -175,6 +187,12 @@ export class PetProcess {
     })
 
     child.once('exit', (code, signal) => {
+      try { stdoutRl?.close() } catch (err) {
+        this.logger.debug?.(`dsh-assistant: 关闭 helper stdout readline 异常: ${err instanceof Error ? err.message : String(err)}`)
+      }
+      try { stderrRl?.close() } catch (err) {
+        this.logger.debug?.(`dsh-assistant: 关闭 helper stderr readline 异常: ${err instanceof Error ? err.message : String(err)}`)
+      }
       if (this.child !== child) return
       const wasReady = this.ready
       this.#clearTimers()
@@ -190,8 +208,11 @@ export class PetProcess {
       this.#scheduleRestart()
     })
 
-    createInterface({ input: child.stdout }).on('line', (line) => this.#handleLine(line))
-    createInterface({ input: child.stderr }).on('line', (line) => {
+    stdoutRl?.on('line', (line) => {
+      if (this.child !== child) return
+      this.#handleLine(line)
+    })
+    stderrRl?.on('line', (line) => {
       const text = line.trim()
       if (text) this.logger.debug?.(`dsh-assistant helper: ${text}`)
     })
@@ -217,10 +238,15 @@ export class PetProcess {
     this.#clearTimers()
     const child = this.child
     if (!child) return
-    try {
-      child.stdin.write(encodeMessage({ v: 1, kind: PetMessageKind.SHUTDOWN, reason }))
-      if (child.stdin.writable) child.stdin.end()
-    } catch { /* 已经断开 */ }
+    const stdin = child.stdin
+    if (child.exitCode === null && !child.killed && stdin?.writable && !stdin.destroyed && !stdin.writableEnded) {
+      try {
+        stdin.write(encodeMessage({ v: 1, kind: PetMessageKind.SHUTDOWN, reason }), 'utf8', (err) => {
+          if (err) this.logger.debug?.(`dsh-assistant: helper shutdown 写入失败: ${err?.code ?? err?.message ?? err}`)
+        })
+        if (stdin.writable && !stdin.destroyed) stdin.end()
+      } catch { /* 已经断开 */ }
+    }
     const timer = setTimeout(() => {
       if (this.child === child) {
         this.logger.warn?.('dsh-assistant: helper 未在 3s 内退出，强制结束')
@@ -234,14 +260,26 @@ export class PetProcess {
 
   #write(line) {
     const child = this.child
-    if (!child?.stdin?.writable || child.stdin.destroyed) return
+    const stdin = child?.stdin
+    if (!child || child.exitCode !== null || child.killed || !stdin?.writable || stdin.destroyed || stdin.writableEnded) return
     if (this.writeBlocked) {
       this.pending.push({ kind: 'deferred', line })
       return
     }
-    if (child.stdin.write(line)) return
+    let ok = true
+    try {
+      ok = stdin.write(line, 'utf8', (err) => {
+        if (err) {
+          this.logger.debug?.(`dsh-assistant: helper stdin 异步写入失败: ${err?.code ?? err?.message ?? err}`)
+        }
+      })
+    } catch (err) {
+      this.logger.debug?.(`dsh-assistant: helper stdin 写入异常: ${err?.code ?? err?.message ?? err}`)
+      return
+    }
+    if (ok) return
     this.writeBlocked = true
-    child.stdin.once('drain', () => {
+    stdin.once('drain', () => {
       // 旧 child 的 drain 与新 child 无关：换过进程就别再动这一轮的标记，
       // 否则新进程的背压会被上一轮的 drain 提前清掉（或者反过来，永远清不掉）。
       if (this.child !== child) return
@@ -342,7 +380,7 @@ export class PetProcess {
   }
 
   #scheduleRestart() {
-    if (this.restartTimer || this.stopped) return
+    if (this.restartTimer || this.stopped || (this.child && this.child.exitCode === null && !this.child.killed)) return
     const delay = this.options.restartDelayMs ?? 800
     this.restartTimer = setTimeout(() => {
       this.restartTimer = undefined
@@ -390,32 +428,49 @@ export function probeHelper(helperPath, { assetRoot, timeoutMs = 8000 } = {}) {
     })
     const seen = []
     let settled = false
+    let rl = null
+    const safeWrite = (line) => {
+      const stdin = child?.stdin
+      if (!child || child.exitCode !== null || child.killed || !stdin?.writable || stdin.destroyed || stdin.writableEnded) return false
+      try {
+        stdin.write(line, 'utf8', () => {})
+        return true
+      } catch {
+        return false
+      }
+    }
     const finish = (result) => {
       if (settled) return
       settled = true
       clearTimeout(timer)
+      try { rl?.close() } catch { /* 已经退了 */ }
+      rl = null
       // 探测收尾：进程可能已经自己退了，杀不到不是问题（也不该影响这次探测的结果）
       try { child.kill() } catch { /* 已经退了 */ }
       resolveProbe(result)
     }
     const timer = setTimeout(() => finish({ ok: false, reason: 'timeout', seen }), timeoutMs)
+    child.stdin?.on('error', () => { /* 探测阶段忽略 EPIPE */ })
+    child.stdout?.on('error', () => {})
+    child.stderr?.on('error', () => {})
     child.on('error', (error) => finish({ ok: false, reason: error.message, seen }))
-    createInterface({ input: child.stdout }).on('line', (line) => {
+    rl = createInterface({ input: child.stdout })
+    rl.on('line', (line) => {
       const message = decodeMessage(line)
       if (!message) return
       seen.push(message.kind)
       if (message.kind === PetMessageKind.READY) {
-        child.stdin.write(encodeMessage({ v: 1, kind: PetMessageKind.HELLO, label: 'probe' }))
-        child.stdin.write(encodeMessage({
+        safeWrite(encodeMessage({ v: 1, kind: PetMessageKind.HELLO, label: 'probe' }))
+        safeWrite(encodeMessage({
           v: 1,
           kind: PetMessageKind.STATE,
           state: 'WORKING',
           message: '自检',
         }))
-        child.stdin.write(encodeMessage({ v: 1, kind: PetMessageKind.PING }))
+        safeWrite(encodeMessage({ v: 1, kind: PetMessageKind.PING }))
       }
       if (message.kind === PetMessageKind.PONG) {
-        child.stdin.write(encodeMessage({ v: 1, kind: PetMessageKind.SHUTDOWN, reason: 'probe' }))
+        safeWrite(encodeMessage({ v: 1, kind: PetMessageKind.SHUTDOWN, reason: 'probe' }))
         finish({ ok: true, seen })
       }
     })
@@ -440,7 +495,6 @@ export function probeProtocol(helperPath, { assetRoot, timeoutMs = 8000 } = {}) 
     // 与 reducer 同一个构造器：协议一致性自检必须发"生产端真的会发"的形状
     noticeMessage({ id: 'self-check:1', project: '自检', state: 'SUCCESS', title: '任务完成了', detail: '自检 · ok', sessionId: 'self-check' }),
     createMessage(PetMessageKind.NOTICE_CLEAR, { id: 'self-check:1', reason: 'done' }),
-    createMessage(PetMessageKind.SUMMARY, { title: '自检', markdown: '# 自检\n- ok' }),
     createMessage(PetMessageKind.COMMAND, { action: 'home' }),
     createMessage(PetMessageKind.COMMAND, { action: 'hide' }),
     createMessage(PetMessageKind.PING),
@@ -455,27 +509,44 @@ export function probeProtocol(helperPath, { assetRoot, timeoutMs = 8000 } = {}) 
     const errors = []
     let sent = false
     let settled = false
+    let rl = null
+    const safeWrite = (line) => {
+      const stdin = child?.stdin
+      if (!child || child.exitCode !== null || child.killed || !stdin?.writable || stdin.destroyed || stdin.writableEnded) return false
+      try {
+        stdin.write(line, 'utf8', () => {})
+        return true
+      } catch {
+        return false
+      }
+    }
     const finish = (result) => {
       if (settled) return
       settled = true
       clearTimeout(timer)
+      try { rl?.close() } catch { /* 已经退了 */ }
+      rl = null
       // 探测收尾：进程可能已经自己退了，杀不到不是问题（也不该影响这次探测的结果）
       try { child.kill() } catch { /* 已经退了 */ }
       resolveProbe({ seen, errors, ...result })
     }
     const timer = setTimeout(() => finish({ ok: false, reason: 'timeout' }), timeoutMs)
+    child.stdin?.on('error', () => { /* 探测阶段忽略 EPIPE */ })
+    child.stdout?.on('error', () => {})
+    child.stderr?.on('error', () => {})
     child.on('error', (error) => finish({ ok: false, reason: error.message }))
-    createInterface({ input: child.stdout }).on('line', (line) => {
+    rl = createInterface({ input: child.stdout })
+    rl.on('line', (line) => {
       const message = decodeMessage(line)
       if (!message) return
       seen.push(message.kind)
       if (message.kind === 'error') errors.push(String(message.message ?? 'error'))
       if (message.kind === PetMessageKind.READY && !sent) {
         sent = true
-        for (const message of battery) child.stdin.write(encodeMessage(message))
+        for (const message of battery) safeWrite(encodeMessage(message))
       }
       if (message.kind === PetMessageKind.PONG) {
-        child.stdin.write(encodeMessage({ v: 1, kind: PetMessageKind.SHUTDOWN, reason: 'self-check' }))
+        safeWrite(encodeMessage({ v: 1, kind: PetMessageKind.SHUTDOWN, reason: 'self-check' }))
         finish({ ok: errors.length === 0, reason: errors.length === 0 ? undefined : 'helper 不认这些消息' })
       }
     })

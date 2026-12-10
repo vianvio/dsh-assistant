@@ -1,7 +1,7 @@
 {
   "name": "dsh-assistant",
-  "version": "0.2.3",
-  "description": "DSH小助手：原生 Swift 悬浮窗负责展示与交互，宿主插件负责把它接到 DSH 会话状态（含今日工作总结）",
+  "version": "0.5.0",
+  "description": "DSH 小助理：多源信息工作台、绑定主会话、录音与会话增量整理，以及原生桌面宠物",
   "keywords": [
     "dsh",
     "deepseek-harness",
@@ -37,6 +37,10 @@
     "src",
     "native/Sources",
     "native/Info.plist",
+    "native-a1/Sources",
+    "native-a1/Info.plist",
+    "native-mac-audio/Sources",
+    "native-mac-audio/Info.plist",
     "scripts",
     "assets/pack",
     "runtime/bin",
@@ -44,24 +48,26 @@
   ],
   "scripts": {
     "build:pack": "python3 scripts/build_pack.py --out assets/pack --char-h 240 --quality 86",
+    "build:vendor": "node scripts/build-vendor.mjs",
     "build:helper": "bash scripts/build-helper.sh",
-    "build": "bash scripts/build-helper.sh && node scripts/verify.mjs",
+    "build:a1": "bash scripts/build-a1-helper.sh",
+    "build:mac-audio": "bash scripts/build-mac-audio-helper.sh",
+    "build": "bash scripts/build-helper.sh && bash scripts/build-a1-helper.sh && bash scripts/build-mac-audio-helper.sh && node scripts/verify.mjs",
     "verify": "node scripts/verify.mjs",
     "test": "node --test --test-timeout=30000 \"test/*.test.mjs\"",
     "test:swift": "bash scripts/test-swift.sh",
     "dsh:packages": "node scripts/dsh-packages.mjs",
     "probe": "node scripts/probe.mjs",
-    "report:check": "node scripts/inspect-report.mjs",
     "test:all": "npm test && npm run test:swift && npm run verify",
     "motion:all": "python3 scripts/convert_all_motion.py",
     "motion:post": "python3 scripts/motion_post.py",
     "motion:measure": "python3 scripts/measure_motion.py"
   },
   "engines": {
-    "node": ">=22"
+    "node": ">=22.13.0"
   },
   "peerDependencies": {
-    "@deepseek-ai/dsh": ">=0.1.5-rc.2 <0.3.0-0"
+    "@deepseek-ai/dsh": ">=0.2.2-rc.1 <0.3.0-0"
   },
   "dsh": {
     "bundle": {
@@ -74,5 +80,11 @@
       ]
     }
   },
-  "license": "MIT"
+  "license": "MIT",
+  "devDependencies": {
+    "cytoscape": "^3.35.0",
+    "cytoscape-dagre": "^4.1.0",
+    "cytoscape-fcose": "^2.2.0",
+    "esbuild": "^0.28.2"
+  }
 }

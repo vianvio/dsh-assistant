@@ -3,7 +3,7 @@
  *
  *   GET   <endpoint>          读配置（含 helper 是否在跑、当前主角、并行名单）
  *   PATCH <endpoint>          改配置（只允许 WRITABLE_FIELDS）
- *   POST  <endpoint>/action   触发一次互动（原生动作）或跑一次「今日干了什么」
+ *   POST  <endpoint>/action   触发一次互动（原生动作）
  *   POST  <endpoint>/viewed   上报当前查看的会话（null = 离开），清理并抑制完成通知
  *   GET   <endpoint>/pending  客户端长轮询取宿主命令（如"打开这个会话"）
  *
@@ -63,7 +63,7 @@ function storageOf(settings) {
   }
 }
 
-async function readJsonBody(req, limit = 8192) {
+export async function readJsonBody(req, limit = 8192) {
   const chunks = []
   let bytes = 0
   for await (const chunk of req) {
@@ -114,10 +114,10 @@ function createRejectLogger(logger) {
 }
 
 /** 本机回环 + 同源校验，两个端点共用。 */
-function guardLocalRequest(req, res, reject) {
+export function guardLocalRequest(req, res, reject, respond = jsonResponse) {
   if (!isLoopback(req.socket?.remoteAddress)) {
     reject('remote address is not loopback')
-    jsonResponse(res, 403, { error: 'local access only' })
+    respond(res, 403, { error: 'local access only' })
     return false
   }
   // Host 必须是地址字面量 / localhost，**不能是域名**：DNS rebinding 打进来时
@@ -125,7 +125,7 @@ function guardLocalRequest(req, res, reject) {
   const host = hostnameOf(req.headers?.host)
   if (!isAddressLikeHost(host)) {
     reject(`Host 不是本地地址（${host || '空'}）`)
-    jsonResponse(res, 403, { error: 'host must be a local address' })
+    respond(res, 403, { error: 'host must be a local address' })
     return false
   }
   const origin = req.headers?.origin
@@ -136,7 +136,7 @@ function guardLocalRequest(req, res, reject) {
     // rebinding 下天然相等，等于没判（Host/Origin 都填 evil.example 时能读能写）。
     if (!url || !isAddressLikeHost(url.hostname)) {
       reject(`Origin 不是本地地址（${origin}）`)
-      jsonResponse(res, 403, { error: 'origin mismatch' })
+      respond(res, 403, { error: 'origin mismatch' })
       return false
     }
     // 端口也要对得上：同一个回环地址上别的服务不该能读写这份配置
@@ -144,7 +144,7 @@ function guardLocalRequest(req, res, reject) {
     const hostPort = portOf(req.headers?.host)
     if (originPort && hostPort && originPort !== hostPort) {
       reject(`Origin 端口与 Host 端口不一致（${originPort} vs ${hostPort}）`)
-      jsonResponse(res, 403, { error: 'origin mismatch' })
+      respond(res, 403, { error: 'origin mismatch' })
       return false
     }
   }
@@ -259,12 +259,6 @@ async function handleAction(req, res, petHandle, rejects) {
     const action = String(body.action ?? '')
     const handle = petHandle?.()
 
-    // 「今天干了什么」不是原生动作，而是宿主后台任务：开隐藏会话 → 出 markdown
-    if (action === 'summary') {
-      const started = handle?.summarize?.() === true
-      jsonResponse(res, started ? 202 : 409, { action, started })
-      return
-    }
     if (!INTERACTION_ACTIONS.includes(action)) {
       rejects?.reject(req, 400, `未知动作 ${action || '（空）'}`)
       jsonResponse(res, 400, { error: `unknown action: ${action}` })

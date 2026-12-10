@@ -162,23 +162,22 @@ do {
     check(pet.notices.count == 1, "通知能挂上", detail: "\(pet.notices.count) 条")
     check(pet.notices.first?.action == nil, "普通通知没有点击动作（点一下只是已查看）")
 
-    // 「今天干了什么」这类通知：点一下要打开弹窗，所以 action 必须被记住
-    _ = pet.applyNotice(id: "summary", project: "今日总结", state: .success,
-                        title: "今天干了什么 · 已生成", detail: "点击查看",
-                        action: "open-summary")
-    check(pet.notices.first?.action == "open-summary", "通知记住点击动作",
+    // 带 action 的通知（例如后续工作台通知）会保留 action 字段
+    _ = pet.applyNotice(id: "wb-1", project: "工作台", state: .success,
+                        title: "工作台提醒", detail: "点击查看",
+                        action: "open-workbench")
+    check(pet.notices.first?.action == "open-workbench", "通知记住点击动作",
           detail: pet.notices.first?.action ?? "nil")
-    _ = pet.clearNotices(id: "summary")
+    _ = pet.clearNotices(id: "wb-1")
 
-    // "切回 DSH 就清完成类通知"依赖这个区分：没有 action 的是完成提示，
-    // 有 action 的（总结已生成）要等用户点开看过。
+    // 没有 action 的是完成提示，有 action 的要等用户显式点击
     let mixed = PetAnimation(manifest: manifest, random: SequenceRandom([0.0]).next)
     _ = mixed.applyNotice(id: "done", project: "p", state: .success, title: "任务完成了", detail: "p")
-    _ = mixed.applyNotice(id: "sum", project: "今日总结", state: .success, title: "总结已生成", detail: "点击查看",
-                          action: "open-summary")
+    _ = mixed.applyNotice(id: "wb", project: "工作台", state: .success, title: "提醒", detail: "点击查看",
+                          action: "open-workbench")
     let completions = mixed.notices.filter { $0.action == nil }
     check(completions.count == 1 && completions.first?.id == "done", "只有完成类通知会被批量清理")
-    check(mixed.notices.contains { $0.action == "open-summary" }, "带动作的通知不会被顺手清掉")
+    check(mixed.notices.contains { $0.action == "open-workbench" }, "带动作的通知不会被顺手清掉")
 
     // 关键行为：并行时状态被别的项目抢走，通知必须还在
     pet.applyState(.idle, message: "待机", detail: "别的项目在跑")
@@ -354,7 +353,7 @@ do {
     try? FileManager.default.removeItem(at: path)
 }
 
-// 6b) 点通知：日报 → 开弹窗；带会话 → 切会话；其余 → 只当已查看
+// 6b) 点通知：带会话 → 切会话；其余 → 只当已查看
 do {
     let pet = PetAnimation(manifest: manifest, random: SequenceRandom([0.0]).next)
     _ = pet.applyNotice(id: "n1", project: "dsh-assistant", state: .success, title: "任务完成了", detail: "自检",
@@ -362,26 +361,11 @@ do {
     check(pet.notices.first?.clickAction == .openSession("session-abc"),
           "带 sessionId 的完成通知 → 点击切到该会话", detail: "\(String(describing: pet.notices.first?.clickAction))")
 
-    _ = pet.applyNotice(id: "n2", project: "今天干了什么", state: .success, title: "已生成", detail: "x",
-                        action: "open-summary", sessionId: "session-abc")
-    check(pet.notices.first?.clickAction == .openSummary, "日报通知优先开弹窗（不抢会话切换）")
-
     _ = pet.applyNotice(id: "n3", project: "旧宿主", state: .success, title: "任务完成了", detail: "x")
     check(pet.notices.first?.clickAction == .dismiss, "没有 sessionId（老宿主）只当已查看")
 
     _ = pet.applyNotice(id: "n4", project: "空 id", state: .success, title: "x", detail: "x", sessionId: "")
     check(pet.notices.first?.clickAction == .dismiss, "空 sessionId 不能发出切会话指令")
-}
-
-// 6.5) 结果页底部提示：规范化的规则只有一份（PetSummaryText）
-do {
-    check(PetSummaryText.hint(nil).isEmpty, "没有提示 → 空（这一行收起来）")
-    check(PetSummaryText.hint("").isEmpty, "空串 → 空")
-    check(PetSummaryText.hint("   \n\t ").isEmpty, "只有空白 → 也算没有提示")
-    let text = "这次是全量重读今天的所有会话。在「设置 → 桌面宠物」里打开「任务后台总结」后，"
-        + "每次会话压缩会顺手提炼并留存，「今日总结」只补最后没压缩的增量。"
-    check(PetSummaryText.hint("  \(text)\n") == text, "有内容就原样保留（只去首尾空白）")
-    check(PetSummaryText.hint(text).contains("任务后台总结"), "提示要点名那个开关")
 }
 
 // 7) 气泡 / 窗口几何：测量与绘制同源（PetMetrics 是唯一算式）

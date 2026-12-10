@@ -9,8 +9,10 @@
  */
 
 import { mountPet } from './pet.js'
+import { mountWorkbench } from './workbench-host.js'
 import { createSettingsScope, Config } from './pet-settings.js'
 import { CONFIG_ENDPOINT, createConfigHandler } from './pet-endpoint.js'
+import { HIDDEN_ANALYSIS_DIR_NAME, basenameForDisplay } from './workbench-path-utils.js'
 
 export const name = 'dsh-assistant'
 
@@ -44,6 +46,10 @@ export const inject = ['sessions', 'settings']
 export async function apply(ctx, config = {}) {
   const logger = ctx.logger ?? console
   let pet
+  const workbench = mountWorkbench(ctx, logger, {
+    onPetNotice: (payload) => { pet?.pushNotice?.(payload) },
+  })
+  ctx.effect?.(() => () => { void workbench.stop() }, 'dsh-assistant: 独立工作台')
 
   try {
     // 配置的唯一来源：DSH 设置服务（0.2 写 profile 补丁 / 0.1 写 settings.yaml）→ 内存兜底。
@@ -55,6 +61,12 @@ export async function apply(ctx, config = {}) {
       eventCtx: ctx.root ?? ctx,
       logger,
       tuning: { version: await readVersion() },
+      isIgnoredSession: (session) => {
+        const sid = session?.header?.id ?? session?.id
+        if (sid && workbench.core?.isAnalysisSession?.(String(sid))) return true
+        const cwd = String(session?.header?.cwd ?? session?.cwd ?? '')
+        return Boolean(cwd && (basenameForDisplay(cwd) === HIDDEN_ANALYSIS_DIR_NAME || cwd.includes(`/${HIDDEN_ANALYSIS_DIR_NAME}/`) || cwd.includes(`\\${HIDDEN_ANALYSIS_DIR_NAME}\\`)))
+      },
     })
 
     try {

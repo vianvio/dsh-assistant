@@ -37,8 +37,6 @@ export const PetMessageKind = Object.freeze({
   NOTICE: 'notice',
   /** 宿主 → helper：清除通知（用户已查看该项目 / 会话销毁） */
   NOTICE_CLEAR: 'notice-clear',
-  /** 宿主 → helper：「今天干了什么」总结正文（markdown），本地留存 */
-  SUMMARY: 'summary',
   /** 宿主 → helper：配置（大小/气泡/动效/提示音），也可随时下发 */
   CONFIG: 'config',
   /** 宿主 → helper：让宠物做个动作（摸头/投喂/夸奖…） */

@@ -27,11 +27,6 @@ export const SETTINGS_NAMESPACE = 'dsh-assistant'
 
 /**
  * 设置面板上这块卡片/页面的显示名。
- *
- * 为什么放在契约里：结果页底部那句提示要写"在「设置 → XXX」里打开「任务后台总结」"，
- * 以前这两个名字（卡片名 + 开关名）是**手抄**进 pet-summary.js 的字符串，
- * 面板改名不会有任何测试变红。现在两个名字都从契约里取：
- * 卡片名用这个常量，开关名用 SETTINGS_FIELDS.backgroundSummary.label。
  */
 export const SETTINGS_DISPLAY_NAME = 'DSH小助手'
 
@@ -44,8 +39,8 @@ export const SETTINGS_DISPLAY_NAME = 'DSH小助手'
  *   enum    —— 不在 values 里就回默认
  */
 export const SETTINGS_FIELDS = Object.freeze({
-  // native: true 的字段会被下发给原生端（config 消息）。enabled / includeSubagents /
-  // backgroundSummary 是宿主内部行为，原生端不认它们。
+  // native: true 的字段会被下发给原生端（config 消息）。enabled / includeSubagents
+  // 是宿主内部行为，原生端不认它们。
   enabled: {
     kind: 'boolean', default: true, label: '启用',
     description: '启用桌面宠物（关闭后立即收起桌面窗口）',
@@ -78,10 +73,6 @@ export const SETTINGS_FIELDS = Object.freeze({
   includeSubagents: {
     kind: 'boolean', default: false, label: '含子 Agent',
     description: '允许子 Agent 的任务抢占宠物状态',
-  },
-  backgroundSummary: {
-    kind: 'boolean', default: false, label: '任务后台总结',
-    description: '任务后台总结：会话每次压缩时后台提炼已完成的部分并留存，「今日总结」只补最后没压缩的增量再合并（不开启则每次全量重读）',
   },
   autoInteract: {
     native: true,

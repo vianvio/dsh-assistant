@@ -113,7 +113,13 @@ test('进程：写阻塞标记换进程后必须复位（否则重启也救不�
     const firstPid = process_.pid
 
     // 对端还堵在 readDelayMs 里没读 stdin → 这条大消息必然触发背压
-    process_.send(createMessage(PetMessageKind.SUMMARY, { title: '压测', markdown: 'x'.repeat(512 * 1024) }))
+    process_.send(createMessage(PetMessageKind.NOTICE, {
+      id: 'stress:1',
+      project: '压测',
+      state: 'SUCCESS',
+      title: '压测',
+      detail: 'x'.repeat(512 * 1024),
+    }))
     assert.ok(
       await waitFor(() => process_.writeBlocked === true, 2000),
       '大消息没触发背压，用例失去意义',

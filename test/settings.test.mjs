@@ -69,7 +69,7 @@ test('设置：自动互动（开关 + 间隔秒数）归一化与夹取', () =>
 
 test('设置：组合配置只认白名单字段，schema 描述齐全', () => {
   assert.ok(WRITABLE_FIELDS.includes('scale'))
-  assert.ok(WRITABLE_FIELDS.includes('backgroundSummary'))
+  assert.ok(!WRITABLE_FIELDS.includes('backgroundSummary'), '宠物侧不再承载后台总结开关')
   if (PetConfig) {
     // 0.2 起字段是 volatile 引用（{ get() }），读值统一走 readConfig（插件自己也用它）
     const resolved = readConfig(PetConfig({ scale: 0.55, 乱写: 1 }))
@@ -144,7 +144,7 @@ test('设置作用域：优先 DSH 设置服务，读写都落到 namespace 段'
 
   // overridden 读的是"用户层里有没有这个字段"
   assert.equal(scope.overridden('scale'), true)
-  assert.equal(scope.overridden('backgroundSummary'), false)
+  assert.equal(scope.overridden('includeSubagents'), false)
 })
 
 test('回归：设置作用域不再用错签名调用 provider', () => {
@@ -241,7 +241,7 @@ test('设置作用域（0.2）：条目 id 就是 namespace，读引用、写走
   assert.equal(provider.live.乱写, undefined, '非白名单字段不许落到设置服务')
 
   assert.equal(scope.overridden('scale'), true, '写过的字段出现在用户层里')
-  assert.equal(scope.overridden('backgroundSummary'), false)
+  assert.equal(scope.overridden('includeSubagents'), false)
 })
 
 test('设置作用域（0.2）：DSH 设置页改的值经 loader/volatile-update 到达订阅者', async () => {
@@ -445,26 +445,13 @@ test('互动端点：动作白名单 + 未运行时报 409', async () => {
   assert.deepEqual(seen, ['feed'])
 })
 
-test('互动端点：summary 走宿主后台任务，不是原生动作', async () => {
-  const started = []
-  const handler = makeHandler(createMemoryScope(defaults), () => ({
-    isRunning: true,
-    summarize: () => { started.push('summary'); return true },
-  }))
+test('互动端点：summary 动作已下线（宠物端纯透传展示，不再触发日报）', async () => {
+  const handler = makeHandler(createMemoryScope(defaults), () => ({ isRunning: true }))
   const response = fakeResponse()
   await handler(fakeRequest({
     method: 'POST', url: `${CONFIG_ENDPOINT}/action`, body: { action: 'summary' },
   }), response)
-  assert.equal(response.state.status, 202)
-  assert.deepEqual(started, ['summary'])
-
-  // 总结正在跑 / helper 没起来时 summarize() 返回 false → 409
-  const busy = makeHandler(createMemoryScope(defaults), () => ({ isRunning: true, summarize: () => false }))
-  const conflict = fakeResponse()
-  await busy(fakeRequest({
-    method: 'POST', url: `${CONFIG_ENDPOINT}/action`, body: { action: 'summary' },
-  }), conflict)
-  assert.equal(conflict.state.status, 409)
+  assert.equal(response.state.status, 400)
 })
 
 test('查看上报：客户端说"我在看这个会话"，端点转给宿主清通知', async () => {
@@ -607,21 +594,15 @@ test('设置契约：字段清单只有一处（可写 / 下发 / 原生回写�
   for (const field of NATIVE_FIELDS) {
     assert.ok(WRITABLE_FIELDS.includes(field), `下发清单里的 ${field} 不在可写字段里`)
   }
-  for (const internal of ['enabled', 'includeSubagents', 'backgroundSummary']) {
+  for (const internal of ['enabled', 'includeSubagents']) {
     assert.ok(!NATIVE_FIELDS.includes(internal), `${internal} 是宿主内部字段，不该下发给原生端`)
   }
 })
 
-test('设置契约：面板显示名与开关名在提示文案里同源（改名会被顶红）', async () => {
+test('设置契约：面板显示名与契约同源（改名会被顶红）', async () => {
   const { readFileSync } = await import('node:fs')
   const { join } = await import('node:path')
-  const { summaryHint } = await import('../src/pet-summary.js')
-  const { SETTINGS_DISPLAY_NAME, SETTINGS_FIELDS } = await import('../src/pet-settings.js')
-
-  const hint = summaryHint({ backgroundSummary: false })
-  assert.ok(hint.includes(SETTINGS_DISPLAY_NAME), '提示里的卡片名要来自契约')
-  assert.ok(hint.includes(SETTINGS_FIELDS.backgroundSummary.label), '提示里的开关名要来自契约')
-  assert.equal(summaryHint({ backgroundSummary: true }), '', '开着的时候不念')
+  const { SETTINGS_DISPLAY_NAME } = await import('../src/pet-settings.js')
 
   // 面板自己也得用同一个名字（它是浏览器 bundle，只能手抄一份 —— 这条守着那份）
   const client = readFileSync(join(process.cwd(), 'src', 'client.js'), 'utf8')

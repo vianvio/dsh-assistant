@@ -1,0 +1,713 @@
+/**
+ * workbench-tools —— 专属「小助理」对话的工作台检索、引用解析与直接执行变更工具。
+ *
+ * 架构纪律：
+ *  1. 工具与旧式 requestId 彻底解耦：在专属「小助理」对话中直接触发。
+ *  2. 专属「小助理」对话保留 DSH 通用工具（读工作区文件、查代码、联网搜索等），此处仅追加工作台专用工具。
+ *  3. 当用户明确指示处理工作台记忆（清理冲突、核实/否定断言、更新事情、合并实体、增删关系、写入规则）时，
+ *     小助理应通过 `dsh_assistant_apply_changes` 直接落库执行完毕，并产出带「撤销本次变更」一键回滚的
+ *     执行回执卡（经 WorkbenchUserInputAdapter -> applyPlan() 记录完整 L1 审计与回滚快照），
+ *     绝不要只输出操作建议让用户自己点击。
+ */
+
+import { workbenchError } from './workbench-core.js'
+
+const str = { type: 'string' }
+const ids = { type: 'array', items: str }
+const objectSchema = (properties, required = []) => ({ type: 'object', properties, required, additionalProperties: false })
+const output = {
+  schema: { type: 'object', additionalProperties: true },
+  render: (_args, value) => [{ type: 'text', text: '<dsh-assistant:workbench-receipt>\n' + JSON.stringify(value) + '\n</dsh-assistant:workbench-receipt>' }],
+}
+
+export function registerWorkbenchTools(ctx, core) {
+  const registry = ctx?.get?.('tools') ?? ctx?.tools
+  if (!registry?.register) return () => {}
+
+  const definitions = [
+    {
+      name: 'dsh_assistant_read',
+      description: '读取工作台 L2 活事情档案、待核实/冲突断言、人物/项目实体、记忆关系图谱及 L1 FTS5 原始依据（纯只读）。修改工作台记忆前先读取最新版本与逐字依据。',
+      parameters: objectSchema({
+        query: str,
+        searchL1: str,
+        matterIds: ids,
+        itemIds: ids,
+        eventIds: ids,
+        evidenceIds: ids,
+        domainId: str,
+        includeGraph: { type: 'boolean' },
+        objectRefs: { type: 'array', items: objectSchema({ type: str, id: str }, ['type', 'id']) },
+      }),
+      run: (args, sessionId) => core.readForAgent(args, sessionId),
+    },
+    {
+      name: 'dsh_assistant_resolve_ref',
+      description: '解析用户消息中附带的工作台页面区域引用标记（如 @wb[ref_xxxx|matter|支付网关]）。传入 refIds 数组即可获取引用当时的完整界面快照、最新实时 L2 档案状态以及对应 L1 逐字原始依据。',
+      parameters: objectSchema({
+        refIds: ids,
+      }, ['refIds']),
+      run: (args, sessionId) => {
+        if (!core.sessionAllowed(sessionId)) throw workbenchError('SESSION_SCOPE', '工具只能在专属小助理会话中执行', 403)
+        return { resolved: core.resolveReferences(args.refIds ?? []) }
+      },
+    },
+    {
+      name: 'dsh_assistant_apply_changes',
+      description: '直接执行工作台 L2 记忆变更并立即落库生效，同时在对话流内展示带「撤销本次变更」一键回滚按钮的执行回执卡。支持操作：verify_claim / negate_claim / resolve_conflict / update_matter / update_entity / merge_entities / mark_not_same / upsert_relation / remove_relation / upsert_directive；也可传 proposalId（及可选 action=apply|reject）直接应用或驳回历史残留的待确认提案。当主人让你清理冲突、核实/否定断言、更新事情、合并实体、记录规则或直接「你操作掉」时，必须调用本工具直接办完并简明汇报结果，绝不要只给操作建议或让主人自己去点按钮；仅当存在真实业务歧义无法代拍板时，先简短问清再执行。',
+      parameters: objectSchema({
+        title: str,
+        rationale: str,
+        proposalId: str,
+        action: { type: 'string', enum: ['apply', 'reject'] },
+        changeIds: ids,
+        changes: {
+          type: 'array',
+          items: objectSchema({
+            id: str,
+            op: {
+              type: 'string',
+              enum: [
+                'verify_claim',
+                'negate_claim',
+                'resolve_conflict',
+                'update_matter',
+                'update_entity',
+                'merge_entities',
+                'mark_not_same',
+                'upsert_relation',
+                'remove_relation',
+                'upsert_directive',
+              ],
+            },
+            targetKind: str,
+            targetId: str,
+            label: str,
+            beforeSummary: str,
+            afterSummary: str,
+            patch: { type: 'object', additionalProperties: true },
+            evidenceIds: ids,
+            expectedVersion: { type: 'integer' },
+          }, ['op', 'afterSummary']),
+        },
+      }),
+      run: (args, sessionId, callId) => core.applyChanges(args, sessionId, callId),
+    },
+    {
+      name: 'dsh_assistant_handoff_session',
+      description: '将涉及改代码、修 Bug、实现功能或仓库排查的任务打包转交到目标业务工作区：创建持久闭环工单并在目标工作区启动独立 Worker 会话（同仓并发写时按策略自动启用 git worktree 隔离），返回带实时状态与「打开该工作会话 ↗」按钮的工单回执卡。小助理作为信息与事务管家不直接改业务代码，遇到改代码需求请直接调用本工具转交执行。',
+      parameters: objectSchema({
+        title: str,
+        objective: str,
+        workspacePath: str,
+        matterId: str,
+        contextSummary: str,
+        constraints: ids,
+        idempotencyKey: str,
+        isolationMode: { type: 'string', enum: ['auto', 'shared', 'worktree'] },
+        writeIntent: { type: 'string', enum: ['write', 'readonly'] },
+        priority: { type: 'string', enum: ['normal', 'high'] },
+      }, ['title', 'objective']),
+      run: (args, sessionId) => core.handoffToWorkSession(args, sessionId),
+    },
+    {
+      name: 'dsh_assistant_ticket_list',
+      description: '只读查询当前所有闭环执行工单的结构化全貌（含状态分桶计数、工作区、当前阶段、待拍板卡点与最新回流结论）。在向在途任务追补指令、回答主人“现在跑着的几个任务怎么样了”或路由消歧前，请先调用本工具获取准确 ticketId，绝不靠记忆猜测会话。',
+      parameters: objectSchema({
+        status: { type: 'string', enum: ['all', 'active', 'triage', 'healthy', 'queued', 'working', 'waiting_human', 'reviewable', 'failed', 'done', 'cancelled', 'archived'] },
+        workspace: str,
+        matterId: str,
+        limit: { type: 'integer' },
+      }),
+      run: (args) => core.listTickets({
+        status: args.status && args.status !== 'all' ? args.status : null,
+        workspace: args.workspace ?? null,
+        matterId: args.matterId ?? null,
+        limit: args.limit ?? 50,
+      }),
+    },
+    {
+      name: 'dsh_assistant_ticket_command',
+      description: '向指定在途闭环工单下发追补路由或状态指令：followup（向原 Worker 会话追补需求，常规用 queue、紧急中途纠偏用 steer）、decide（回复 waiting_human 拍板选项/说明）、accept（验收闭环）、retry（失败或卡死后重试/重开会话）、cancel（取消中止）、reopen（重开已闭环工单）。调用前请确保已通过 dsh_assistant_ticket_list 精确确认 ticketId。',
+      parameters: objectSchema({
+        ticketId: str,
+        action: { type: 'string', enum: ['followup', 'decide', 'accept', 'retry', 'cancel', 'reopen'] },
+        deliveryMode: { type: 'string', enum: ['queue', 'steer'] },
+        message: str,
+        selectedOption: str,
+        isRework: { type: 'boolean' },
+        newSession: { type: 'boolean' },
+        reason: str,
+        operationId: str,
+      }, ['ticketId', 'action']),
+      run: (args) => core.executeTicketCommand(args.ticketId, { ...args, actor: 'router' }),
+    },
+    {
+      name: 'dsh_assistant_recordings',
+      description: '小助理内置「无感连续双耳 + H20 快慢双轨」正交听觉中枢（耳朵）工具（0 LLM 确定性执行）：物理环境麦由钉钉 A1 蓝牙主耳与 Mac 内置麦互斥仲裁（A1 实时收音时立即释放 Mac 麦克风灭橙点，同时保持 Mac 系统音频 Process Tap `system_only` 独立常驻并行监听视频/网会音频，带外放回声同窗去重与媒体声纹防污染）；支持私有 NVIDIA H20 快慢双轨语音中枢（快轨 Qwen3-ASR-1.7B 真流式 <1s 出字、禁建 pending；慢轨 ClearerVoice + pyannote 4 + FireRedASR2-LLM + ForcedAligner + ERes2NetV2 + Qwen3-14B-FP8 5 步精修以 v2 叠层回填）与断网 1.5s 无感回落本地 MLX 兜底。支持：status（双耳仲裁/各听觉源/H20 与本地 ASR 双轨状态/慢轨队列/现场上下文）、asr_health（主动探测 H20 显存与各模型就绪状态）、recent（刚听到的实时片段+快轨实时草稿+关联事情）、live_context（近 5-10 分钟活跃说话人/关系/关联事项/口头待办）、list（全部多源录音归档及精修状态）、sync（离线同步与跨源去重）、mute / unmute（临时静音/恢复）、transcribe（入队转写）、refine（触发 H20 慢轨 5 步精修：传 taskUuid 精修单条或 sinceDays+limit 批量精修近期录音）、search（毫秒级检索最新精修逐字稿）、voiceprints（查看已建声纹库与待确认聚类）、resolve_voiceprint（指认待确认音频身份并回填历史记录与关系）、migrate_voiceprints（Phase 3：将已确认声纹档案调用 H20 重提 192 维 ERes2NetV2 质心）、cleanup_voiceprint_fragments（Phase 3：预览或清理历史碎片化待确认声纹）。严禁自己写脚本连蓝牙或手动转写，请直接调用本工具。',
+      parameters: objectSchema({
+        action: {
+          type: 'string',
+          enum: [
+            'status',
+            'asr_health',
+            'recent',
+            'live_context',
+            'list',
+            'sync',
+            'mute',
+            'unmute',
+            'transcribe',
+            'refine',
+            'search',
+            'voiceprints',
+            'resolve_voiceprint',
+            'migrate_voiceprints',
+            'cleanup_voiceprint_fragments',
+            'mcp_tools',
+            'mcp_call',
+            'dstn_directory',
+            'dstn_pair',
+          ],
+        },
+        providerId: str,
+        sourceId: str,
+        sinceMinutes: { type: 'integer' },
+        sinceDays: { type: 'integer' },
+        fullSync: { type: 'boolean' },
+        date: str,
+        windowMinutes: { type: 'integer' },
+        query: str,
+        reason: str,
+        taskUuid: str,
+        pendingId: str,
+        profileId: str,
+        resolveAction: { type: 'string', enum: ['owner', 'person', 'ignore'] },
+        isOwner: { type: 'boolean' },
+        personName: str,
+        personId: str,
+        relationToOwner: str,
+        toolName: str,
+        toolArgs: { type: 'object', additionalProperties: true },
+        pairCode: str,
+        force: { type: 'boolean' },
+        sync: { type: 'boolean' },
+        dryRun: { type: 'boolean' },
+        legacyEnginesOnly: { type: 'boolean' },
+        highValueOnly: { type: 'boolean' },
+        cleanupLegacyFragments: { type: 'boolean' },
+        minAudioBytes: { type: 'integer' },
+        minEvents: { type: 'integer' },
+        maxSampleCount: { type: 'integer' },
+        maxDurationMs: { type: 'integer' },
+        limit: { type: 'integer' },
+      }, ['action']),
+      run: async (args) => {
+        if (args.action === 'status') {
+          return {
+            ...core.audioStatus(),
+            liveContext: core.liveAudioContext({ windowMinutes: args.windowMinutes ?? 10 }),
+          }
+        }
+        if (args.action === 'asr_health') {
+          return core.asrHealth({ force: args.force !== false })
+        }
+        if (args.action === 'recent') {
+          return {
+            ...core.recentHeard({
+              limit: args.limit ?? 30,
+              sinceMinutes: args.sinceMinutes ?? 60,
+              sourceId: args.sourceId ?? null,
+              providerId: args.providerId ?? null,
+            }),
+            liveContext: core.liveAudioContext({ windowMinutes: args.windowMinutes ?? 10 }),
+          }
+        }
+        if (args.action === 'live_context') {
+          return core.liveAudioContext({ windowMinutes: args.windowMinutes ?? 10 })
+        }
+        if (args.action === 'list') return core.listRecordings()
+        if (args.action === 'sync') {
+          return core.syncRecordings({
+            limit: args.limit,
+            providerId: args.providerId ?? null,
+            sinceDays: args.sinceDays,
+            fullSync: Boolean(args.fullSync),
+            date: args.date,
+            taskUuid: args.taskUuid,
+          })
+        }
+        if (args.action === 'mute') {
+          return core.setAudioMuted({ muted: true, reason: args.reason || 'assistant_tool_mute' })
+        }
+        if (args.action === 'unmute') {
+          return core.setAudioMuted({ muted: false, reason: args.reason || 'assistant_tool_unmute' })
+        }
+        if (args.action === 'transcribe') return core.transcribeRecording(args.taskUuid, { force: Boolean(args.force) })
+        if (args.action === 'refine') {
+          if (args.taskUuid) {
+            return core.refineRecording(args.taskUuid, { force: Boolean(args.force), sync: Boolean(args.sync) })
+          }
+          return core.batchRefineRecordings({
+            sinceDays: args.sinceDays ?? 30,
+            limit: args.limit ?? 20,
+            force: Boolean(args.force),
+            highValueOnly: args.highValueOnly !== false,
+            cleanupLegacyFragments: Boolean(args.cleanupLegacyFragments),
+            ...(args.minAudioBytes != null ? { minAudioBytes: args.minAudioBytes } : {}),
+            ...(args.minEvents != null ? { minEvents: args.minEvents } : {}),
+          })
+        }
+        if (args.action === 'search') return core.searchRecordings(args.query ?? '', { limit: args.limit ?? 20 })
+        if (args.action === 'voiceprints') return core.listVoiceprints()
+        if (args.action === 'resolve_voiceprint') {
+          return core.resolveVoiceprint(args.pendingId, {
+            action: args.resolveAction,
+            isOwner: args.isOwner,
+            personName: args.personName,
+            personId: args.personId,
+            relationToOwner: args.relationToOwner,
+          })
+        }
+        if (args.action === 'migrate_voiceprints') {
+          return core.migrateVoiceprintsToRemote({ force: Boolean(args.force) })
+        }
+        if (args.action === 'cleanup_voiceprint_fragments') {
+          return core.cleanupVoiceprintFragments({
+            legacyEnginesOnly: args.legacyEnginesOnly !== false,
+            maxSampleCount: args.maxSampleCount,
+            maxDurationMs: args.maxDurationMs,
+            dryRun: Boolean(args.dryRun),
+          })
+        }
+        if (args.action === 'mcp_tools') {
+          return core.listAudioMcpTools({ force: Boolean(args.force) })
+        }
+        if (args.action === 'mcp_call') {
+          return core.callAudioMcpTool({
+            name: args.toolName,
+            arguments: args.toolArgs && typeof args.toolArgs === 'object' ? args.toolArgs : {},
+          })
+        }
+        if (args.action === 'dstn_directory') {
+          return core.dstnListDirectory()
+        }
+        if (args.action === 'dstn_pair') {
+          return core.dstnPairMcp({ code: args.pairCode })
+        }
+        throw workbenchError('INVALID_ACTION', '不支持的录音工具动作')
+      },
+    },
+    {
+      name: 'dsh_assistant_daily_todo',
+      description: '管理「今日 Todo」双主体工作台（我的每日任务/动态计划 owner="user" + 助理每日代办 owner="assistant"）与三分区待办（每日任务 / 正在推进的工作 / 今天已完成的工作）。支持：list（查今日清单）、add（新建待办/推进项，asTemplate=true 设为例行）、update（编辑/勾选完成/更新步骤 checklist/已读消红 markFindingsRead/撤销/暂缓/置顶）、delete、refresh（每小时重排）、promote_ticket（派工单）、list_templates / add_template / update_template / delete_template（管理静态例行 static、动态计划 plan_generated 与助理每日代办 assistant_routine）、generate_plan_today（为动态计划生成今日可执行项目）、run_routine（立即执行助理每日代办）、list_routine_runs（查看动态计划或助理代办的历史运行报告）。',
+      parameters: objectSchema({
+        action: {
+          type: 'string',
+          enum: [
+            'list',
+            'add',
+            'update',
+            'delete',
+            'refresh',
+            'promote_ticket',
+            'list_templates',
+            'add_template',
+            'update_template',
+            'delete_template',
+            'generate_plan_today',
+            'run_routine',
+            'list_routine_runs',
+          ],
+        },
+        day: str,
+        bucket: { type: 'string', enum: ['daily', 'in_progress', 'done'] },
+        owner: { type: 'string', enum: ['user', 'assistant'] },
+        generationMode: { type: 'string', enum: ['static', 'plan_generated', 'assistant_routine'] },
+        todoId: str,
+        templateId: str,
+        title: str,
+        summary: str,
+        notes: str,
+        planSpec: { type: 'object', additionalProperties: true },
+        executionPrompt: str,
+        scheduleTime: str,
+        scheduleDays: ids,
+        notifyPolicy: { type: 'string', enum: ['always', 'only_on_new_findings'] },
+        priority: { type: 'integer' },
+        status: { type: 'string', enum: ['open', 'in_progress', 'waiting', 'reviewable', 'blocked', 'failed', 'done', 'snoozed', 'cancelled'] },
+        pinned: { type: 'boolean' },
+        enabled: { type: 'boolean' },
+        snoozeUntil: str,
+        matterId: str,
+        workspacePath: str,
+        objective: str,
+        asTemplate: { type: 'boolean' },
+        force: { type: 'boolean' },
+        async: { type: 'boolean' },
+        markFindingsRead: { type: 'boolean' },
+        checklist: {
+          type: 'array',
+          items: objectSchema({
+            text: str,
+            done: { type: 'boolean' },
+          }, ['text']),
+        },
+        callbackKey: str,
+        externalRef: str,
+        limit: { type: 'integer' },
+      }, ['action']),
+      run: async (args) => {
+        switch (args.action) {
+          case 'list':
+            return core.listDailyTodos({ day: args.day, bucket: args.bucket ?? null })
+          case 'add':
+            return core.createDailyTodo({
+              day: args.day,
+              bucket: args.bucket,
+              title: args.title,
+              summary: args.summary ?? args.notes,
+              priority: args.priority,
+              matterId: args.matterId,
+              workspacePath: args.workspacePath,
+              asTemplate: Boolean(args.asTemplate),
+              checklist: args.checklist,
+              callbackKey: args.callbackKey,
+              externalRef: args.externalRef,
+              pinned: args.pinned,
+            })
+          case 'update':
+            return core.updateDailyTodo(args.todoId, {
+              title: args.title,
+              summary: args.summary,
+              priority: args.priority,
+              status: args.status,
+              bucket: args.bucket,
+              pinned: args.pinned,
+              snoozeUntil: args.snoozeUntil,
+              matterId: args.matterId,
+              workspacePath: args.workspacePath,
+              checklist: args.checklist,
+              markFindingsRead: args.markFindingsRead,
+            })
+          case 'delete':
+            return core.deleteDailyTodo(args.todoId)
+          case 'refresh':
+            return core.refreshDailyTodos({ force: args.force !== false })
+          case 'promote_ticket':
+            return core.promoteDailyTodoToTicket(args.todoId, {
+              workspacePath: args.workspacePath,
+              objective: args.objective,
+              matterId: args.matterId,
+            })
+          case 'list_templates':
+            return core.listDailyTodoTemplates({
+              owner: args.owner ?? null,
+              generationMode: args.generationMode ?? null,
+            })
+          case 'add_template':
+            return core.createDailyTodoTemplate({
+              owner: args.owner,
+              generationMode: args.generationMode,
+              title: args.title,
+              notes: args.notes ?? args.summary ?? '',
+              planSpec: args.planSpec,
+              executionPrompt: args.executionPrompt,
+              scheduleTime: args.scheduleTime,
+              scheduleDays: args.scheduleDays,
+              notifyPolicy: args.notifyPolicy,
+              priority: args.priority,
+              matterId: args.matterId,
+              workspacePath: args.workspacePath,
+              enabled: args.enabled !== false,
+            })
+          case 'update_template':
+            return core.updateDailyTodoTemplate(args.templateId, {
+              owner: args.owner,
+              generationMode: args.generationMode,
+              title: args.title,
+              notes: args.notes ?? args.summary,
+              planSpec: args.planSpec,
+              executionPrompt: args.executionPrompt,
+              scheduleTime: args.scheduleTime,
+              scheduleDays: args.scheduleDays,
+              notifyPolicy: args.notifyPolicy,
+              priority: args.priority,
+              matterId: args.matterId,
+              workspacePath: args.workspacePath,
+              enabled: args.enabled,
+            })
+          case 'delete_template':
+            return core.deleteDailyTodoTemplate(args.templateId)
+          case 'generate_plan_today':
+            return core.generateDailyPlan(args.templateId, {
+              day: args.day,
+              force: args.force !== false,
+            })
+          case 'run_routine':
+            return core.runAssistantRoutine(args.templateId, {
+              day: args.day,
+              force: args.force !== false,
+              async: Boolean(args.async),
+            })
+          case 'list_routine_runs':
+            return core.listDailyRoutineRuns({
+              templateId: args.templateId ?? null,
+              owner: args.owner ?? null,
+              day: args.day ?? null,
+              limit: args.limit ?? 20,
+            })
+          default:
+            throw workbenchError('INVALID_ACTION', '不支持的今日待办工具动作')
+        }
+      },
+    },
+    {
+      name: 'dsh_assistant_infra',
+      description: '管理「四层资源抽象底座（本体×任务×算力×存储）」、「云算力自保护沙箱（v1/v2/v3）」与「加密云存储同步总线（rclone + Google Drive 双区隔离）」。支持动作：overview（四层全貌与状态）、upsert_compute（登记/更新算力单元）、upsert_storage（登记/更新存储单元与分区）、upsert_task（登记/更新任务↔算力↔沙箱映射）、sandbox_status（查看沙箱版本/防线/自检/隔离概况）、sandbox_audit（执行沙箱自检与 0-LLM 防火墙红队回归）、sandbox_generate_manifest（为单云任务生成 v1 最小权限 GitHub Actions / Docker 加固模板与独立 HMAC 密钥，严禁导出本地隐私任务或主备密区）、sandbox_ingest_envelope（将云端回流 JSON 信封送入 0-LLM 防火墙校验入库或隔离）、quarantine_list（查看或处置被拦截隔离的可疑信封）、sync_status（探测 rclone 与加密云存储双区状态/OAuth 引导）、sync_now（触发 SQLite 加密热备、A1 录音冷归档与单任务投递区双向同步）、sandbox_upgrade（通过安全门控平滑演进沙箱版本 v1→v2→v3）。',
+      parameters: objectSchema({
+        action: {
+          type: 'string',
+          enum: [
+            'overview',
+            'upsert_compute',
+            'upsert_storage',
+            'upsert_task',
+            'sandbox_status',
+            'sandbox_audit',
+            'sandbox_generate_manifest',
+            'sandbox_ingest_envelope',
+            'sandbox_upgrade',
+            'quarantine_list',
+            'quarantine_resolve',
+            'sync_status',
+            'sync_now',
+          ],
+        },
+        compute: { type: 'object', additionalProperties: true },
+        storage: { type: 'object', additionalProperties: true },
+        task: { type: 'object', additionalProperties: true },
+        taskId: str,
+        computeUnitId: str,
+        target: { type: 'string', enum: ['github_actions', 'docker_container'] },
+        scheduleCron: str,
+        image: str,
+        rotateSecret: { type: 'boolean' },
+        egressAllowlist: ids,
+        envelope: { type: 'object', additionalProperties: true },
+        sourcePath: str,
+        persistToMemory: { type: 'boolean' },
+        includeRedTeam: { type: 'boolean' },
+        version: str,
+        changelog: str,
+        quarantineId: str,
+        status: str,
+        note: str,
+        scopes: ids,
+        taskIds: ids,
+        olderThanDays: { type: 'integer' },
+        dryRun: { type: 'boolean' },
+        refreshSync: { type: 'boolean' },
+        limit: { type: 'integer' },
+      }, ['action']),
+      run: async (args) => {
+        switch (args.action) {
+          case 'overview':
+            return core.infraOverview({ refreshSync: Boolean(args.refreshSync) })
+          case 'upsert_compute':
+            return core.upsertInfraCompute(args.compute ?? {})
+          case 'upsert_storage':
+            return core.upsertInfraStorage(args.storage ?? {})
+          case 'upsert_task':
+            return core.upsertInfraTask(args.task ?? {})
+          case 'sandbox_status':
+            return core.sandboxStatus()
+          case 'sandbox_audit':
+            return core.runSandboxAudit({ includeRedTeam: args.includeRedTeam !== false })
+          case 'sandbox_generate_manifest':
+            return core.generateSandboxManifest({
+              taskId: args.taskId,
+              target: args.target ?? 'github_actions',
+              scheduleCron: args.scheduleCron,
+              image: args.image,
+              rotateSecret: Boolean(args.rotateSecret),
+              egressAllowlist: args.egressAllowlist,
+            })
+          case 'sandbox_ingest_envelope':
+            return core.ingestSandboxEnvelope({
+              envelope: args.envelope,
+              taskId: args.taskId,
+              computeUnitId: args.computeUnitId,
+              sourcePath: args.sourcePath,
+              persistToMemory: args.persistToMemory !== false,
+            })
+          case 'sandbox_upgrade':
+            return core.upgradeSandboxProfile({
+              version: args.version,
+              changelog: args.changelog,
+            })
+          case 'quarantine_list':
+            return core.listSandboxQuarantine({
+              status: args.status ?? null,
+              taskId: args.taskId ?? null,
+              limit: args.limit ?? 50,
+            })
+          case 'quarantine_resolve':
+            return core.resolveSandboxQuarantine(args.quarantineId, {
+              status: args.status ?? 'reviewed_dismissed',
+              note: args.note ?? '',
+            })
+          case 'sync_status':
+            return core.cloudSyncStatus()
+          case 'sync_now':
+            return core.runCloudSync({
+              scopes: args.scopes ?? ['all'],
+              dryRun: Boolean(args.dryRun),
+              olderThanDays: args.olderThanDays !== undefined ? args.olderThanDays : 14,
+              taskIds: args.taskIds ?? null,
+            })
+          default:
+            throw workbenchError('INVALID_ACTION', '不支持的四层资源与沙箱工具动作')
+        }
+      },
+    },
+  ]
+
+  const callbackDefinitions = [
+    {
+      name: 'dsh_assistant_todo_callback',
+      description: '向「今日 Todo」正在推进的工作秒级回传实时进度、阶段、阻塞或完成状态（无需等每小时刷新；专属小助理会话与助理每日代办隔离会话均可调用）。支持按 todoId / callbackKey / externalRef / runId 路由（在助理每日代办会话内缺省自动路由到当前代办项）与 eventKey 幂等去重；传入 autoCreate=true 时可按外部引用自动建项；上报 status=done/completed 自动归入「今天已完成的工作」。',
+      parameters: objectSchema({
+        todoId: str,
+        runId: str,
+        callbackKey: str,
+        externalRef: str,
+        eventKey: str,
+        autoCreate: { type: 'boolean' },
+        title: str,
+        status: { type: 'string', enum: ['in_progress', 'working', 'waiting', 'blocked', 'reviewable', 'failed', 'done', 'completed', 'cancelled'] },
+        phase: str,
+        progressPercent: { type: 'integer' },
+        todoProgress: objectSchema({
+          completed: { type: 'integer' },
+          total: { type: 'integer' },
+          current: str,
+        }, ['completed', 'total']),
+        summary: str,
+        headline: str,
+        hasNewFindings: { type: 'boolean' },
+        reportMarkdown: str,
+        items: {
+          type: 'array',
+          items: { type: 'object', additionalProperties: true },
+        },
+        newSeenKeys: ids,
+        needsAttention: { type: 'boolean' },
+        waitReason: str,
+        workspacePath: str,
+        matterId: str,
+      }),
+      run: (args, sessionId) => core.receiveDailyTodoCallback(args, {
+        channel: 'tool',
+        actor: core.isRoutineSession?.(sessionId) ? 'assistant_routine' : 'assistant_tool',
+        sessionId,
+      }),
+    },
+  ]
+
+  const workerDefinitions = [
+    {
+      name: 'dsh_assistant_worker_report',
+      description: '向小助理工作台回传当前受管工单的结构化状态报告（仅受管 Worker 会话可见）。本轮交付可验收（reviewable）、遇到需主人拍板/阻塞（waiting_human）、阶段进展（progress）或执行失败（failed）时调用。严守注意力预算：headline ≤ 80 字，结论先行，禁止粘贴长日志。',
+      parameters: objectSchema({
+        ticketId: str,
+        kind: { type: 'string', enum: ['progress', 'waiting_human', 'reviewable', 'failed'] },
+        headline: str,
+        deliverables: {
+          type: 'array',
+          items: objectSchema({
+            kind: { type: 'string', enum: ['file', 'commit', 'doc', 'test', 'command', 'other'] },
+            ref: str,
+            summary: str,
+          }, ['kind', 'ref', 'summary']),
+        },
+        verification: objectSchema({
+          status: { type: 'string', enum: ['passed', 'partial', 'skipped', 'failed'] },
+          command: str,
+          summary: str,
+        }, ['status']),
+        decisionNeeded: objectSchema({
+          question: str,
+          options: ids,
+          recommended: str,
+          blocking: { type: 'boolean' },
+        }, ['question']),
+        nextSuggestion: str,
+      }, ['kind', 'headline']),
+      run: (args, sessionId, callId) => core.submitWorkerReport(args, sessionId, callId),
+    },
+  ]
+
+  const disposers = []
+  try {
+    for (const def of definitions) {
+      const { run, ...schema } = def
+      disposers.push(registry.register({
+        ...schema,
+        output,
+        timeoutMs: 30_000,
+        isConcurrencySafe: () => ['dsh_assistant_read', 'dsh_assistant_resolve_ref', 'dsh_assistant_ticket_list'].includes(schema.name),
+        async execute(args, exec) {
+          const sessionId = exec.agent?.id
+          if (!sessionId || core.isAnalysisSession?.(sessionId) || core.isRoutineSession?.(sessionId) || !core.sessionAllowed(sessionId)) {
+            throw workbenchError('SESSION_SCOPE', '工具只能在专属小助理会话中执行', 403)
+          }
+          if (exec.signal?.aborted) throw workbenchError('ABORTED', '操作已取消', 409)
+          const value = await run(args ?? {}, sessionId, exec.callId)
+          return JSON.parse(JSON.stringify(value))
+        },
+      }, { when: ({ agent }) => !core.isAnalysisSession?.(agent?.id) && !core.isRoutineSession?.(agent?.id) && core.sessionAllowed(agent?.id) }))
+    }
+    for (const def of callbackDefinitions) {
+      const { run, ...schema } = def
+      disposers.push(registry.register({
+        ...schema,
+        output,
+        timeoutMs: 15_000,
+        isConcurrencySafe: () => false,
+        async execute(args, exec) {
+          const sessionId = exec.agent?.id
+          const allowed = Boolean(sessionId && !core.isAnalysisSession?.(sessionId) && (core.sessionAllowed(sessionId) || core.isRoutineSession?.(sessionId)))
+          if (!allowed) {
+            throw workbenchError('SESSION_SCOPE', '此进度回调工具仅限专属小助理会话或助理每日代办会话执行', 403)
+          }
+          if (exec.signal?.aborted) throw workbenchError('ABORTED', '操作已取消', 409)
+          const value = await run(args ?? {}, sessionId, exec.callId)
+          return JSON.parse(JSON.stringify(value))
+        },
+      }, { when: ({ agent }) => !core.isAnalysisSession?.(agent?.id) && (core.sessionAllowed(agent?.id) || Boolean(core.isRoutineSession?.(agent?.id))) }))
+    }
+    for (const def of workerDefinitions) {
+      const { run, ...schema } = def
+      disposers.push(registry.register({
+        ...schema,
+        output,
+        timeoutMs: 15_000,
+        isConcurrencySafe: () => false,
+        async execute(args, exec) {
+          const sessionId = exec.agent?.id
+          if (!sessionId || core.isAnalysisSession?.(sessionId) || core.isRoutineSession?.(sessionId) || !core.isManagedWorkerSession?.(sessionId)) {
+            throw workbenchError('WORKER_SCOPE', '此回流工具仅限小助理派发的受管 Worker 会话调用', 403)
+          }
+          if (exec.signal?.aborted) throw workbenchError('ABORTED', '操作已取消', 409)
+          const value = await run(args ?? {}, sessionId, exec.callId)
+          return JSON.parse(JSON.stringify(value))
+        },
+      }, { when: ({ agent }) => !core.isAnalysisSession?.(agent?.id) && !core.isRoutineSession?.(agent?.id) && Boolean(core.isManagedWorkerSession?.(agent?.id)) }))
+    }
+  } catch (error) {
+    for (const d of disposers.reverse()) d()
+    throw error
+  }
+  return () => { for (const d of disposers.reverse()) d() }
+}

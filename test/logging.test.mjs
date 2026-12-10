@@ -32,13 +32,16 @@ const USER_FACING = [
   'src/pet.js',
   'src/pet-settings.js',
   'src/pet-endpoint.js',
-  'src/pet-summary.js',
-  'src/pet-summary-agent.js',
-  'src/pet-summary-corpus.js',
 ]
 
 /** 唯一的例外：浏览器端 bundle 跑在面板里，没有宿主 logger（日志一律走宿主侧）。 */
-const NO_LOGGER_BY_DESIGN = ['src/client.js']
+const NO_LOGGER_BY_DESIGN = [
+  'src/client.js',
+  'src/workbench-view.js',
+  'src/workbench-graph-view.js',
+  'src/workbench-references.js',
+  'src/workbench-workspace-view.js',
+]
 
 /** src 下所有宿主模块（浏览器 bundle 除外）。 */
 function hostModules() {
@@ -67,10 +70,6 @@ const DELIBERATE_SILENT_CATCHES = [
   ['src/pet-settings.js', '路径拼不出来就只用插件自身'],
   ['src/pet-settings.js', '换下一个位置'],
   ['src/pet-settings.js', '观察者自己炸了不影响写入'],
-  ['src/pet-summary-agent.js', '读不出来就跳过这一个会话'],
-  ['src/pet-summary-agent.js', '读不到就用 cwd 兜底'],
-  ['src/pet-summary-store.js', '已经被人清掉了'],
-  ['src/pet-summary-store.js', '别人抢先清了'],
 ]
 
 /**
@@ -99,7 +98,7 @@ function silentCatches(source) {
 test('日志：盘点自己会漏的话就没意义 —— IO 模块必须逐个有日志通道（名单从文件系统推）', () => {
   const files = ioModules()
   // 识别器本身也要被守：模式写坏了（比如漏了 node:fs）会让这条用例变成空转
-  for (const must of ['src/pet-summary-store.js', 'src/pet-summary-activity.js', 'src/pet-process.js']) {
+  for (const must of ['src/pet-process.js', 'src/workbench-memory-store.js']) {
     assert.ok(files.includes(must), `识别器漏了碰 IO 的模块：${must}（实际认出 ${files.join(', ')}）`)
   }
   const noLog = files.filter((file) => !/logger\??\.(debug|info|warn|error)\??\.\(/u.test(read(file)))
@@ -162,29 +161,4 @@ test('日志：空 catch 全部有据可查（新增一条没登记的就红）'
     '这些 catch 什么都不做，也没登记理由（要么补日志，要么写清为什么可以咽下去并登记）：\n'
     + `  ${unregistered.join('\n  ')}`,
   )
-})
-
-test('日志：日志级别与"有多吵"匹配（逐条目/逐会话的写在 debug，结果写在 info）', () => {
-  const agent = read('src/pet-summary-agent.js')
-  // 一次日报要开 N+1 个隐藏会话：这条落在 info 上就是每跑一次刷 N 行
-  assert.match(agent, /logger\.debug\?\.\(`dsh-assistant: 总结会话已启动/u, '逐会话的启动日志必须在 debug 上')
-  assert.ok(!/logger\.info\?\.\(`dsh-assistant: 总结会话已启动/u.test(agent), '不要退回 info')
-
-  // 结果行必须在 info（默认可见），否则"日报什么时候跑完的"用户看不到
-  const summary = read('src/pet-summary.js')
-  assert.match(summary, /logger\.info\?\.\(\s*`dsh-assistant: 今日总结完成/u, '结果要落在 info 上')
-
-  // 一次日报只留一条 info：全量模式一条、增量模式一条
-  const infoLines = summary.match(/logger\.info\?\.\(\s*`dsh-assistant: 今日总结完成/gu) ?? []
-  assert.equal(infoLines.length, 2, '两条路径各一条结果日志（多出来就是重复记账）')
-})
-
-test('日志：结果行带得动账（能复算：读了多少 / 跳过多少 / 用时）', () => {
-  const summary = read('src/pet-summary.js')
-  const pet = read('src/pet.js')
-  for (const [file, source] of [['src/pet-summary.js', summary], ['src/pet.js', pet]]) {
-    const usesScan = /scan\?\.(read|skipped)/u.test(source)
-    assert.ok(usesScan, `${file} 的结果日志要带上"读了多少 / 预筛跳过多少"（否则变快变慢只能靠猜）`)
-  }
-  assert.match(summary, /用时 \$\{Date\.now\(\) - startedAt\}ms/u, '结果日志要带用时')
 })

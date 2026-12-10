@@ -44,3 +44,35 @@ swiftc -swift-version 5 -O "${LIB[@]}" "$ROOT/native/Tests/main.swift" -o "$OUT"
 export DSH_ASSISTANT_CONFIG_FIXTURE="$ROOT/test/fixtures/config-normalization.json"
 
 "$OUT"
+
+# ③ A1 BLE 采集器全量 typecheck 与核心协议断言
+A1_SOURCES=("$ROOT"/native-a1/Sources/*.swift)
+if [[ -e "${A1_SOURCES[0]}" ]]; then
+  A1_LIB=()
+  for file in "${A1_SOURCES[@]}"; do
+    [[ "$(basename "$file")" == "main.swift" ]] && continue
+    A1_LIB+=("$file")
+  done
+  A1_OUT="$WORK/a1-checks"
+  echo "[test-swift] ③ A1 采集器全量 typecheck：${#A1_SOURCES[@]} 个文件"
+  swiftc -swift-version 5 -typecheck "${A1_SOURCES[@]}"
+  echo "[test-swift] ④ 编译并运行 A1 核心断言：${#A1_LIB[@]} 个文件 + native-a1/Tests/main.swift"
+  swiftc -swift-version 5 -O "${A1_LIB[@]}" "$ROOT/native-a1/Tests/main.swift" -framework Foundation -framework CoreBluetooth -framework AudioToolbox -o "$A1_OUT"
+  "$A1_OUT"
+fi
+
+# ⑤ Mac 本机耳朵采集器全量 typecheck 与核心音频/VAD/抗蓝牙断言
+MAC_SOURCES=("$ROOT"/native-mac-audio/Sources/*.swift)
+if [[ -e "${MAC_SOURCES[0]}" ]]; then
+  MAC_LIB=()
+  for file in "${MAC_SOURCES[@]}"; do
+    [[ "$(basename "$file")" == "main.swift" ]] && continue
+    MAC_LIB+=("$file")
+  done
+  MAC_OUT="$WORK/mac-audio-checks"
+  echo "[test-swift] ⑤ Mac 音频采集器全量 typecheck：${#MAC_SOURCES[@]} 个文件"
+  swiftc -swift-version 5 -typecheck "${MAC_SOURCES[@]}"
+  echo "[test-swift] ⑥ 编译并运行 Mac 音频核心断言：${#MAC_LIB[@]} 个文件 + native-mac-audio/Tests/main.swift"
+  swiftc -swift-version 5 -O "${MAC_LIB[@]}" "$ROOT/native-mac-audio/Tests/main.swift" -framework Foundation -framework AppKit -framework AVFoundation -framework AudioToolbox -framework CoreAudio -framework IOKit -o "$MAC_OUT"
+  "$MAC_OUT"
+fi

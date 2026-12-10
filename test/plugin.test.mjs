@@ -178,11 +178,10 @@ test('装配：互动动作的白名单与宿主语义一致', async () => {
   await harness.ctx.route.handler({ ...request({ method: 'POST', body: { action: 'explode' } }), url: `${CONFIG_ENDPOINT}/action` }, unknown)
   assert.equal(unknown.state.status, 400)
 
-  // 日报是宿主后台任务：helper 没起来时也不能谎报"已开跑"
+  // 宠物端已彻底剥离日报功能：summary 不再属于合法动作
   const summary = response()
   await harness.ctx.route.handler({ ...request({ method: 'POST', body: { action: 'summary' } }), url: `${CONFIG_ENDPOINT}/action` }, summary)
-  assert.equal(summary.state.status, 409)
-  assert.equal(JSON.parse(summary.state.body).started, false)
+  assert.equal(summary.state.status, 400)
 
   harness.dispose()
 })
@@ -220,28 +219,9 @@ test('装配：原生回报"点了通知" → 队列里出现"打开该会话"�
   harness.dispose()
 })
 
-test('装配：后台总结与 helper 解耦 —— 没 helper 也会去攒（它服务的是"今天干了什么"）', async () => {
+test('装配：宠物端纯透传展示，压缩事件不触发任何后台 LLM 总结', async () => {
   const warnings = []
-  const settings = fakeSettings({ backgroundSummary: true })
-  const harness = fakeContext({ settings })
-  harness.ctx.logger = { info() {}, warn: (line) => warnings.push(String(line)), error() {}, debug() {} }
-  await apply(harness.ctx, {})
-
-  const zone = harness.listeners.get('session/event')
-  zone({ header: { id: 's1', origin: 'human' }, cwd: '/tmp/demo' }, { type: 'compaction/end', seq: 9 })
-  await new Promise((done) => setTimeout(done, 20))
-
-  // 测试环境没有真的 sessionQuery/agents 服务 → 走到"缺服务"这一支，就证明触发链路通了
-  assert.ok(
-    warnings.some((line) => /后台总结失败/.test(line) && /sessionQuery/.test(line)),
-    `压缩事件应该触发后台总结（实际告警: ${warnings.join(' / ')}）`,
-  )
-  harness.dispose()
-})
-
-test('装配：后台总结开关关着时，压缩事件不该触发任何模型调用', async () => {
-  const warnings = []
-  const settings = fakeSettings({ backgroundSummary: false })
+  const settings = fakeSettings({})
   const harness = fakeContext({ settings })
   harness.ctx.logger = { info() {}, warn: (line) => warnings.push(String(line)), error() {}, debug() {} }
   await apply(harness.ctx, {})
@@ -255,7 +235,7 @@ test('装配：后台总结开关关着时，压缩事件不该触发任何模�
   assert.deepEqual(
     warnings.filter((line) => !/缺少原生 helper/.test(line)),
     [],
-    '开关关着就不该去跑后台总结',
+    '宠物端已彻底剥离后台总结，压缩事件不该触发任何模型调用或告警',
   )
   harness.dispose()
 })

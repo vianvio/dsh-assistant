@@ -44,6 +44,8 @@ export function warmHelper(binary = defaultHelperBinary, { timeoutMs = 300_000, 
       resolveWarm({ ...result, ms: Date.now() - started })
     }
     const timer = setTimeout(() => finish({ ok: false, reason: `预热超时（${timeoutMs}ms）` }), timeoutMs)
+    child.stdin?.on('error', () => { /* 预热进程早退时忽略 EPIPE */ })
+    child.stdout?.on('error', () => {})
     child.stdout.setEncoding('utf8')
     child.stdout.on('data', (chunk) => {
       // ready 就说明冷启动已经过去（进程真的跑起来了）
@@ -51,7 +53,11 @@ export function warmHelper(binary = defaultHelperBinary, { timeoutMs = 300_000, 
     })
     child.on('error', (error) => finish({ ok: false, reason: error.message }))
     child.on('exit', () => finish({ ok: false, reason: '没等到 ready 就退出了' }))
-    child.stdin.write('{"v":1,"kind":"ping"}\n')
+    if (child.exitCode === null && !child.killed && child.stdin?.writable && !child.stdin.destroyed && !child.stdin.writableEnded) {
+      try {
+        child.stdin.write('{"v":1,"kind":"ping"}\n', 'utf8', () => {})
+      } catch { /* ignore */ }
+    }
     if (!quiet) process.stderr.write('[warm-helper] 预热原生 helper（首次 exec 可能要等系统扫描，几分钟内属正常）…\n')
   })
 }

@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDisplayName</key>
+	<string>DSH Assistant Mac Audio</string>
+	<key>CFBundleExecutable</key>
+	<string>dsh-assistant-mac-audio</string>
+	<key>CFBundleIdentifier</key>
+	<string>io.github.dsh-assistant.mac-audio</string>
+	<key>CFBundleName</key>
+	<string>DSH Assistant Mac Audio</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.5.0</string>
+	<key>CFBundleVersion</key>
+	<string>0.5.0</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>13.0</string>
+	<key>LSUIElement</key>
+	<true/>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>DSH 小助理捕获系统音频回环与内置麦克风混音，确保佩戴耳机开会时同样完整记录对方声音</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>DSH 小助理在听记卡未连接或离线同步期间使用 Mac 内置麦克风无缝接力收音</string>
+</dict>
+</plist>
