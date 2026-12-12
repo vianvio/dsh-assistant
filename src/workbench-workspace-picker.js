@@ -152,9 +152,11 @@ export function createWorkspacePickerAdapter({
 export function createWorkbenchWorkspacePicker({
   React,
   createRoot,
+  mountPortal,
   slots,
   locale,
   getWorkspaces,
+  renderFactorySlot,
   logger = console,
 }) {
   const { useCallback, useEffect, useRef, useState, useSyncExternalStore } = React
@@ -248,7 +250,7 @@ export function createWorkbenchWorkspacePicker({
       return FALLBACK_LABELS[key] ?? key
     }
 
-    const root = createRoot(mount)
+    const root = typeof mountPortal === 'function' ? mountPortal(mount) : createRoot(mount)
     let currentValue = normalizeWorkspacePath(options.value)
     let disabled = Boolean(options.disabled)
     let placeholder = options.placeholder || (mode === 'add' ? '选择项目' : '选择项目目录')
@@ -285,7 +287,13 @@ export function createWorkbenchWorkspacePicker({
         const entry = registeredDirectoryFlow(slots)
         if (!entry || typeof entry.component !== 'function') return null
         const injected = typeof entry.inject === 'function' ? entry.inject() : (entry.inject ?? {})
-        return React.createElement(entry.component, { ...injected, ...ownerProps })
+        // DSH 0.3.0 起 directoryFlow 占位组件（DirectoryFlowOutlet）通过 renderFactorySlot('directory.browser', ...)
+        // 委托给宿主工厂渲染原生/Web 目录选择器，需原样透传主面板的 renderFactorySlot（配合 mountPortal 保留宿主上下文）。
+        return React.createElement(entry.component, {
+          ...injected,
+          ...ownerProps,
+          ...(typeof renderFactorySlot === 'function' ? { renderFactorySlot } : {}),
+        })
       }, [])
 
       const handlePick = useCallback((workspaceId) => {

@@ -83,7 +83,18 @@ export function registeredModelSelect(slots) {
     && typeof entry.component === 'function')?.component
 }
 
-export function createWorkbenchModelPicker({ React, createRoot, slots, locale, loadCatalog, logger = console }) {
+export function createWorkbenchModelPicker({
+  React,
+  createRoot,
+  mountPortal,
+  createPortal,
+  slots,
+  locale,
+  useMobile,
+  useDocumentPortal,
+  loadCatalog,
+  logger = console,
+}) {
   return function mountModelSelector(container, options = {}) {
     let Component = registeredModelSelect(slots)
     if (!Component) throw new Error('宿主模型选择器尚未加载，请稍后重试')
@@ -116,7 +127,7 @@ export function createWorkbenchModelPicker({ React, createRoot, slots, locale, l
     node.append(mount)
     const abort = new AbortController()
     const controller = createModelPickerDirectory({ value: options.value, loadCatalog: () => loadCatalog({ signal: abort.signal }), onChange: options.onChange, logger })
-    const root = createRoot(mount)
+    const root = typeof mountPortal === 'function' ? mountPortal(mount) : createRoot(mount)
     let disabled = Boolean(options.disabled)
     let disposed = false
     const t = locale?.bind?.('model')
@@ -127,11 +138,23 @@ export function createWorkbenchModelPicker({ React, createRoot, slots, locale, l
       const id = locale?.getLocale?.()?.id ?? 'zh'
       return text?.[id] ?? text?.zh ?? text?.en ?? ''
     }
+    // DSH 0.3.0 起 ModelSelect 依赖槽位标准属性 useMobile / useDocumentPortal；
+    // 优先使用宿主主面板透传的真实 hook，旧版或独立单测环境使用身份稳定的兜底实现。
+    const effectiveUseMobile = typeof useMobile === 'function' ? useMobile : () => false
+    const FallbackPortal = function WorkbenchFallbackDocumentPortal({ children }) {
+      if (typeof createPortal === 'function' && doc?.body) return createPortal(children, doc.body)
+      return React.createElement(React.Fragment, null, children)
+    }
+    const effectiveUseDocumentPortal = typeof useDocumentPortal === 'function'
+      ? useDocumentPortal
+      : () => FallbackPortal
     function render() {
       if (disposed) return
       root.render(React.createElement(Component, {
         locked: disabled, available: true, directory: controller.directory,
         load: controller.load, select: controller.select, t, resolveText,
+        useMobile: effectiveUseMobile,
+        useDocumentPortal: effectiveUseDocumentPortal,
         // Label customization is session-scoped; use the native fallback here.
         renderSlot: (_key, _props, opts) => opts?.fallback ?? null,
       }))

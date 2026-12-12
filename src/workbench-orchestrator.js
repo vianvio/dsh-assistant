@@ -26,6 +26,7 @@ import {
 import { isPathInside, normalizePathForCompare, systemTimeZone } from './workbench-path-utils.js'
 import { stripWorkbenchMarkers } from './workbench-memory-rules.js'
 import { createWorktreeManager } from './workbench-worktree.js'
+import { readService, resolveEventBus } from './dsh-context.js'
 
 export const TICKET_STATUSES = Object.freeze([
   'queued',
@@ -296,7 +297,7 @@ export function createOrchestrator({
 } = {}) {
   if (!store) throw new Error('createOrchestrator 需要 store')
 
-  const service = (name) => ctx?.get?.(name) ?? ctx?.[name] ?? null
+  const service = (name) => readService(ctx, name) ?? null
   const iso = (ms = now()) => new Date(ms).toISOString()
   const worktrees = worktreeOverride ?? createWorktreeManager({ baseDir: worktreeBaseDir, logger })
 
@@ -1579,7 +1580,7 @@ export function createOrchestrator({
       }
 
       // 将新会话挂入对应 DSH 工作区（按原始业务目录解析，防止 worktree 路径落入未分组）
-      const wsRegistry = service('workspaceRegistry') ?? ctx?.root?.get?.('workspaceRegistry') ?? null
+      const wsRegistry = service('workspaceRegistry')
       if (wsRegistry && typeof wsRegistry.resolveByPath === 'function') {
         try {
           const ws = await wsRegistry.resolveByPath(ticket.workspaceRoot)
@@ -2408,7 +2409,7 @@ export function createOrchestrator({
     stopped = false
     rebuildSessionIndex()
 
-    const bus = ctx?.root ?? ctx
+    const bus = resolveEventBus(ctx)
     if (bus && typeof bus.on === 'function') {
       try {
         const dispose = bus.on('session/event', handleSessionEvent, { global: true })
@@ -2419,7 +2420,7 @@ export function createOrchestrator({
     }
 
     // 可选抗压缩上下文注入（DSH systemPrompt 服务可用时为受管 Worker 每步附加 ≤120 token 回流提醒）
-    const sysPrompt = service('systemPrompt') ?? ctx?.root?.get?.('systemPrompt') ?? null
+    const sysPrompt = service('systemPrompt')
     if (sysPrompt && typeof sysPrompt.context === 'function') {
       try {
         const dispose = sysPrompt.context({

@@ -12,6 +12,7 @@
 
 import { randomUUID } from 'node:crypto'
 import { systemTimeZone } from './workbench-path-utils.js'
+import { readService } from './dsh-context.js'
 import {
   createAnalysisSessionChannel,
   detectChannelOutputIssue,
@@ -187,7 +188,7 @@ export function createTelemetry({
   const activeAnalysisChannel = analysisChannel ?? ownedAnalysisChannel
 
   async function defaultStatelessTransport({ provider, model, reasoningEffort, system, prompt, signal, maxTokens, purpose }) {
-    const llm = ctx?.get?.('llm') ?? ctx?.llm
+    const llm = readService(ctx, 'llm')
     if (!llm || typeof llm.stream !== 'function') {
       throw new TelemetryError('llm_unavailable', '当前 DSH 没有可用的 llm 服务')
     }

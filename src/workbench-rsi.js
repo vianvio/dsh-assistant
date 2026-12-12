@@ -25,6 +25,7 @@ import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { parseModelJson, sha256Hex } from './workbench-memory-rules.js'
 import { systemTimeZone } from './workbench-path-utils.js'
+import { readService } from './dsh-context.js'
 
 const execFileAsync = promisify(execFile)
 const DAY_MS = 24 * 60 * 60 * 1000
@@ -441,7 +442,7 @@ export function createRsiEngine({
 } = {}) {
   if (!store) throw new Error('createRsiEngine 需要 store')
 
-  const service = (name) => ctx?.get?.(name) ?? ctx?.[name] ?? null
+  const service = (name) => readService(ctx, name) ?? null
   const iso = (ms = now()) => new Date(ms).toISOString()
 
   let running = null
@@ -1096,7 +1097,7 @@ export function createRsiEngine({
       const created = await ctrl.create({ cwd: repoRoot })
       discussionSessionId = created?.sessionId ?? null
       if (discussionSessionId) {
-        const wsRegistry = service('workspaceRegistry') ?? ctx?.root?.get?.('workspaceRegistry') ?? null
+        const wsRegistry = service('workspaceRegistry')
         if (wsRegistry && typeof wsRegistry.resolveByPath === 'function') {
           try {
             const ws = await wsRegistry.resolveByPath(repoRoot)

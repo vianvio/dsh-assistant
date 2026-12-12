@@ -1,6 +1,6 @@
 {
   "name": "dsh-assistant",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "DSH 小助理：多源信息工作台、绑定主会话、录音与会话增量整理，以及原生桌面宠物",
   "keywords": [
     "dsh",
@@ -67,7 +67,7 @@
     "node": ">=22.13.0"
   },
   "peerDependencies": {
-    "@deepseek-ai/dsh": ">=0.2.2-rc.1 <0.3.0-0"
+    "@deepseek-ai/dsh": ">=0.2.2-rc.1 <0.4.0-0"
   },
   "dsh": {
     "bundle": {

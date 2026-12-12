@@ -13,6 +13,7 @@ import { createSynthesis } from './workbench-synthesis.js'
 import { createWorkbenchCore } from './workbench-core.js'
 import { createWorkbenchHandler, WORKBENCH_ENDPOINT, WORKBENCH_ASSETS } from './workbench-endpoint.js'
 import { registerWorkbenchTools } from './workbench-tools.js'
+import { readService } from './dsh-context.js'
 import {
   HIDDEN_ANALYSIS_DIR_NAME,
   HIDDEN_ASSISTANT_DIR_NAME,
@@ -171,7 +172,7 @@ export function mountWorkbench(ctx, logger = console, options = {}) {
   }
 
   const routes = (scope) => {
-    const server = scope.get?.('webServer') ?? scope.webServer
+    const server = readService(scope, 'webServer')
     if (!server?.register) return
     const handler = createWorkbenchHandler(() => active, { archiveDir, logger })
     const disposers = [
@@ -190,7 +191,7 @@ export function mountWorkbench(ctx, logger = console, options = {}) {
     } else {
       const routeDispose = routes(ctx)
       if (routeDispose) effects.push(routeDispose)
-      if ((ctx.get?.('sessionController') ?? ctx.sessionController) && (ctx.get?.('sessionQuery') ?? ctx.sessionQuery)) {
+      if (readService(ctx, 'sessionController') && readService(ctx, 'sessionQuery')) {
         effects.push(attach(ctx))
       }
     }

@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { createModelPickerDirectory, registeredModelSelect } from '../src/workbench-model-picker.js'
+import { createModelPickerDirectory, createWorkbenchModelPicker, registeredModelSelect } from '../src/workbench-model-picker.js'
 
 const catalog = {
   default: { provider: 'conversation-provider', model: 'chat-model', reasoningEffort: 'high' },
@@ -73,4 +73,60 @@ test('外部草稿更新不采用对话目录的默认模型', async () => {
   picker.update({})
   assert.equal(picker.directory.getSnapshot().current, null)
   picker.dispose()
+})
+
+test('DSH 0.3.0 兼容：mountModelSelector 透传 useMobile / useDocumentPortal 并优先使用宿主 mountPortal', async () => {
+  let capturedProps = null
+  let mountedViaPortal = false
+  let unmountedViaPortal = false
+  function FakeModelSelect(props) { return props }
+  const fakeNode = () => ({
+    dataset: {},
+    style: { cssText: '' },
+    children: [],
+    append(child) { this.children.push(child) },
+    remove() { this.removed = true },
+    querySelector() { return null },
+    getAttribute() { return null },
+    setAttribute() {},
+    removeAttribute() {},
+    getRootNode() { return null },
+  })
+  const body = fakeNode()
+  const container = fakeNode()
+  container.ownerDocument = { body, createElement: () => fakeNode() }
+  const HostPortal = ({ children }) => children
+  const hostUseMobile = () => true
+  const hostUseDocumentPortal = () => HostPortal
+  const mountModelSelector = createWorkbenchModelPicker({
+    React: {
+      Fragment: Symbol('Fragment'),
+      createElement: (type, props, ...children) => ({ type, props, children }),
+    },
+    createRoot: () => { throw new Error('提供 mountPortal 时不应再建独立 createRoot') },
+    mountPortal: () => {
+      mountedViaPortal = true
+      return {
+        render(el) { capturedProps = el.props },
+        unmount() { unmountedViaPortal = true },
+      }
+    },
+    slots: {
+      entries: () => [{ locale: 'model', children: { 'conversation.input.model.label': {} }, component: FakeModelSelect }],
+      subscribe: () => () => {},
+    },
+    locale: { bind: () => (k) => k, resolveText: (v) => String(v ?? '') },
+    useMobile: hostUseMobile,
+    useDocumentPortal: hostUseDocumentPortal,
+    loadCatalog: async () => catalog,
+    logger,
+  })
+  const handle = mountModelSelector(container, { value: {} })
+  assert.equal(mountedViaPortal, true)
+  assert.equal(capturedProps?.useMobile, hostUseMobile, '应透传宿主 useMobile')
+  assert.equal(capturedProps?.useDocumentPortal, hostUseDocumentPortal, '应透传宿主 useDocumentPortal')
+  assert.equal(capturedProps?.useMobile(), true)
+  assert.equal(capturedProps?.useDocumentPortal(), HostPortal)
+  handle.dispose()
+  assert.equal(unmountedViaPortal, true)
 })

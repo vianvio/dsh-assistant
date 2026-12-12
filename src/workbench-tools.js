@@ -11,6 +11,7 @@
  */
 
 import { workbenchError } from './workbench-core.js'
+import { readService } from './dsh-context.js'
 
 const str = { type: 'string' }
 const ids = { type: 'array', items: str }
@@ -21,8 +22,8 @@ const output = {
 }
 
 export function registerWorkbenchTools(ctx, core) {
-  const registry = ctx?.get?.('tools') ?? ctx?.tools
-  if (!registry?.register) return () => {}
+  const registry = readService(ctx, 'tools')
+  if (!registry || (typeof registry.include !== 'function' && typeof registry.register !== 'function')) return () => {}
 
   const definitions = [
     {
@@ -648,11 +649,11 @@ export function registerWorkbenchTools(ctx, core) {
     },
   ]
 
-  const disposers = []
-  try {
-    for (const def of definitions) {
-      const { run, ...schema } = def
-      disposers.push(registry.register({
+  const entries = []
+  for (const def of definitions) {
+    const { run, ...schema } = def
+    entries.push({
+      definition: {
         ...schema,
         output,
         timeoutMs: 30_000,
@@ -666,11 +667,14 @@ export function registerWorkbenchTools(ctx, core) {
           const value = await run(args ?? {}, sessionId, exec.callId)
           return JSON.parse(JSON.stringify(value))
         },
-      }, { when: ({ agent }) => !core.isAnalysisSession?.(agent?.id) && !core.isRoutineSession?.(agent?.id) && core.sessionAllowed(agent?.id) }))
-    }
-    for (const def of callbackDefinitions) {
-      const { run, ...schema } = def
-      disposers.push(registry.register({
+      },
+      when: (agent) => Boolean(agent?.id) && !core.isAnalysisSession?.(agent.id) && !core.isRoutineSession?.(agent.id) && core.sessionAllowed(agent.id),
+    })
+  }
+  for (const def of callbackDefinitions) {
+    const { run, ...schema } = def
+    entries.push({
+      definition: {
         ...schema,
         output,
         timeoutMs: 15_000,
@@ -685,11 +689,14 @@ export function registerWorkbenchTools(ctx, core) {
           const value = await run(args ?? {}, sessionId, exec.callId)
           return JSON.parse(JSON.stringify(value))
         },
-      }, { when: ({ agent }) => !core.isAnalysisSession?.(agent?.id) && (core.sessionAllowed(agent?.id) || Boolean(core.isRoutineSession?.(agent?.id))) }))
-    }
-    for (const def of workerDefinitions) {
-      const { run, ...schema } = def
-      disposers.push(registry.register({
+      },
+      when: (agent) => Boolean(agent?.id) && !core.isAnalysisSession?.(agent.id) && (core.sessionAllowed(agent.id) || Boolean(core.isRoutineSession?.(agent.id))),
+    })
+  }
+  for (const def of workerDefinitions) {
+    const { run, ...schema } = def
+    entries.push({
+      definition: {
         ...schema,
         output,
         timeoutMs: 15_000,
@@ -703,7 +710,40 @@ export function registerWorkbenchTools(ctx, core) {
           const value = await run(args ?? {}, sessionId, exec.callId)
           return JSON.parse(JSON.stringify(value))
         },
-      }, { when: ({ agent }) => !core.isAnalysisSession?.(agent?.id) && !core.isRoutineSession?.(agent?.id) && Boolean(core.isManagedWorkerSession?.(agent?.id)) }))
+      },
+      when: (agent) => Boolean(agent?.id) && !core.isAnalysisSession?.(agent.id) && !core.isRoutineSession?.(agent.id) && Boolean(core.isManagedWorkerSession?.(agent.id)),
+    })
+  }
+
+  // DSH 0.3.0 起 `tools.register(tool)` 移除第二参数 `{ when }`，改由 `tools.include({ get, getAll })`
+  // 按传入的 Agent scope 动态决定可见工具集合；旧版 DSH 0.2.2 与精简测试桩无 `include`，退回 `register(def, { when })`。
+  if (typeof registry.include === 'function') {
+    const byName = new Map(entries.map((entry) => [entry.definition.name, entry]))
+    const allDefinitions = entries.map((entry) => entry.definition)
+    const scopedRegistry = {
+      get(name, scope) {
+        const entry = byName.get(name)
+        if (!entry) return undefined
+        if (scope === undefined) return entry.definition
+        return entry.when(scope) ? entry.definition : undefined
+      },
+      getAll(scope) {
+        if (scope === undefined) return [...allDefinitions]
+        const visible = []
+        for (const entry of entries) {
+          if (entry.when(scope)) visible.push(entry.definition)
+        }
+        return visible
+      },
+    }
+    const dispose = registry.include(scopedRegistry)
+    return typeof dispose === 'function' ? dispose : () => {}
+  }
+
+  const disposers = []
+  try {
+    for (const entry of entries) {
+      disposers.push(registry.register(entry.definition, { when: ({ agent }) => entry.when(agent) }))
     }
   } catch (error) {
     for (const d of disposers.reverse()) d()

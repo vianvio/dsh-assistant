@@ -1074,8 +1074,10 @@ export function mountWorkbench(element, options = {}) {
     const nextMuted = !cur
     await runBusy('toggleAudioMute', async () => {
       const res = await api('/audio/mute', { method: 'POST', body: { muted: nextMuted } })
+      if (state.disposed) return
       if (res?.arbiter) state.liveTranscript.arbiter = res.arbiter
       await loadState({ silent: true })
+      if (state.disposed) return
       syncAllTranscriptViewsStatus()
       toast(nextMuted ? '已临时静音（麦克风已释放）' : '已恢复无感双耳收音')
     })
@@ -1438,6 +1440,7 @@ export function mountWorkbench(element, options = {}) {
       attrs: { 'aria-label': '与我的关系' },
       onInput: (e) => { draft.relationToOwner = e.target.value },
       onFocus: () => { if (relPopEl) relPopEl.hidden = false },
+      onClick: () => { if (relPopEl) relPopEl.hidden = false },
       onBlur: () => { if (relPopEl) relPopEl.hidden = true },
       onKeydown: (e) => {
         if (e.key === 'Enter') {
@@ -2309,16 +2312,19 @@ export function mountWorkbench(element, options = {}) {
   }
 
   function syncAllTranscriptViewsStatus() {
+    if (state.disposed) return
     drawerTranscriptView?.syncStatus()
     embeddedTranscriptView?.syncStatus()
   }
 
   function syncAllTranscriptJumpButtons() {
+    if (state.disposed) return
     drawerTranscriptView?.syncJump()
     embeddedTranscriptView?.syncJump()
   }
 
   function syncAllTranscriptViews(opts = {}) {
+    if (state.disposed) return
     if (drawerTranscriptView) {
       drawerTranscriptView.syncStatus()
       drawerTranscriptView.syncFeed(opts)
@@ -8049,6 +8055,7 @@ export function mountWorkbench(element, options = {}) {
   // ── 主区域分发（同页刷新严格保留 scrollTop 与输入焦点，仅主动跨页导航归零） ──
 
   function renderMain({ resetScroll = false, reason = 'user' } = {}) {
+    if (state.disposed) return
     if (state.loading && !state.snapshot) {
       mainEl.replaceChildren(el('div', { class: 'wb-container' }, el('div', { class: 'wb-empty', text: '连接中…' })))
       return

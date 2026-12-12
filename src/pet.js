@@ -18,6 +18,7 @@ import { PetMessageKind, PetState, createMessage } from './protocol.js'
 import { noticeMessage } from './pet-reducer.js'
 import { NATIVE_FIELDS, WRITABLE_FIELDS, normalizeField } from './pet-settings.js'
 import { createWindowRaiser } from './pet-window.js'
+import { resolveEventBus } from './dsh-context.js'
 
 /**
  * 挂载桌面宠物。
@@ -25,7 +26,7 @@ import { createWindowRaiser } from './pet-window.js'
  * @param {object} options
  * @param {any} options.ctx cordis 上下文（需要 agents / sessionQuery / sessions 服务）
  * @param {object} options.settings 配置作用域（index.js 里创建的唯一来源）
- * @param {any} [options.eventCtx] 事件总线（默认 ctx.root ?? ctx）
+ * @param {any} [options.eventCtx] 事件总线（默认解析自 ctx）
  * @param {object} [options.logger]
  * @param {{ processOptions?: object, version?: string }} [options.tuning]
  * @param {() => boolean} [options.raiseWindow] 把 DSH 窗口抬到最前（默认见 pet-window.js；测试可注入）
@@ -239,8 +240,8 @@ export function mountPet({ ctx, settings, eventCtx, logger = console, tuning = {
     })
   }
 
-  // 事件订阅：用未限定作用域的 root 总线，显式随插件生命周期释放
-  const bus = eventCtx ?? ctx?.root ?? ctx
+  // 事件订阅：优先使用 ctx.on(..., { global: true })，兼容 Cordis 4.1 / 4.2 且随插件生命周期释放
+  const bus = resolveEventBus(ctx, eventCtx)
   const shouldIgnore = (session) => {
     try {
       return Boolean(isIgnoredSession?.(session))

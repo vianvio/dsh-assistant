@@ -22,6 +22,7 @@ import { createRequire } from 'node:module'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { readRootContext, readService } from './dsh-context.js'
 
 export const SETTINGS_NAMESPACE = 'dsh-assistant'
 
@@ -317,8 +318,9 @@ function writablePatch(patch = {}) {
  *   · 0.1.x ：`register(ns, schema, { base })` + namespace 级 get/update/watch。
  */
 function resolveSettingsProvider(ctx) {
-  for (const source of [ctx, ctx?.root]) {
-    const candidate = source?.settings ?? source?.get?.('settings')
+  for (const source of [ctx, readRootContext(ctx)]) {
+    if (!source) continue
+    const candidate = readService(source, 'settings')
     if (typeof candidate?.describe === 'function' && typeof candidate?.update === 'function') return candidate
     if (typeof candidate?.register === 'function') return candidate
   }

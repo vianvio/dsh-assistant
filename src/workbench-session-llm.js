@@ -16,6 +16,7 @@
 import { randomUUID } from 'node:crypto'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { readService, resolveEventBus } from './dsh-context.js'
 import {
   HIDDEN_ANALYSIS_DIR_NAME,
   isPathInside,
@@ -110,7 +111,7 @@ export function isStatefulSessionProvider(provider, { ctx = null, settings = nul
   if (!raw) return false
   if (raw.endsWith('-bridge')) return true
   try {
-    const llm = ctx?.get?.('llm') ?? ctx?.llm
+    const llm = readService(ctx, 'llm')
     const providers = typeof llm?.listProviders === 'function' ? llm.listProviders() : []
     if (Array.isArray(providers)) {
       const hit = providers.find((entry) => String(entry?.provider ?? entry?.id ?? '').trim().toLowerCase() === raw)
@@ -404,7 +405,7 @@ export function createAnalysisSessionChannel({
 } = {}) {
   if (!store) throw channelError('invalid_argument', 'createAnalysisSessionChannel 需要 store')
 
-  const service = (name) => ctx?.get?.(name) ?? ctx?.[name] ?? null
+  const service = (name) => readService(ctx, name) ?? null
   const iso = (ms = now()) => new Date(ms).toISOString()
   const resolveAnalysisDir = () => String(analysisWorkspaceDir || '').trim()
   const turnRotateLimit = Number.isFinite(Number(maxTurnsPerSession)) && Number(maxTurnsPerSession) > 0
@@ -749,7 +750,7 @@ export function createAnalysisSessionChannel({
 
     const ctrl = service('sessionController')
     const q = service('sessionQuery')
-    const bus = ctx?.root ?? ctx
+    const bus = resolveEventBus(ctx)
     const opController = new AbortController()
     const requestId = `wb-analysis:${randomUUID().slice(0, 16)}`
     const wrappedPrompt = buildAnalysisTurnPrompt({ role, system, prompt, turnId: requestId })

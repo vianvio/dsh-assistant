@@ -13,6 +13,7 @@ import { mountWorkbench } from './workbench-host.js'
 import { createSettingsScope, Config } from './pet-settings.js'
 import { CONFIG_ENDPOINT, createConfigHandler } from './pet-endpoint.js'
 import { HIDDEN_ANALYSIS_DIR_NAME, basenameForDisplay } from './workbench-path-utils.js'
+import { readService, resolveEventBus } from './dsh-context.js'
 
 export const name = 'dsh-assistant'
 
@@ -58,7 +59,7 @@ export async function apply(ctx, config = {}) {
     pet = mountPet({
       ctx,
       settings,
-      eventCtx: ctx.root ?? ctx,
+      eventCtx: resolveEventBus(ctx),
       logger,
       tuning: { version: await readVersion() },
       isIgnoredSession: (session) => {
@@ -71,7 +72,8 @@ export async function apply(ctx, config = {}) {
 
     try {
       ctx.inject?.(['webServer'], (httpCtx) => {
-        const webServer = httpCtx.get('webServer')
+        const webServer = readService(httpCtx, 'webServer')
+        if (!webServer?.register) return
         // prefix 路由会同时匹配 /config 与其子路径 /config/action，一个 handler 全包
         const dispose = webServer.register({
           kind: 'prefix',

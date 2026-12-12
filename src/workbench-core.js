@@ -41,6 +41,7 @@ import { createOrchestrator } from './workbench-orchestrator.js'
 import { createDailyTodoEngine } from './workbench-daily-todo.js'
 import { createSandboxEngine } from './workbench-sandbox.js'
 import { createCloudSyncBus } from './workbench-cloud-sync.js'
+import { readService, resolveEventBus } from './dsh-context.js'
 
 const TERMINAL = new Set(['completed', 'partial', 'failed', 'withdrawn'])
 const ACTIVE = new Set(['prepared', 'sending', 'queued', 'running', 'needs_input', 'unknown'])
@@ -111,7 +112,7 @@ export function createWorkbenchCore({
   now = () => Date.now(),
 } = {}) {
   if (!store) throw new Error('createWorkbenchCore 需要 store')
-  const service = (name) => ctx?.get?.(name) ?? ctx?.[name] ?? null
+  const service = (name) => readService(ctx, name) ?? null
   const resolveAssistantWorkspace = () => String(defaultAssistantWorkspace || '').trim()
   const resolveAnalysisWorkspace = () => String(
     analysisWorkspaceDir || store.getMeta?.(ANALYSIS_SESSION_META_KEY, null)?.cwd || '',
@@ -131,9 +132,7 @@ export function createWorkbenchCore({
     if (!v) throw workbenchError('QUERY_UNAVAILABLE', '会话查询服务尚未就绪', 503)
     return v
   }
-  const getWorkspaceRegistry = () => (
-    service('workspaceRegistry') ?? ctx?.root?.get?.('workspaceRegistry') ?? null
-  )
+  const getWorkspaceRegistry = () => service('workspaceRegistry')
   const archivedSessionIdSet = () => {
     try {
       const raw = getWorkspaceRegistry()?.archivedSessionIds
@@ -1600,7 +1599,15 @@ export function createWorkbenchCore({
    * 赋予专属会话清晰的「私人总助 / 信息与事务管家」身份、直接执行纪律、绝不直改业务代码边界，
    * 并实时同步已授权工作区路径与主人的长期全局规则/偏好。
    */
-  async function syncAssistantInstructions() {
+  let instructionsSyncTail = Promise.resolve()
+
+  function syncAssistantInstructions() {
+    const run = instructionsSyncTail.then(() => writeAssistantInstructionsNow())
+    instructionsSyncTail = run.then(() => undefined, () => undefined)
+    return run
+  }
+
+  async function writeAssistantInstructionsNow() {
     const targetCwd = resolveAssistantWorkspace()
     if (!targetCwd) return { ok: false, skipped: 'no_assistant_dir' }
     const cfg = store.settings()
@@ -2885,7 +2892,7 @@ export function createWorkbenchCore({
     if (initialBind?.sessionId && isSessionArchived(initialBind.sessionId)) {
       scheduleArchivedDedicatedHeal('startup')
     }
-    const eventBus = ctx?.root ?? ctx
+    const eventBus = resolveEventBus(ctx)
     if (typeof eventBus?.on === 'function') {
       // 严禁在 workspace/session-archived 回调内同步 await unarchiveSession：
       // DSH workspaceRegistry.archiveSession 在串行队列内 emit 该事件，同步重入会死锁；改为宏任务异步自愈。
@@ -2894,7 +2901,7 @@ export function createWorkbenchCore({
         const archivedId = String(payload?.sessionId ?? '').trim()
         if (!archivedId || store.binding()?.sessionId !== archivedId) return
         scheduleArchivedDedicatedHeal('workspace/session-archived')
-      })
+      }, { global: true })
       if (typeof disposeArchived === 'function') disposers.push(disposeArchived)
     }
     digester?.start?.()
@@ -3995,6 +4002,19 @@ export function createWorkbenchCore({
     agentUpdateMaterial,
     agentUpdateStance,
     followup,
-    async models() { return { providers: service('llm')?.listProviders?.() ?? [], modelCatalog: await controller().modelCatalog?.() ?? null } },
+    async models() {
+      const providers = service('llm')?.listProviders?.() ?? []
+      const modelCtrl = service('modelController')
+      let modelCatalog = null
+      if (typeof modelCtrl?.catalog === 'function') {
+        modelCatalog = (await modelCtrl.catalog()) ?? null
+      } else {
+        const sessionCtrl = service('sessionController')
+        if (typeof sessionCtrl?.modelCatalog === 'function') {
+          modelCatalog = (await sessionCtrl.modelCatalog()) ?? null
+        }
+      }
+      return { providers, modelCatalog }
+    },
   }
 }

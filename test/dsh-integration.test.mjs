@@ -249,3 +249,219 @@ test('集成：用户层判定决定"哪些字段下发给原生端"', { skip },
   assert.equal(after.soundEnabled, undefined, '没设过的字段仍然不下发')
   assert.equal(after.reducedMotion, undefined)
 })
+
+test('集成（DSH 0.3）：package.json 通过真实 dsh-app-boot 兼容性闸门', { skip }, async () => {
+  dshGate.check()
+  const bootPath = join(scope, 'dsh-app-boot', 'lib', 'index.js')
+  if (!existsSync(bootPath)) return
+  const boot = await import(pathToFileURL(bootPath).href)
+  const manifest = JSON.parse(readFileSync(join(process.cwd(), 'package.json'), 'utf8'))
+
+  assert.equal(boot.evaluatePluginCompatibility(manifest, {}, '0.3.0-rc.1'), undefined, '必须兼容 DSH 0.3.0-rc.1')
+  assert.equal(boot.evaluatePluginCompatibility(manifest, {}, '0.3.0'), undefined, '必须兼容 DSH 0.3.0 正式版')
+  assert.equal(boot.evaluatePluginCompatibility(manifest, {}, '0.2.2-rc.5'), undefined, '应保持向后兼容 DSH 0.2.2+')
+  assert.ok(boot.evaluatePluginCompatibility(manifest, {}, '0.4.0-rc.1'), '超出上限的主/次版本应按 semver 拦截')
+})
+
+test('集成（DSH 0.3）：真实 Cordis 4.2 + dsh-tools 0.3.0 工具隔离、事件订阅与 modelController.catalog', { skip }, async () => {
+  dshGate.check()
+  const cordisPath = join(scope, 'cordis', 'lib', 'index.js')
+  const toolsPath = join(scope, 'dsh-tools', 'lib', 'index.js')
+  const pipelinePath = join(scope, 'dsh-tools', 'lib', 'pipeline.js')
+  if (!existsSync(cordisPath) || !existsSync(toolsPath)) return
+
+  const { Context, Service } = await import(pathToFileURL(cordisPath).href)
+  const { ToolsService } = await import(pathToFileURL(toolsPath).href)
+  const pipeline = existsSync(pipelinePath) ? await import(pathToFileURL(pipelinePath).href) : null
+  const { readService, resolveEventBus } = await import('../src/dsh-context.js')
+  const { registerWorkbenchTools } = await import('../src/workbench-tools.js')
+  const { createMemoryStore } = await import('../src/workbench-memory-store.js')
+  const { createWorkbenchCore } = await import('../src/workbench-core.js')
+
+  const root = new Context()
+  await root.events.parallel('ready')
+  class StubSystemPrompt extends Service {
+    constructor(ctx) { super(ctx, 'systemPrompt', true) }
+    section() { return () => {} }
+    context() { return () => {} }
+    tools() { return () => {} }
+    getSectionOrder() { return 50 }
+  }
+  const expectedCatalog = {
+    default: { provider: 'deepseek-account', model: 'deepseek-chat' },
+    routableProviders: ['deepseek-account'],
+    groups: [{ id: 'deepseek-account', name: 'DeepSeek', models: [{ id: 'deepseek-chat', name: 'DeepSeek Chat' }] }],
+    failures: [],
+  }
+  class StubModelController extends Service {
+    constructor(ctx) { super(ctx, 'modelController', true) }
+    async catalog() { return expectedCatalog }
+  }
+  class StubSessionController extends Service {
+    constructor(ctx) { super(ctx, 'sessionController', true) }
+    // 模拟 DSH 0.3.0：sessionController 不再提供 modelCatalog()
+    async create() { return { sessionId: 'sess-new' } }
+  }
+  class StubLlm extends Service {
+    constructor(ctx) { super(ctx, 'llm', true) }
+    listProviders() { return [{ id: 'deepseek-account', name: 'DeepSeek' }] }
+  }
+
+  root.plugin(StubSystemPrompt)
+  root.plugin(ToolsService)
+  root.plugin(StubModelController)
+  root.plugin(StubSessionController)
+  root.plugin(StubLlm)
+  if (pipeline?.NativeToolRegistry) {
+    root.plugin({
+      name: 'test-native-root',
+      inject: ['tools'],
+      apply(ctx) {
+        ctx.tools.setRoot(new pipeline.NativeToolRegistry())
+      },
+    })
+  }
+
+  let observedEvents = 0
+  let coreModelsResult = null
+  let toolResults = null
+  let disposeTools = null
+
+  const probeFiber = root.plugin({
+    name: 'dsh-assistant-030-probe',
+    inject: ['tools', 'sessionController', 'llm'],
+    async apply(ctx) {
+      // 1) Cordis 4.2：readService 读取未声明在 inject 的服务与不存在服务均不抛错
+      assert.ok(readService(ctx, 'modelController'), 'readService 应无报错读到 modelController')
+      assert.equal(readService(ctx, 'nonexistentService'), undefined, '缺失服务必须返回 undefined 而不是触发 Proxy 抛错')
+
+      // 2) Cordis 4.2：resolveEventBus 不访问已移除的 ctx.root 字符串属性，且能接收全局事件
+      const bus = resolveEventBus(ctx)
+      bus.on('session/event', () => { observedEvents += 1 }, { global: true })
+
+      // 3) 真实 dsh-tools 0.3.0：通过 tools.include 按 Agent scope 隔离可见工具
+      const fakeCore = {
+        sessionAllowed: (id) => id === 'sess-assistant',
+        isAnalysisSession: (id) => id === 'sess-analysis',
+        isRoutineSession: (id) => id === 'sess-routine',
+        isManagedWorkerSession: (id) => id === 'sess-worker',
+      }
+      disposeTools = registerWorkbenchTools(ctx, fakeCore)
+      const toolsSvc = readService(ctx, 'tools')
+      const listFor = async (agent) => {
+        if (typeof toolsSvc.getAll === 'function') return toolsSvc.getAll(agent).map((t) => t.name)
+        if (typeof toolsSvc.resolve === 'function') {
+          const toolSet = await toolsSvc.resolve({ agent, signal: new AbortController().signal })
+          try { return toolsSvc.definitions(agent, toolSet).map((t) => t.name) }
+          finally { toolSet?.dispose?.() }
+        }
+        return toolsSvc.definitions(agent).map((t) => t.name)
+      }
+      toolResults = {
+        assistant: await listFor({ id: 'sess-assistant' }),
+        worker: await listFor({ id: 'sess-worker' }),
+        routine: await listFor({ id: 'sess-routine' }),
+        ordinary: await listFor({ id: 'sess-ordinary' }),
+        analysis: await listFor({ id: 'sess-analysis' }),
+      }
+
+      // 4) core.models() 优先读取 DSH 0.3.0 的 modelController.catalog()
+      const store = createMemoryStore({ filePath: ':memory:', logger: { debug() {}, info() {}, warn() {}, error() {} } })
+      const core = createWorkbenchCore({ ctx, store, logger: { debug() {}, info() {}, warn() {}, error() {} } })
+      coreModelsResult = core.models().finally(() => store.close())
+    },
+  })
+
+  await new Promise((r) => setTimeout(r, 80))
+  if (probeFiber?.error) throw probeFiber.error
+  root.emit('session/event', { id: 'sess-ordinary' }, { type: 'turn/start', seq: 1 })
+  const modelsOut = await coreModelsResult
+  disposeTools?.()
+  await root.fiber?.dispose?.()
+
+  assert.equal(observedEvents, 1, 'Cordis 4.2 全局 session/event 订阅必须收到事件')
+  assert.ok(toolResults, '工具注册必须在真实 dsh-tools 上完成')
+  assert.ok(toolResults.assistant.includes('dsh_assistant_read'), '专属小助理会话应看到工作台工具')
+  assert.ok(toolResults.assistant.includes('dsh_assistant_todo_callback'), '专属小助理会话应看到进度回调工具')
+  assert.equal(toolResults.assistant.includes('dsh_assistant_worker_report'), false, '专属小助理会话不应看到 Worker 回流工具')
+  assert.deepEqual(toolResults.worker, ['dsh_assistant_worker_report'], '受管 Worker 会话只应看到 worker_report 工具')
+  assert.deepEqual(toolResults.routine, ['dsh_assistant_todo_callback'], '每日代办会话只应看到进度回调工具')
+  assert.deepEqual(toolResults.ordinary, [], '普通编码会话绝不能泄漏任何 dsh_assistant_* 工具')
+  assert.deepEqual(toolResults.analysis, [], '后台分析会话绝不能泄漏任何 dsh_assistant_* 工具')
+  assert.deepEqual(modelsOut?.modelCatalog, expectedCatalog, 'DSH 0.3.0 下 core.models() 应通过 modelController.catalog() 返回完整目录')
+})
+
+test('集成（DSH 0.3）：完整插件入口 src/index.js 在真实 Cordis 4.2 严格上下文上零异常启动并卸载', { skip }, async () => {
+  dshGate.check()
+  const cordisPath = join(scope, 'cordis', 'lib', 'index.js')
+  const toolsPath = join(scope, 'dsh-tools', 'lib', 'index.js')
+  const pipelinePath = join(scope, 'dsh-tools', 'lib', 'pipeline.js')
+  if (!existsSync(cordisPath) || !existsSync(toolsPath)) return
+
+  const { Context, Service } = await import(pathToFileURL(cordisPath).href)
+  const { ToolsService } = await import(pathToFileURL(toolsPath).href)
+  const pipeline = existsSync(pipelinePath) ? await import(pathToFileURL(pipelinePath).href) : null
+  const plugin = await import('../src/index.js')
+  const { CONFIG_ENDPOINT } = await import('../src/pet-endpoint.js')
+  const { WORKBENCH_ENDPOINT, WORKBENCH_ASSETS } = await import('../src/workbench-endpoint.js')
+
+  const root = new Context()
+  await root.events.parallel('ready')
+  const routes = new Map()
+  class StubSystemPrompt extends Service {
+    constructor(ctx) { super(ctx, 'systemPrompt', true) }
+    section() { return () => {} }
+    context() { return () => {} }
+    tools() { return () => {} }
+    getSectionOrder() { return 50 }
+  }
+  class StubSessions extends Service {
+    constructor(ctx) { super(ctx, 'sessions', true) }
+    list() { return [] }
+    get() { return undefined }
+  }
+  class StubSettings extends Service {
+    constructor(ctx) { super(ctx, 'settings', true) }
+    describe() { return [] }
+    async update() {}
+  }
+  class StubWebServer extends Service {
+    constructor(ctx) { super(ctx, 'webServer', true) }
+    register(route) {
+      routes.set(route.path, route)
+      return () => routes.delete(route.path)
+    }
+  }
+
+  root.plugin(StubSystemPrompt)
+  root.plugin(ToolsService)
+  root.plugin(StubSessions)
+  root.plugin(StubSettings)
+  root.plugin(StubWebServer)
+  if (pipeline?.NativeToolRegistry) {
+    root.plugin({
+      name: 'test-native-root',
+      inject: ['tools'],
+      apply(ctx) { ctx.tools.setRoot(new pipeline.NativeToolRegistry()) },
+    })
+  }
+
+  const pluginFiber = root.plugin(plugin, { enabled: false })
+  await new Promise((r) => setTimeout(r, 80))
+  if (pluginFiber?.error) throw pluginFiber.error
+
+  assert.ok(routes.has(CONFIG_ENDPOINT), '必须注册桌面宠物设置路由')
+  assert.ok(routes.has(WORKBENCH_ENDPOINT), '必须注册工作台 API 路由')
+  assert.ok(routes.has(WORKBENCH_ASSETS.replace(/\/$/, '')), '必须注册工作台静态资源路由')
+
+  // 验证 GET CONFIG_ENDPOINT 正常返回（零 Cordis 4.2 异常）
+  const res = fakeResponse()
+  await routes.get(CONFIG_ENDPOINT).handler(fakeRequest({ method: 'GET' }), res)
+  assert.equal(res.state.status, 200)
+  const body = JSON.parse(res.state.body)
+  assert.equal(body.storage?.source, 'service', 'DSH 0.3 下设置存储必须是真实 service，而非退回 memory')
+
+  await pluginFiber.dispose()
+  await root.fiber?.dispose?.()
+  assert.equal(routes.size, 0, '插件卸载后所有 HTTP 路由应干净回收')
+})

@@ -11,7 +11,7 @@
 | 依赖项 | 最低要求 | 说明 |
 | --- | --- | --- |
 | **操作系统** | macOS 13+（Apple Silicon / Intel） | 包内自带通用二进制 helper 与素材包，**无需 Xcode**；本地 MLX ASR 需 Apple Silicon |
-| **DSH（DeepSeek Harness）** | `>= 0.2.2-rc.1 < 0.3.0` | 工作台依赖 DSH 0.2 槽位与设置服务 |
+| **DSH（DeepSeek Harness）** | `>= 0.2.2-rc.1 < 0.4.0` | 兼容 DSH 0.2.2+ 与 0.3.x 槽位、工具与设置服务 |
 | **Node.js** | `>= 22.13.0` | 需内置 `node:sqlite` |
 
 ### 1.2 安装插件（三选一）
@@ -201,7 +201,7 @@ export DSH_EAR_SECRET_PATH="$HOME/.config/dsh-assistant/ear-remote.json"
 # 校验素材包、3 个 macOS 原生 helper 协议握手与状态归约
 npm run verify
 
-# 运行全量单测与真实 DSH 0.2 集成测试
+# 运行全量单测与真实 DSH（0.2 / 0.3）集成测试
 DSH_ASSISTANT_DSH_PACKAGES=$(npm run -s dsh:packages) npm test
 
 # 运行 Swift 原生端内核检查（桌面宠物 + A1 + Mac Audio）

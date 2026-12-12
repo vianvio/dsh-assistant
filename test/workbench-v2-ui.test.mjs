@@ -527,11 +527,18 @@ test('workbench-view.js live mountWorkbench execution: all 4 tabs, density toggl
     findBtn('关闭').click()
     await waitTick(30)
 
-    // 6) 设置弹窗：精简 2 Tab（数据源 / 分析模型），无冗余目录或重复思考强度
+    // 6) 设置弹窗：清晰 3 Tab（工作区 / 语音与设备 / 分析模型），低频参数收进默认折叠的高级选项
     findBtn('设置').click()
     await waitTick(40)
     assert.equal(container.textContent.includes('小助理专属目录'), false)
     assert.equal(container.textContent.includes('业务工作区（白名单）'), true)
+    findBtn('语音与设备').click()
+    await waitTick(30)
+    assert.equal(container.textContent.includes('采集设备'), true)
+    assert.equal(container.textContent.includes('语音识别'), true)
+    const advDetails = container.walk((n) => n.tagName === 'DETAILS' && n.dataset?.settingsAdvanced === 'true')[0]
+    assert.ok(advDetails, '语音与设备页应提供统一的高级选项折叠区')
+    assert.equal(Boolean(advDetails.open), false, '高级选项默认应折叠')
     findBtn('分析模型').click()
     await waitTick(30)
     assert.equal(container.textContent.includes('经历整理思考强度'), false)

@@ -24,6 +24,7 @@
 import { randomUUID } from 'node:crypto'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { basename, join } from 'node:path'
+import { readService, resolveEventBus } from './dsh-context.js'
 import {
   SessionEventKind,
   TurnEndKind,
@@ -516,7 +517,7 @@ export function createDailyTodoEngine({
 } = {}) {
   if (!store) throw new Error('createDailyTodoEngine 需要 store')
 
-  const service = (name) => ctx?.get?.(name) ?? ctx?.[name] ?? null
+  const service = (name) => readService(ctx, name) ?? null
   const iso = (ms = now()) => new Date(ms).toISOString()
 
   let started = false
@@ -2639,7 +2640,7 @@ export function createDailyTodoEngine({
       try {
         const ctrl = service('sessionController')
         const q = service('sessionQuery')
-        const bus = ctx?.root ?? ctx
+        const bus = resolveEventBus(ctx)
         if (!ctrl || typeof ctrl.create !== 'function' || typeof ctrl.prompt !== 'function') {
           throw todoError('SESSION_UNAVAILABLE', '宿主会话服务未就绪，无法执行助理每日代办', 503)
         }
@@ -3459,7 +3460,7 @@ export function createDailyTodoEngine({
     }
 
     // 通道 2：订阅全局 session/event
-    const bus = ctx?.root ?? ctx
+    const bus = resolveEventBus(ctx)
     if (bus && typeof bus.on === 'function') {
       try {
         const dispose = bus.on('session/event', handleSessionEvent, { global: true })

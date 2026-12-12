@@ -11,8 +11,23 @@ window.__ModuleLoader__.load({
     const exports = module.exports
     const React = require('react')
     const { useEffect, useRef, useState } = React
+    let createPortal = null
+    try { createPortal = require('react-dom')?.createPortal ?? null } catch (err) { void err }
     let UIPrimitives = null
     try { UIPrimitives = require('@deepseek-ai/dsh-client-ui-primitives') } catch (err) { void err }
+    if (!UIPrimitives) {
+      try { UIPrimitives = require('@deepseek-ai/dsh-client-ui-primitives/client') } catch (err) { void err }
+    }
+
+    /**
+     * Cordis 4.2（DSH 0.3.0）禁止通过字符串属性代理读取未在 `inject` 中声明的服务：
+     * 只要 `ctx.get` 是函数，仅通过 `ctx.get(name)` 安全探测，绝不回落到 `ctx[name]`。
+     */
+    function readClientService(ctx, name) {
+      if (!ctx || typeof name !== 'string' || !name) return undefined
+      if (typeof ctx.get === 'function') return ctx.get(name)
+      return ctx[name]
+    }
 
     const WORKBENCH_API = '/plugins/dsh-assistant/workbench'
     const RAIL_WIDTH_KEY = 'dsh-assistant.railWidth'
@@ -714,10 +729,17 @@ window.__ModuleLoader__.load({
       )
     }
 
+    function workspaceListStore(workspaces) {
+      if (!workspaces) return null
+      if (workspaces.list && typeof workspaces.list.getSnapshot === 'function') return workspaces.list
+      return workspaces
+    }
+
     function isSessionArchivedInWorkspaces(workspaces, sessionId) {
       if (!workspaces || !sessionId) return false
       try {
-        const snap = typeof workspaces.getSnapshot === 'function' ? workspaces.getSnapshot() : workspaces
+        const store = workspaceListStore(workspaces)
+        const snap = typeof store?.getSnapshot === 'function' ? store.getSnapshot() : store
         const ids = snap?.archivedSessionIds
         return Array.isArray(ids) && ids.includes(sessionId)
       } catch (err) {
@@ -1471,11 +1493,23 @@ window.__ModuleLoader__.load({
       }
     }
 
-    function WorkbenchPanel({ ctx, SessionProvider, renderSlot }) {
+    function WorkbenchPanel({ ctx, SessionProvider, renderSlot, renderFactorySlot, useMobile, useDocumentPortal }) {
       const palette = hostAccentPalette(useHostDarkTheme())
       const element = useRef(null)
       const [error, setError] = useState('')
       const [attempt, setAttempt] = useState(0)
+      const [hostPortals, setHostPortals] = useState([])
+      const hostPortalSeq = useRef(0)
+      const hostPortalsAlive = useRef(true)
+      const slotHelpersRef = useRef({ renderFactorySlot, useMobile, useDocumentPortal })
+      slotHelpersRef.current = { renderFactorySlot, useMobile, useDocumentPortal }
+      useEffect(() => {
+        hostPortalsAlive.current = true
+        return () => {
+          hostPortalsAlive.current = false
+          setHostPortals([])
+        }
+      }, [])
       const [railOpen, setRailOpen] = useState(() => workbenchBridge.isRailOpen())
       const [railWidth, setRailWidth] = useState(() => {
         try {
@@ -1534,7 +1568,7 @@ window.__ModuleLoader__.load({
       // 2) 通过 DSH 原生 sessions.retain 持有专属会话以嵌入真实对话流，并追踪空白态
       useEffect(() => {
         if (!dedicatedId) { setRetainedRef(null); setDedicatedBlank(false); return }
-        const sessions = ctx?.get?.('sessions') ?? ctx?.sessions
+        const sessions = readClientService(ctx, 'sessions')
         if (!sessions || typeof sessions.retain !== 'function') { setRetainedRef(null); return }
         let ref = null
         try {
@@ -1569,7 +1603,7 @@ window.__ModuleLoader__.load({
           autoHealedArchivedRef.current = ''
           return
         }
-        const workspaces = ctx?.get?.('workspaces') ?? ctx?.workspaces
+        const workspaces = readClientService(ctx, 'workspaces')
         if (!workspaces) {
           setDedicatedArchived(false)
           return
@@ -1590,7 +1624,8 @@ window.__ModuleLoader__.load({
           })
         }
         syncArchived()
-        const unsubWs = typeof workspaces.subscribe === 'function' ? workspaces.subscribe(syncArchived) : null
+        const wsStore = workspaceListStore(workspaces)
+        const unsubWs = typeof wsStore?.subscribe === 'function' ? wsStore.subscribe(syncArchived) : null
         return () => {
           active = false
           try { unsubWs?.() } catch (err) { void err }
@@ -1602,7 +1637,7 @@ window.__ModuleLoader__.load({
         setRecoveringArchived(true)
         try {
           const nextId = await runEnsureDedicated()
-          const workspaces = ctx?.get?.('workspaces') ?? ctx?.workspaces
+          const workspaces = readClientService(ctx, 'workspaces')
           const targetId = nextId || dedicatedId
           if (targetId && isSessionArchivedInWorkspaces(workspaces, targetId) && typeof workspaces?.unarchiveSession === 'function') {
             await workspaces.unarchiveSession(targetId)
@@ -1628,19 +1663,66 @@ window.__ModuleLoader__.load({
         let disposed = false
         let stop
         setError('')
-        import('/plugins/dsh-assistant/workbench-assets/workbench-view.js?v=0.14.0-v17&attempt=' + attempt)
+        import('/plugins/dsh-assistant/workbench-assets/workbench-view.js?v=0.5.1-dsh030&attempt=' + attempt)
           .then(async (view) => {
             if (disposed || !element.current) return
             const { createRoot } = require('react-dom/client')
             const [picker, wsPicker] = await Promise.all([
-              import('/plugins/dsh-assistant/workbench-assets/workbench-model-picker.js?v=0.11.1-v9'),
-              import('/plugins/dsh-assistant/workbench-assets/workbench-workspace-picker.js?v=0.11.1-v9'),
+              import('/plugins/dsh-assistant/workbench-assets/workbench-model-picker.js?v=0.5.1-dsh030'),
+              import('/plugins/dsh-assistant/workbench-assets/workbench-workspace-picker.js?v=0.5.1-dsh030'),
             ])
             if (disposed || !element.current) return
-            const slots = ctx.get?.('slots') ?? ctx.slots
-            const locale = ctx.get?.('locale') ?? ctx.locale
+            const slots = readClientService(ctx, 'slots')
+            const locale = readClientService(ctx, 'locale')
+            const mountPortal = typeof createPortal === 'function'
+              ? (target) => {
+                  const id = 'wb-portal-' + (++hostPortalSeq.current)
+                  return {
+                    render(node) {
+                      if (!hostPortalsAlive.current) return
+                      setHostPortals((prev) => {
+                        const idx = prev.findIndex((entry) => entry.id === id)
+                        if (idx >= 0) {
+                          const next = [...prev]
+                          next[idx] = { id, target, node }
+                          return next
+                        }
+                        return [...prev, { id, target, node }]
+                      })
+                    },
+                    unmount() {
+                      if (!hostPortalsAlive.current) return
+                      setHostPortals((prev) => prev.filter((entry) => entry.id !== id))
+                    },
+                  }
+                }
+              : undefined
+            const getMobile = () => (typeof slotHelpersRef.current.useMobile === 'function' ? slotHelpersRef.current.useMobile() : false)
+            const FallbackDocumentPortal = function WorkbenchClientFallbackPortal({ children }) {
+              return typeof createPortal === 'function' && typeof document !== 'undefined' && document.body
+                ? createPortal(children, document.body)
+                : React.createElement(React.Fragment, null, children)
+            }
+            const getDocumentPortal = () => {
+              if (typeof slotHelpersRef.current.useDocumentPortal === 'function') {
+                return slotHelpersRef.current.useDocumentPortal()
+              }
+              return FallbackDocumentPortal
+            }
+            const boundRenderFactorySlot = (...args) => (
+              typeof slotHelpersRef.current.renderFactorySlot === 'function'
+                ? slotHelpersRef.current.renderFactorySlot(...args)
+                : null
+            )
             const mountModelSelector = picker.createWorkbenchModelPicker({
-              React, createRoot, slots, locale,
+              React,
+              createRoot,
+              mountPortal,
+              createPortal,
+              slots,
+              locale,
+              useMobile: getMobile,
+              useDocumentPortal: getDocumentPortal,
               async loadCatalog({ signal }) {
                 const response = await fetch('/plugins/dsh-assistant/workbench/models', { signal, cache: 'no-store' })
                 const result = await response.json()
@@ -1649,10 +1731,15 @@ window.__ModuleLoader__.load({
               },
             })
             const mountWorkspacePicker = wsPicker.createWorkbenchWorkspacePicker({
-              React, createRoot, slots, locale,
-              getWorkspaces: () => ctx.get?.('workspaces') ?? ctx.workspaces,
+              React,
+              createRoot,
+              mountPortal,
+              slots,
+              locale,
+              renderFactorySlot: typeof slotHelpersRef.current.renderFactorySlot === 'function' ? boundRenderFactorySlot : undefined,
+              getWorkspaces: () => readClientService(ctx, 'workspaces'),
             })
-            const conn = ctx.get?.('connection') ?? ctx.connection
+            const conn = readClientService(ctx, 'connection')
             const rpcTransport = conn?.rpc
             const deepshareRpc = typeof rpcTransport?.call === 'function'
               ? async (endpoint, payload = {}, timeoutMs = 25_000) => {
@@ -1840,6 +1927,9 @@ window.__ModuleLoader__.load({
               ),
           ),
         ) : null,
+        typeof createPortal === 'function'
+          ? hostPortals.map((entry) => createPortal(entry.node, entry.target, entry.id))
+          : null,
       )
     }
 
@@ -1872,7 +1962,7 @@ window.__ModuleLoader__.load({
 
       // 注册工作台区域引用解析器（@wb[refId|type|label] -> ReferenceChip）
       try {
-        const uiConv = ctx.get?.('uiConversation') ?? ctx.uiConversation
+        const uiConv = readClientService(ctx, 'uiConversation')
         const disposeRule = uiConv?.userText?.register?.(wbRefRule)
         if (typeof disposeRule === 'function') ctx.effect?.(() => disposeRule, 'dsh-assistant: wbref userText')
       } catch (cause) {

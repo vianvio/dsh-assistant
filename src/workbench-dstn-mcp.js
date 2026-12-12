@@ -15,6 +15,7 @@
  */
 
 import { createHash, randomUUID } from 'node:crypto'
+import { readService } from './dsh-context.js'
 
 export const DEFAULT_DSTN_PLATFORM_URL = ''
 export const DEFAULT_DSTN_SERVICE_ID = 'h20-ear-asr'
@@ -1218,17 +1219,22 @@ export function createDshHostMcpTransport({
   const getService = (name) => {
     if (!ctx) return undefined
     try {
-      const direct = typeof ctx.get === 'function' ? (ctx.get(name) ?? ctx[name]) : ctx[name]
-      if (direct !== undefined) return direct
-      const root = ctx.root
-      if (root && root !== ctx) {
-        return typeof root.get === 'function' ? (root.get(name) ?? root[name]) : root[name]
-      }
-      return undefined
+      return readService(ctx, name)
     } catch (err) {
       logger?.debug?.(`dsh-assistant: 读取宿主服务 ${name} 跳过: ${err?.message ?? err}`)
       return undefined
     }
+  }
+
+  function listToolDefinitions(toolsSvc, agent) {
+    if (!toolsSvc) return []
+    if (typeof toolsSvc.getAll === 'function') return toolsSvc.getAll(agent) ?? []
+    if (typeof toolsSvc.definitions === 'function') return toolsSvc.definitions(agent) ?? []
+    return []
+  }
+
+  function supportsToolListing(toolsSvc) {
+    return Boolean(toolsSvc && (typeof toolsSvc.getAll === 'function' || typeof toolsSvc.definitions === 'function'))
   }
 
   function getDeepshareMcp() {
@@ -1457,7 +1463,7 @@ export function createDshHostMcpTransport({
 
   async function resolveCandidateScopes({ ensureAgent = true } = {}) {
     const toolsSvc = getService('tools')
-    if (!toolsSvc || typeof toolsSvc.definitions !== 'function') {
+    if (!supportsToolListing(toolsSvc)) {
       return []
     }
     const scopes = []
@@ -1467,7 +1473,7 @@ export function createDshHostMcpTransport({
       const sid = String(agent.id ?? agent.sessionId ?? '')
       if (sid && seenIds.has(sid)) return
       if (sid) seenIds.add(sid)
-      const scopedTools = agent.ctx?.get?.('tools') ?? toolsSvc
+      const scopedTools = readService(agent.ctx, 'tools') ?? toolsSvc
       scopes.push({ agent, sessionId: sid || null, toolsSvc: scopedTools })
     }
 
@@ -1506,7 +1512,7 @@ export function createDshHostMcpTransport({
     for (const sc of scopes) {
       let defs = []
       try {
-        defs = sc.toolsSvc.definitions(sc.agent) ?? []
+        defs = listToolDefinitions(sc.toolsSvc, sc.agent)
       } catch (err) {
         logger?.debug?.(`dsh-assistant: 读取作用域工具清单跳过: ${err?.message ?? err}`)
         continue
@@ -1559,7 +1565,7 @@ export function createDshHostMcpTransport({
     for (const sc of scopes) {
       let defs = []
       try {
-        defs = sc.toolsSvc.definitions(sc.agent) ?? []
+        defs = listToolDefinitions(sc.toolsSvc, sc.agent)
       } catch (err) {
         logger?.debug?.(`dsh-assistant: 枚举 DSH MCP 工具跳过: ${err?.message ?? err}`)
         continue
@@ -1693,19 +1699,19 @@ export function createDshHostMcpTransport({
     }
     // 兼容旧版 plugin-deepshare（无 deepshareMcp）：降级扫描 ctx.tools
     const toolsSvc = getService('tools')
-    if (!toolsSvc || typeof toolsSvc.definitions !== 'function') return false
+    if (!supportsToolListing(toolsSvc)) return false
     const cfg = getConfig?.() ?? {}
     const serviceId = cfg.dstnServiceId || DEFAULT_DSTN_SERVICE_ID
     for (const ag of collectLiveAgents()) {
       try {
-        const defs = (ag.ctx?.get?.('tools') ?? toolsSvc).definitions(ag) ?? []
+        const defs = listToolDefinitions(readService(ag.ctx, 'tools') ?? toolsSvc, ag)
         if (matchEarToolDefinition(defs, 'ear_health', serviceId)) return true
       } catch (err) {
         logger?.debug?.(`dsh-assistant: 检查 live agent 工具跳过: ${err?.message ?? err}`)
       }
     }
     try {
-      const globalDefs = toolsSvc.definitions() ?? []
+      const globalDefs = listToolDefinitions(toolsSvc)
       if (matchEarToolDefinition(globalDefs, 'ear_health', serviceId)) return true
     } catch (err) {
       logger?.debug?.(`dsh-assistant: 检查全局工具跳过: ${err?.message ?? err}`)

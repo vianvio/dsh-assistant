@@ -552,6 +552,36 @@ test('Phase 4: src/client.js 正确注册 DSH 0.2.2 右侧常驻协作栏、引�
   mod.__test.workbenchBridge.clearReferences()
   mod.__test.workbenchBridge.pushReference({ id: 'r1', token: '@wb[ref_1|matter|测试]' })
   assert.deepEqual(mod.__test.workbenchBridge.peekPendingTokens(), ['@wb[ref_1|matter|测试]'])
+
+  // DSH 0.3.0 / WorkspaceController: archivedSessionIds 位于 workspaces.list.getSnapshot()
+  assert.equal(
+    mod.__test.isSessionArchivedInWorkspaces({
+      list: { getSnapshot: () => ({ archivedSessionIds: ['sess-arch-1'] }) },
+    }, 'sess-arch-1'),
+    true,
+  )
+  assert.equal(
+    mod.__test.isSessionArchivedInWorkspaces({
+      list: { getSnapshot: () => ({ archivedSessionIds: ['sess-arch-1'] }) },
+    }, 'sess-live-1'),
+    false,
+  )
+
+  // Cordis 4.2 严格 Proxy：缺少可选服务（如 uiConversation）时绝不抛 cannot get property without inject
+  const strictEffects = []
+  const strictCtx = new Proxy({
+    slots: { register() { return () => {} }, inject(_n, cb) { cb() } },
+    inject(_deps, cb) { cb({ get: () => undefined }) },
+    effect(cb) { const d = cb(); strictEffects.push(d); return d },
+    get(key) { return key === 'slots' ? this.slots : undefined },
+  }, {
+    get(target, prop, receiver) {
+      if (prop in target) return Reflect.get(target, prop, receiver)
+      throw new Error(`cannot get property "${String(prop)}" without inject`)
+    },
+  })
+  assert.doesNotThrow(() => mod.apply(strictCtx), '客户端插件在 Cordis 4.2 严格 Proxy 下缺可选服务不应抛错')
+  for (const d of strictEffects) { try { d?.() } catch { /* ignore */ } }
   assert.deepEqual(mod.__test.workbenchBridge.peekPendingTokens(), ['@wb[ref_1|matter|测试]'], 'peek 不应清空待插入引用队列')
   assert.deepEqual(mod.__test.workbenchBridge.consumePendingTokens(1), ['@wb[ref_1|matter|测试]'])
   assert.deepEqual(mod.__test.workbenchBridge.peekPendingTokens(), [])
