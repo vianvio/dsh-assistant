@@ -103,6 +103,7 @@ export function createWorkbenchCore({
   cloudSyncExecFile = null,
   worktreeBaseDir = '',
   onPetNotice = null,
+  onPetNoticeClear = null,
   repoRoot = undefined,
   defaultAssistantWorkspace = '',
   analysisWorkspaceDir = '',
@@ -196,7 +197,53 @@ export function createWorkbenchCore({
     'recording_refine_queued',
     'recording_refine_started',
     'recording_refine_finished',
+    'remote_asr_status',
+    'dsh_mcp_connected',
+    'dsh_mcp_paired',
   ])
+
+  const REMOTE_ASR_PET_NOTICE_ID = 'workbench:remote-asr:action-required'
+  let lastRemoteAsrPetNoticeKey = ''
+
+  function syncRemoteAsrPetNotice() {
+    if (typeof onPetNotice !== 'function' && typeof onPetNoticeClear !== 'function') return
+    try {
+      const asr = capture?.asrWorkerStatus?.() ?? null
+      const remote = asr?.remote ?? null
+      const action = String(remote?.actionRequired ?? '').trim()
+      const needsPrompt = Boolean(
+        remote?.enabled === true
+        && remote?.mode !== 'local_mlx'
+        && remote?.lastHealthOk !== true
+        && (action === 'pair_h20_mcp' || action === 'check_credentials'),
+      )
+      if (needsPrompt) {
+        const serviceId = String(remote.dstnServiceId || 'h20-ear-asr').trim() || 'h20-ear-asr'
+        const key = `${action}:${serviceId}`
+        if (lastRemoteAsrPetNoticeKey === key) return
+        const title = action === 'pair_h20_mcp'
+          ? 'H20 语音未接入 · 点此配置'
+          : 'H20 语音鉴权异常 · 点此检查'
+        const detail = asr?.fallbackActive
+          ? `已降级本机 MLX，点此打开听觉设置接入 ${serviceId} 或切换`
+          : `点此打开听觉设置完成 ${serviceId} 接入`
+        const sent = onPetNotice?.({
+          id: REMOTE_ASR_PET_NOTICE_ID,
+          project: '小助理',
+          state: action === 'check_credentials' ? 'error' : 'waiting',
+          title,
+          detail,
+          sessionId: 'workbench:settings:voice',
+        })
+        if (sent !== false) lastRemoteAsrPetNoticeKey = key
+      } else if (lastRemoteAsrPetNoticeKey) {
+        lastRemoteAsrPetNoticeKey = ''
+        onPetNoticeClear?.(REMOTE_ASR_PET_NOTICE_ID, 'resolved')
+      }
+    } catch (err) {
+      logger?.debug?.(`dsh-assistant: 同步 H20 宠物提示跳过: ${err?.message ?? err}`)
+    }
+  }
 
   function notify(event = null) {
     activityRevision += 1
@@ -211,6 +258,9 @@ export function createWorkbenchCore({
         inserted: Number(event.inserted ?? 0),
         at: iso(),
       }
+    }
+    if (!kind || kind === 'remote_asr_status' || kind === 'recording_refine_finished' || kind === 'dsh_mcp_connected' || kind === 'dsh_mcp_paired') {
+      syncRemoteAsrPetNotice()
     }
     for (const fn of listeners) {
       try { fn(event) } catch (e) { logger?.debug?.(`dsh-assistant: listener error: ${e.message}`) }
@@ -3542,6 +3592,36 @@ export function createWorkbenchCore({
       }
       const services = await capture.dstnListDirectory()
       return { ok: true, services }
+    },
+    async dshListMcpServices({ force = false } = {}) {
+      if (typeof capture?.dshListMcpServices !== 'function') {
+        throw workbenchError('DSH_MCP_UNAVAILABLE', '宿主 DeepShare MCP 服务不可用', 503)
+      }
+      return capture.dshListMcpServices({ force: Boolean(force) })
+    },
+    async dshConnectMcpService({ supplyId, serviceId, values, label } = {}) {
+      const cleanSupplyId = string(supplyId, '供给方标识 supplyId', 160)
+      const cleanServiceId = string(serviceId || 'h20-ear-asr', '服务标识 serviceId', 160)
+      if (typeof capture?.dshConnectMcpService !== 'function') {
+        throw workbenchError('DSH_MCP_UNAVAILABLE', '宿主 DeepShare MCP 服务不可用', 503)
+      }
+      const res = await capture.dshConnectMcpService({
+        supplyId: cleanSupplyId,
+        serviceId: cleanServiceId,
+        values: values && typeof values === 'object' ? values : {},
+        ...(typeof label === 'string' && label.trim() ? { label: label.trim() } : {}),
+      })
+      notify({ kind: 'dsh_mcp_connected', supplyId: res.supplyId, serviceId: res.serviceId, integrationId: res.integrationId })
+      return res
+    },
+    async dshPairMcpService({ code } = {}) {
+      const cleanCode = string(code, 'H20 私有配对码', 160)
+      if (typeof capture?.dshPairMcpService !== 'function') {
+        throw workbenchError('DSH_MCP_UNAVAILABLE', '宿主 DeepShare MCP 服务不可用', 503)
+      }
+      const res = await capture.dshPairMcpService(cleanCode)
+      notify({ kind: 'dsh_mcp_paired', supplyId: res.supplyId ?? null, serviceId: res.serviceId ?? null })
+      return res
     },
     async refineRecording(taskUuid, { force = false, sync = false } = {}) {
       const id = string(taskUuid, '录音 taskUuid', 160)

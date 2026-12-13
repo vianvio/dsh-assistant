@@ -889,6 +889,7 @@ export function createRemoteAsrClient({
     lastHealthOk: null,
     lastHealth: null,
     lastError: null,
+    lastErrorCode: null,
     lastFailureAt: null,
     lastRecoveredAt: null,
     activeRemoteStreams: 0,
@@ -996,6 +997,8 @@ export function createRemoteAsrClient({
     } catch (err) {
       if (err?.code !== 'REMOTE_ASR_UNAUTHORIZED' && err?.code !== 'REMOTE_ASR_MCP_TOOL_ERROR') {
         tripCircuit(err, cfg.secrets)
+      } else if (err?.code === 'REMOTE_ASR_UNAUTHORIZED') {
+        recordFailureMeta(err, cfg.secrets)
       }
       throw err
     }
@@ -1073,6 +1076,7 @@ export function createRemoteAsrClient({
     state.openUntilMs = 0
     state.consecutiveFailures = 0
     state.lastError = null
+    state.lastErrorCode = null
     clearRecoveryProbe()
     if (healthSnapshot) {
       state.lastHealth = healthSnapshot
@@ -1085,17 +1089,28 @@ export function createRemoteAsrClient({
     }
   }
 
-  function tripCircuit(reason, secrets = null) {
+  function recordFailureMeta(reason, secrets = null) {
     const cfg = currentConfig()
     const cleanReason = redactRemoteAsrText(reason instanceof Error ? reason.message : String(reason ?? 'remote_asr_error'), secrets ?? cfg.secrets)
+    const rawCode = reason && typeof reason === 'object' && typeof reason.code === 'string'
+      ? reason.code.trim()
+      : ''
+    const nowMs = now()
+    state.lastError = cleanReason
+    state.lastErrorCode = rawCode || null
+    state.lastFailureAt = new Date(nowMs).toISOString()
+    state.lastHealthOk = false
+    return cleanReason
+  }
+
+  function tripCircuit(reason, secrets = null) {
+    const cfg = currentConfig()
+    const cleanReason = recordFailureMeta(reason, secrets)
     const nowMs = now()
     const wasClosed = state.circuit === 'closed'
     state.consecutiveFailures += 1
     state.circuit = 'open'
     state.openUntilMs = nowMs + cfg.healthProbeIntervalMs
-    state.lastError = cleanReason
-    state.lastFailureAt = new Date(nowMs).toISOString()
-    state.lastHealthOk = false
     if (wasClosed) {
       state.circuitOpenCount += 1
       logger?.warn?.(`dsh-assistant: H20 远端语音不可达/超时，已熔断回落本地 MLX（${Math.round(cfg.healthProbeIntervalMs / 1000)}s 后自动探活恢复）: ${cleanReason}`)
@@ -1828,6 +1843,8 @@ export function createRemoteAsrClient({
       } catch (err) {
         if (err?.code !== 'REMOTE_ASR_UNAUTHORIZED' && err?.code !== 'REMOTE_ASR_HMAC_INVALID') {
           tripCircuit(err, cfg.secrets)
+        } else {
+          recordFailureMeta(err, cfg.secrets)
         }
         throw err
       }
@@ -1885,6 +1902,8 @@ export function createRemoteAsrClient({
     } catch (err) {
       if (err?.code !== 'REMOTE_ASR_UNAUTHORIZED' && err?.code !== 'REMOTE_ASR_HMAC_INVALID') {
         tripCircuit(err, cfg.secrets)
+      } else {
+        recordFailureMeta(err, cfg.secrets)
       }
       throw err
     }
@@ -2062,6 +2081,7 @@ export function createRemoteAsrClient({
         // 分支 B：中短录音（<= 18 分钟且 >= 512 KiB 的 WAV/大文件）→ 压为 32kbps Opus OGG 提速 8-10x
         if (isWav || fileSize > 4 * 1024 * 1024) {
           const tmpDir = await mkdtemp(join(tmpdir(), 'dsh-ear-cmp-'))
+          let compressedOpus = null
           try {
             const outPath = join(tmpDir, 'compressed.ogg')
             const opusBytes = await transcodeAudioWindowToOpus({
@@ -2074,25 +2094,28 @@ export function createRemoteAsrClient({
             })
             if (opusBytes && opusBytes.length > 64 && opusBytes.length < fileSize * 0.9) {
               logger?.debug?.(`dsh-assistant: H20 上传音频已压缩 Opus（${(fileSize / 1024 / 1024).toFixed(2)}MB -> ${(opusBytes.length / 1024 / 1024).toFixed(2)}MB）`)
-              return refineSinglePayload({
-                cfg,
-                mcpTr,
-                rawBytes: opusBytes,
-                filename: `${basename(audioPath).replace(/\.[^.]+$/u, '')}.ogg`,
-                mimeType: 'audio/ogg',
-                meta,
-                sync,
-                totalTimeout,
-                pollStep,
-                signal,
-                onProgress,
-              })
+              compressedOpus = opusBytes
             }
           } catch (cmpErr) {
             logger?.debug?.(`dsh-assistant: H20 Opus 压缩回退原文件直传: ${cmpErr?.message ?? cmpErr}`)
           } finally {
             await rm(tmpDir, { recursive: true, force: true }).catch((rmErr) => {
               logger?.debug?.(`dsh-assistant: 清理 H20 压缩临时目录失败: ${rmErr?.message ?? rmErr}`)
+            })
+          }
+          if (compressedOpus) {
+            return await refineSinglePayload({
+              cfg,
+              mcpTr,
+              rawBytes: compressedOpus,
+              filename: `${basename(audioPath).replace(/\.[^.]+$/u, '')}.ogg`,
+              mimeType: 'audio/ogg',
+              meta,
+              sync,
+              totalTimeout,
+              pollStep,
+              signal,
+              onProgress,
             })
           }
         }
@@ -2191,12 +2214,23 @@ export function createRemoteAsrClient({
   function status() {
     const cfg = currentConfig()
     const circuitOpen = isCircuitOpen()
+    const effectiveTransport = activeMcpTransport(cfg)?.kind ?? cfg.resolvedTransport
+    const actionRequired = (!cfg.enabled || cfg.mode === 'local_mlx' || !state.lastError || state.lastHealthOk === true)
+      ? null
+      : (state.lastErrorCode === 'REMOTE_ASR_MCP_UNAVAILABLE'
+        || (effectiveTransport === 'dsh_host_mcp' && /尚未接入|尚未建立接入|配对码|未启用\s*MCP/u.test(state.lastError)))
+        ? 'pair_h20_mcp'
+        : (state.lastErrorCode === 'REMOTE_ASR_UNAUTHORIZED' || state.lastErrorCode === 'REMOTE_ASR_HMAC_INVALID')
+          ? 'check_credentials'
+          : (circuitOpen || state.circuit === 'open')
+            ? 'check_connection'
+            : null
     return {
       mode: cfg.mode,
       enabled: cfg.enabled,
       transport: cfg.transport,
       resolvedTransport: cfg.resolvedTransport,
-      effectiveTransport: activeMcpTransport(cfg)?.kind ?? cfg.resolvedTransport,
+      effectiveTransport,
       baseUrl: cfg.baseUrl,
       mcpUrl: cfg.mcpUrl,
       dstnPlatformUrl: cfg.dstnPlatformUrl,
@@ -2232,6 +2266,8 @@ export function createRemoteAsrClient({
       lastHealthOk: state.lastHealthOk,
       health: state.lastHealth,
       lastError: state.lastError,
+      lastErrorCode: state.lastErrorCode,
+      actionRequired,
       lastFailureAt: state.lastFailureAt,
       lastRecoveredAt: state.lastRecoveredAt,
     }
@@ -2242,6 +2278,7 @@ export function createRemoteAsrClient({
     state.openUntilMs = 0
     state.consecutiveFailures = 0
     state.lastError = null
+    state.lastErrorCode = null
     clearRecoveryProbe()
   }
 
@@ -2251,6 +2288,22 @@ export function createRemoteAsrClient({
     void mcpHttpTransport.close()
     void dstnMcpTransport.close()
     void dshHostMcpTransport.close()
+  }
+
+  async function dshListMcpServices(opts = {}) {
+    return dshHostMcpTransport.listDeepshareServices(opts)
+  }
+
+  async function dshConnectMcpService(opts = {}) {
+    const res = await dshHostMcpTransport.connectDeepshareService(opts)
+    resetCircuit()
+    return res
+  }
+
+  async function dshPairMcpService(code) {
+    const res = await dshHostMcpTransport.pairDeepshareService(code)
+    resetCircuit()
+    return res
   }
 
   return {
@@ -2270,6 +2323,9 @@ export function createRemoteAsrClient({
     dstnVerifyEmailCode,
     dstnPairMcp,
     dstnListDirectory,
+    dshListMcpServices,
+    dshConnectMcpService,
+    dshPairMcpService,
     tripCircuit,
     noteFallback,
     resetCircuit,

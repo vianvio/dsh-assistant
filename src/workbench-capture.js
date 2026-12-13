@@ -1327,6 +1327,9 @@ export function createCapture({
     dstnVerifyEmailCode: (opts) => (typeof localAsr?.dstnVerifyEmailCode === 'function' ? localAsr.dstnVerifyEmailCode(opts) : Promise.reject(new Error('DSTN 不可用'))),
     dstnPairMcp: (code, opts) => (typeof localAsr?.dstnPairMcp === 'function' ? localAsr.dstnPairMcp(code, opts) : Promise.reject(new Error('DSTN 不可用'))),
     dstnListDirectory: (opts) => (typeof localAsr?.dstnListDirectory === 'function' ? localAsr.dstnListDirectory(opts) : Promise.reject(new Error('DSTN 不可用'))),
+    dshListMcpServices: (opts) => (typeof localAsr?.dshListMcpServices === 'function' ? localAsr.dshListMcpServices(opts) : Promise.reject(new Error('宿主 DeepShare MCP 不可用'))),
+    dshConnectMcpService: (opts) => (typeof localAsr?.dshConnectMcpService === 'function' ? localAsr.dshConnectMcpService(opts) : Promise.reject(new Error('宿主 DeepShare MCP 不可用'))),
+    dshPairMcpService: (code) => (typeof localAsr?.dshPairMcpService === 'function' ? localAsr.dshPairMcpService(code) : Promise.reject(new Error('宿主 DeepShare MCP 不可用'))),
     extractVoiceprintRemote: (opts) => (typeof localAsr?.extractVoiceprint === 'function' ? localAsr.extractVoiceprint(opts) : Promise.reject(new Error('远端声纹提取不可用'))),
     migrateVoiceprintsToRemote: (opts = {}) => audioHub.voiceprints.migrateProfilesToEngine({
       extractEmbedding: (inOpts) => {

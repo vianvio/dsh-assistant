@@ -3164,7 +3164,11 @@ export function createAudioIngestHub({
         }
       }, 6000).unref?.()
       if (typeof localAsr.probeRemoteHealth === 'function') {
-        void localAsr.probeRemoteHealth().catch((err) => {
+        void localAsr.probeRemoteHealth().then((res) => {
+          if (started && res && res.ok === false) {
+            onCaptured({ kind: 'remote_asr_status', ok: false, code: res.code ?? null })
+          }
+        }).catch((err) => {
           logger?.debug?.(`dsh-assistant: 启动探活 H20 跳过: ${err?.message ?? err}`)
         })
       }

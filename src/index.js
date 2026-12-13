@@ -48,7 +48,8 @@ export async function apply(ctx, config = {}) {
   const logger = ctx.logger ?? console
   let pet
   const workbench = mountWorkbench(ctx, logger, {
-    onPetNotice: (payload) => { pet?.pushNotice?.(payload) },
+    onPetNotice: (payload) => pet?.pushNotice?.(payload) ?? false,
+    onPetNoticeClear: (id, reason) => pet?.clearNotice?.(id, reason) ?? false,
   })
   ctx.effect?.(() => () => { void workbench.stop() }, 'dsh-assistant: 独立工作台')
 

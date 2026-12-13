@@ -157,10 +157,12 @@ export function mountPet({ ctx, settings, eventCtx, logger = console, tuning = {
     }
     if (action.startsWith('notice-')) {
       reducer?.dismissNotice(String(message.noticeId ?? ''))
-      // 点通知 = 想看那个会话 → 让客户端切过去（原生端自己打不开 DSH 界面）
+      // 点通知 = 想看那个会话或工作台设置 → 让客户端切过去（原生端自己打不开 DSH 界面）
       if (action === 'notice-open-session') {
-        const sessionId = String(message.sessionId ?? '')
-        if (sessionId) openSession(sessionId)
+        const target = String(message.sessionId ?? '')
+        const wbCmd = parseWorkbenchCommand(target)
+        if (wbCmd) enqueueCommand(wbCmd)
+        else if (target) openSession(target)
         // 光切会话不够：窗口还压在别的 app 后面等于没切。宿主就在 Electron 主进程里，
         // 顺手把窗口抬起来（网页版没有窗口可抬，那边靠客户端自己的 window.focus）。
         if (!raise()) logger.debug?.('dsh-assistant: 当前环境没有可抬起的 DSH 窗口')
@@ -210,12 +212,16 @@ export function mountPet({ ctx, settings, eventCtx, logger = console, tuning = {
   const commands = []
   let commandWaiter
 
-  const openSession = (sessionId) => {
-    commands.push({ kind: 'open-session', sessionId, at: Date.now() })
+  const enqueueCommand = (command) => {
+    commands.push({ ...command, at: Date.now() })
     while (commands.length > MAX_COMMANDS) commands.shift()
     const waiter = commandWaiter
     commandWaiter = undefined
     waiter?.()
+  }
+
+  const openSession = (sessionId) => {
+    enqueueCommand({ kind: 'open-session', sessionId })
   }
 
   /** 取一条命令；队列空时最多等 timeoutMs（0 = 不等待，立刻返回）。 */
@@ -389,6 +395,15 @@ export function mountPet({ ctx, settings, eventCtx, logger = console, tuning = {
       return true
     },
 
+    /** 主动清除一条工作台/宿主宠物通知（如 H20 已完成接入或切换本机 MLX 后自动收起）。 */
+    clearNotice(id, reason = 'resolved') {
+      if (!process || !id) return false
+      const message = clearNotice(String(id), reason)
+      if (!message) return false
+      send(message)
+      return true
+    },
+
     /** 宿主/设置面板触发一次互动。 */
     act(action) {
       if (!process) return false
@@ -419,6 +434,28 @@ export function configMessage(resolved, settings) {
   return message
 }
 
+
+export function parseWorkbenchCommand(target) {
+  const raw = String(target ?? '').trim()
+  if (!raw.startsWith('workbench:')) return null
+  const parts = raw.slice('workbench:'.length).split(':').filter(Boolean)
+  if (parts[0] === 'settings') {
+    const tab = parts[1] || 'workspace'
+    return {
+      kind: 'open-workbench',
+      page: tab === 'voice' || tab === 'audio' ? 'sources' : 'today',
+      settingsTab: tab,
+    }
+  }
+  if (parts[0] === 'page' && parts[1]) {
+    return {
+      kind: 'open-workbench',
+      page: parts[1],
+      settingsTab: null,
+    }
+  }
+  return { kind: 'open-workbench', page: 'today', settingsTab: null }
+}
 
 function errorText(error) {
   return error instanceof Error ? error.message : String(error)

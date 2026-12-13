@@ -1741,11 +1741,105 @@ export function createDshHostMcpTransport({
     }
   }
 
+  async function listDeepshareServices({ force = false, timeoutMs = 15_000, signal = null } = {}) {
+    const dsMcp = getDeepshareMcp()
+    if (!dsMcp || typeof dsMcp.listServices !== 'function') {
+      const err = new Error('当前宿主尚未提供 DeepShare MCP 服务目录接口')
+      err.code = 'REMOTE_ASR_MCP_UNAVAILABLE'
+      throw err
+    }
+    const listSignal = combineSignals(timeoutMs, signal)
+    const listPromise = dsMcp.listServices(force ? { force: true } : {})
+    const listed = listSignal
+      ? await new Promise((resolve, reject) => {
+        if (listSignal.aborted) {
+          reject(listSignal.reason ?? new Error('读取宿主 DeepShare MCP 服务列表超时'))
+          return
+        }
+        const onAbort = () => reject(listSignal.reason ?? new Error('读取宿主 DeepShare MCP 服务列表超时'))
+        listSignal.addEventListener('abort', onAbort, { once: true })
+        Promise.resolve(listPromise).then(
+          (val) => { listSignal.removeEventListener('abort', onAbort); resolve(val) },
+          (err) => { listSignal.removeEventListener('abort', onAbort); reject(err) },
+        )
+      })
+      : await listPromise
+    const services = Array.isArray(listed) ? listed : (Array.isArray(listed?.services) ? listed.services : [])
+    return { ok: true, services }
+  }
+
+  async function connectDeepshareService({ supplyId, serviceId, values = {}, label } = {}) {
+    const dsMcp = getDeepshareMcp()
+    if (!dsMcp || typeof dsMcp.connectService !== 'function') {
+      const err = new Error('当前宿主 DeepShare 插件不支持后台专用通道直连接入，请升级 DeepShare 插件')
+      err.code = 'REMOTE_ASR_MCP_UNAVAILABLE'
+      throw err
+    }
+    const cleanSupplyId = String(supplyId ?? '').trim()
+    const cleanServiceId = String(serviceId ?? '').trim() || DEFAULT_DSTN_SERVICE_ID
+    if (!cleanSupplyId) {
+      const err = new Error('缺少 H20 服务供给方标识 (supplyId)')
+      err.code = 'REMOTE_ASR_INVALID_ARGS'
+      throw err
+    }
+    const payload = {
+      supplyId: cleanSupplyId,
+      serviceId: cleanServiceId,
+      values: values && typeof values === 'object' ? values : {},
+      ...(typeof label === 'string' && label.trim() ? { label: label.trim() } : {}),
+    }
+    let res
+    try {
+      res = await dsMcp.connectService(payload)
+    } catch (rawErr) {
+      const msg = String(rawErr?.message ?? rawErr ?? '')
+      if (/not\s*found|404|未找到|不存在/iu.test(msg)) {
+        const err = new Error(`当前 DeepShare 账号尚未配对私有服务「${cleanServiceId}」（目录未找到供给 ${cleanSupplyId}）：请先粘贴 H20 私有配对码（mcp_pair_...）并点击「匹配并接入」`)
+        err.code = 'REMOTE_ASR_MCP_NOT_PAIRED'
+        throw err
+      }
+      throw rawErr
+    }
+    cachedDeepshareTarget = null
+    lastResolvedIntegration = null
+    return {
+      ok: true,
+      integrationId: String(res?.integrationId ?? '').trim(),
+      supplyId: String(res?.supplyId ?? cleanSupplyId).trim(),
+      serviceId: String(res?.serviceId ?? cleanServiceId).trim(),
+    }
+  }
+
+  async function pairDeepshareService(code) {
+    const dsMcp = getDeepshareMcp()
+    if (!dsMcp || typeof dsMcp.redeemPair !== 'function') {
+      const err = new Error('当前宿主 DeepShare 插件不支持通过后端通道兑换配对码，请升级 DeepShare 插件')
+      err.code = 'REMOTE_ASR_MCP_UNAVAILABLE'
+      throw err
+    }
+    const cleanCode = String(code ?? '').trim()
+    if (!cleanCode) {
+      const err = new Error('请先粘贴 H20 私有配对码')
+      err.code = 'REMOTE_ASR_INVALID_ARGS'
+      throw err
+    }
+    const res = await dsMcp.redeemPair(cleanCode)
+    cachedDeepshareTarget = null
+    lastResolvedIntegration = null
+    return {
+      ok: true,
+      ...(res && typeof res === 'object' ? res : {}),
+    }
+  }
+
   return {
     kind: 'dsh_host_mcp',
     listTools,
     callTool,
     readResource,
+    listDeepshareServices,
+    connectDeepshareService,
+    pairDeepshareService,
     hasHostToolsSync,
     status,
     close: async () => {

@@ -313,6 +313,7 @@ export function mountWorkbench(element, options = {}) {
     settingsDraft: null,
     opsDraft: null,
     rsiAutoPromptedDays: new Set(),
+    dismissedRemoteAsrAlertKey: '',
     // 实时转录可视区与历史录音逐字稿状态
     liveTranscriptOpen: false,
     liveAudioRevision: 0,
@@ -2088,22 +2089,31 @@ export function mountWorkbench(element, options = {}) {
 
       const asr = lt.asrWorker ?? null
       const remoteAsr = asr?.remote ?? null
+      const remoteAlertLive = resolveRemoteAsrAlert({
+        connectionStatus: { audio: { asrWorker: asr, refineQueue: state.snapshot?.connectionStatus?.audio?.refineQueue } },
+      })
       const asrLabel = asr?.activeBackend === 'remote_h20'
         ? (lt.refining ? 'H20 双轨 · 精修中' : 'H20 快轨 · Qwen3-ASR')
-        : asr?.fallbackActive
-          ? '本地 MLX（H20 熔断兜底）'
-          : asr?.modelLoaded
-            ? '语音模型就绪'
-            : asr?.available && asr?.running
-              ? '语音引擎待命'
-              : asr?.available
-                ? '本地语音可用'
-                : '本地语音未就绪'
+        : remoteAlertLive?.kind === 'pair_h20_mcp'
+          ? (remoteAlertLive.localFallback ? 'H20 未接入 · 本地 MLX 兜底' : 'H20 未接入（点击配置）')
+          : remoteAlertLive?.kind === 'check_credentials'
+            ? (remoteAlertLive.localFallback ? 'H20 鉴权异常 · 本地 MLX 兜底' : 'H20 鉴权异常（点击检查）')
+            : asr?.fallbackActive
+              ? '本地 MLX（H20 熔断兜底）'
+              : asr?.modelLoaded
+                ? '语音模型就绪'
+                : asr?.available && asr?.running
+                  ? '语音引擎待命'
+                  : asr?.available
+                    ? '本地语音可用'
+                    : '本地语音未就绪'
       const asrCls = asr?.activeBackend === 'remote_h20'
         ? 'wb-pill is-verified'
-        : asr?.fallbackActive
-          ? 'wb-pill is-waiting'
-          : (asr?.modelLoaded ? 'wb-pill is-verified' : 'wb-pill')
+        : remoteAlertLive?.severity === 'danger'
+          ? 'wb-pill is-contested'
+          : (remoteAlertLive || asr?.fallbackActive)
+            ? 'wb-pill is-waiting'
+            : (asr?.modelLoaded ? 'wb-pill is-verified' : 'wb-pill')
       const asrTitleParts = []
       if (asr?.model) asrTitleParts.push(`引擎：${asr.model}`)
       if (remoteAsr?.enabled) {
@@ -2117,6 +2127,9 @@ export function mountWorkbench(element, options = {}) {
         if (remoteAsr.health?.gpuMemUsedGb != null) {
           asrTitleParts.push(`显存：${remoteAsr.health.gpuMemUsedGb}/${remoteAsr.health.gpuMemTotalGb ?? 96} GB`)
         }
+        if (remoteAsr.lastError) {
+          asrTitleParts.push(`原因：${remoteAsr.lastError}`)
+        }
       }
 
       statusRightEl.replaceChildren(
@@ -2126,11 +2139,21 @@ export function mountWorkbench(element, options = {}) {
         isLive && totalLiveSegs > 0
           ? el('span', { class: 'wb-hint wb-num', text: `${totalLiveSegs} 句` })
           : null,
-        el('span', {
-          class: asrCls,
-          text: asrLabel,
-          attrs: asrTitleParts.length ? { title: asrTitleParts.join(' · ') } : undefined,
-        }),
+        remoteAlertLive
+          ? el('button', {
+            class: asrCls,
+            type: 'button',
+            style: { cursor: 'pointer' },
+            dataset: { liveRemoteAsrAlertPill: remoteAlertLive.kind },
+            text: asrLabel,
+            attrs: asrTitleParts.length ? { title: `${asrTitleParts.join(' · ')}（点击打开听觉设置）` } : undefined,
+            onClick: () => openSettingsModal('voice'),
+          })
+          : el('span', {
+            class: asrCls,
+            text: asrLabel,
+            attrs: asrTitleParts.length ? { title: asrTitleParts.join(' · ') } : undefined,
+          }),
       )
 
       // 更新听觉源/活跃流筛选下拉（仅在选项变化时重建，不打断用户操作）
@@ -2713,6 +2736,158 @@ export function mountWorkbench(element, options = {}) {
       return `[${errorCode}] ${reason}`
     }
     return reason || (errorCode ? `错误码 ${errorCode}` : '异常保护')
+  }
+
+  /**
+   * 归约 H20 远端语音可操作异常，供首页、来源页、实时字幕与听觉设置统一做交互兜底提示。
+   * - 未接入/配对（REMOTE_ASR_MCP_UNAVAILABLE）与凭据异常：主动透出至首页并引导一键接入或切回仅本机 MLX；
+   * - 临时网络断连且已回落本机 MLX：仅在来源页与实时状态中提示，避免短暂网络波动打扰首页。
+   */
+  function resolveRemoteAsrAlert(snap = state.snapshot) {
+    const audioConn = snap?.connectionStatus?.audio ?? snap?.connectionStatus?.capture?.audio ?? null
+    const asr = audioConn?.asrWorker ?? null
+    const remote = asr?.remote ?? null
+    const cfgRemote = settings()?.audioSources?.remoteAsr ?? {}
+    const enabled = remote ? remote.enabled === true : cfgRemote.enabled === true
+    const mode = textOf(remote?.mode || cfgRemote.mode) || 'auto'
+    if (!enabled || mode === 'local_mlx' || remote?.lastHealthOk === true) return null
+    const detail = textOf(remote?.lastError)
+    if (!detail) return null
+    const errorCode = textOf(remote?.lastErrorCode || asr?.lastErrorCode)
+    const rawAction = textOf(remote?.actionRequired)
+    let kind = ''
+    if (
+      rawAction === 'pair_h20_mcp'
+      || errorCode === 'REMOTE_ASR_MCP_UNAVAILABLE'
+      || /尚未接入|尚未建立接入|配对码|未启用\s*MCP/u.test(detail)
+    ) {
+      kind = 'pair_h20_mcp'
+    } else if (
+      rawAction === 'check_credentials'
+      || errorCode === 'REMOTE_ASR_UNAUTHORIZED'
+      || errorCode === 'REMOTE_ASR_HMAC_INVALID'
+    ) {
+      kind = 'check_credentials'
+    } else if (rawAction === 'check_connection' || remote?.circuit === 'open') {
+      kind = 'check_connection'
+    } else {
+      return null
+    }
+    const localFallback = Boolean(asr?.localAvailable !== false && mode !== 'remote_h20')
+    const queuedRefine = Number(audioConn?.refineQueue?.queued ?? 0)
+    const serviceId = textOf(remote?.dstnServiceId || cfgRemote.dstnServiceId) || 'h20-ear-asr'
+    let headline = ''
+    let severity = localFallback ? 'warn' : 'danger'
+    let primaryLabel = '听觉设置'
+    let promoteToHome = !localFallback
+    if (kind === 'pair_h20_mcp') {
+      headline = localFallback
+        ? `H20 远端语音（${serviceId}）尚未在当前客户端接入，已自动降级为本机 MLX${queuedRefine > 0 ? `（${queuedRefine} 条慢轨精修待接入）` : ''}`
+        : `H20 远端语音（${serviceId}）尚未在当前客户端接入，当前无法执行远端语音转写`
+      severity = localFallback ? 'warn' : 'danger'
+      primaryLabel = '去听觉设置接入'
+      promoteToHome = true
+    } else if (kind === 'check_credentials') {
+      headline = localFallback
+        ? `H20 远端语音凭据校验失败（${errorCode || 'AUTH'}），已暂降级为本机 MLX`
+        : `H20 远端语音凭据校验失败（${errorCode || 'AUTH'}）`
+      severity = 'danger'
+      primaryLabel = '检查听觉设置'
+      promoteToHome = true
+    } else {
+      headline = localFallback
+        ? `H20 远端语音暂不可达，已自动降级为本机 MLX${queuedRefine > 0 ? `（${queuedRefine} 条慢轨精修排队中）` : ''}`
+        : 'H20 远端语音不可达，当前无法执行远端语音转写'
+      severity = localFallback ? 'warn' : 'danger'
+      primaryLabel = '检查听觉设置'
+      promoteToHome = !localFallback
+    }
+    return {
+      kind,
+      errorCode,
+      severity,
+      headline,
+      detail,
+      serviceId,
+      localFallback,
+      queuedRefine,
+      primaryLabel,
+      promoteToHome,
+      key: `${kind}:${errorCode}:${detail}`,
+    }
+  }
+
+  async function switchToLocalAsrOnly() {
+    await runBusy('disableRemoteAsr', async () => {
+      await api('/settings', {
+        method: 'PATCH',
+        body: { audioSources: { remoteAsr: { enabled: false } } },
+      })
+      state.dismissedRemoteAsrAlertKey = ''
+      if (state.settingsDraft) {
+        state.settingsDraft.remoteAsrEnabled = false
+      }
+      await loadState({ silent: true })
+      if (state.modal?.kind === 'settings') renderModal()
+      toast('已切换为仅本机 MLX，可随时在「听觉设置」重新开启 H20')
+    })
+  }
+
+  function renderRemoteAsrAlertBanner(snap = state.snapshot, { surface = 'home' } = {}) {
+    const alert = resolveRemoteAsrAlert(snap)
+    if (!alert) return null
+    if (surface === 'home') {
+      if (!alert.promoteToHome) return null
+      if (state.dismissedRemoteAsrAlertKey && state.dismissedRemoteAsrAlertKey === alert.key) return null
+    }
+    const cls = alert.severity === 'danger' ? 'wb-banner is-danger' : 'wb-banner is-warn'
+    return el('div', {
+      class: cls,
+      attrs: { role: 'alert' },
+      dataset: {
+        remoteAsrAlertBanner: surface,
+        remoteAsrAlertKind: alert.kind,
+        ...(alert.errorCode ? { remoteAsrAlertCode: alert.errorCode } : {}),
+      },
+    },
+      el('div', { style: { display: 'flex', flexDirection: 'column', gap: '2px', minWidth: '0', flex: '1 1 240px' } },
+        el('strong', { style: { fontSize: '12.5px', lineHeight: '1.35' }, text: alert.headline }),
+        el('span', { style: { fontSize: '11.5px', opacity: '0.88', lineHeight: '1.4', wordBreak: 'break-word' }, text: alert.detail }),
+      ),
+      el('div', { class: 'wb-action-row' },
+        surface !== 'settings'
+          ? el('button', {
+            class: alert.severity === 'danger' ? 'wb-btn is-danger is-sm' : 'wb-btn is-primary is-sm',
+            type: 'button',
+            dataset: { remoteAsrAlertFixBtn: surface },
+            text: alert.primaryLabel,
+            onClick: () => openSettingsModal('voice'),
+          })
+          : null,
+        alert.localFallback && alert.kind !== 'check_connection'
+          ? el('button', {
+            class: 'wb-btn is-subtle is-sm',
+            type: 'button',
+            disabled: Boolean(state.busy.disableRemoteAsr),
+            dataset: { remoteAsrAlertLocalOnlyBtn: surface },
+            text: state.busy.disableRemoteAsr ? '切换中…' : '暂用本机 MLX',
+            onClick: () => void switchToLocalAsrOnly(),
+          })
+          : null,
+        surface === 'home'
+          ? el('button', {
+            class: 'wb-btn is-ghost is-sm',
+            type: 'button',
+            dataset: { remoteAsrAlertDismissBtn: surface },
+            text: '暂不提示',
+            onClick: () => {
+              state.dismissedRemoteAsrAlertKey = alert.key
+              renderMain()
+            },
+          })
+          : null,
+      ),
+    )
   }
 
   // ── 顶栏渲染（极简、状态靠色点与图标表达） ──
@@ -4570,6 +4745,9 @@ export function mountWorkbench(element, options = {}) {
       ))
     }
 
+    const remoteAsrHomeBanner = renderRemoteAsrAlertBanner(snap, { surface: 'home' })
+    if (remoteAsrHomeBanner) blocks.push(remoteAsrHomeBanner)
+
     const rsiLatest = snap?.rsi?.latest
     const pendingRsiCount = arr(rsiLatest?.proposals).filter((p) => p.status === 'pending').length
     if (rsiLatest?.status === 'ready' && (pendingRsiCount > 0 || arr(rsiLatest?.missedDelegations).length > 0)) {
@@ -5700,6 +5878,9 @@ export function mountWorkbench(element, options = {}) {
         }),
       ))
     }
+
+    const remoteAsrHomeBanner = renderRemoteAsrAlertBanner(snap, { surface: 'home' })
+    if (remoteAsrHomeBanner) blocks.push(remoteAsrHomeBanner)
 
     const rsiLatest = snap?.rsi?.latest
     const pendingRsiCount = arr(rsiLatest?.proposals).filter((p) => p.status === 'pending').length
@@ -7455,6 +7636,8 @@ export function mountWorkbench(element, options = {}) {
       )
       if (audioProviders.length) {
         const arbMuted = Boolean(audioArbiter?.muted || audioArbiter?.state === 'MUTED')
+        const remoteAsrSourcesAlert = resolveRemoteAsrAlert(snap)
+        const remoteAsrSourcesBanner = renderRemoteAsrAlertBanner(snap, { surface: 'sources' })
         const audioHubCard = el('section', { class: 'wb-card', dataset: { audioHub: 'true' } },
           el('div', { class: 'wb-section-head' },
             el('div', { class: 'wb-meta-row' },
@@ -7465,11 +7648,24 @@ export function mountWorkbench(element, options = {}) {
                 : null,
               audioConn?.asrWorker?.activeBackend === 'remote_h20'
                 ? el('span', { class: 'wb-pill is-verified', text: 'H20 快慢双轨已接入' })
-                : audioConn?.asrWorker?.fallbackActive
-                  ? el('span', { class: 'wb-pill is-waiting', text: 'H20 熔断 · 本地 MLX 兜底' })
-                  : audioConn?.asrWorker?.modelLoaded
-                    ? el('span', { class: 'wb-pill', text: '本地语音模型已预热' })
-                    : null,
+                : remoteAsrSourcesAlert
+                  ? el('button', {
+                    class: `wb-pill ${remoteAsrSourcesAlert.severity === 'danger' ? 'is-contested' : 'is-waiting'}`,
+                    type: 'button',
+                    style: { cursor: 'pointer' },
+                    attrs: { title: `${remoteAsrSourcesAlert.detail}（点击打开听觉设置）` },
+                    text: remoteAsrSourcesAlert.kind === 'pair_h20_mcp'
+                      ? (remoteAsrSourcesAlert.localFallback ? 'H20 未接入 · 本地 MLX 兜底' : 'H20 未接入')
+                      : remoteAsrSourcesAlert.kind === 'check_credentials'
+                        ? (remoteAsrSourcesAlert.localFallback ? 'H20 鉴权异常 · 本地 MLX 兜底' : 'H20 鉴权异常')
+                        : 'H20 熔断 · 本地 MLX 兜底',
+                    onClick: () => openSettingsModal('voice'),
+                  })
+                  : audioConn?.asrWorker?.fallbackActive
+                    ? el('span', { class: 'wb-pill is-waiting', text: 'H20 熔断 · 本地 MLX 兜底' })
+                    : audioConn?.asrWorker?.modelLoaded
+                      ? el('span', { class: 'wb-pill', text: '本地语音模型已预热' })
+                      : null,
             ),
             el('button', {
               class: 'wb-btn is-ghost is-sm',
@@ -7478,6 +7674,7 @@ export function mountWorkbench(element, options = {}) {
               onClick: () => openSettingsModal('voice'),
             }),
           ),
+          remoteAsrSourcesBanner,
         audioArbiter ? el('div', { class: 'wb-arbiter-bar', dataset: { audioArbiterCard: audioArbiter.state || '' } },
           el('div', { class: 'wb-meta-row' },
             el('span', {
@@ -8238,14 +8435,52 @@ export function mountWorkbench(element, options = {}) {
     }
   }
 
+  function hasHostDshMcpChannel() {
+    return Boolean(state.snapshot?.connectionStatus?.audio?.asrWorker?.remote?.dshHostMcp?.deepshareMcpAvailable)
+  }
+
+  function hasDshMcpChannel() {
+    return Boolean(deepshareRpc || hasHostDshMcpChannel())
+  }
+
+  async function invokeDshMcp(action, payload = {}) {
+    const runHostApi = async () => {
+      if (action === 'mcp/list') {
+        const q = payload?.force ? '?force=1' : ''
+        return api(`/audio/dsh-mcp/services${q}`)
+      }
+      if (action === 'mcp/connect') {
+        return api('/audio/dsh-mcp/connect', { method: 'POST', body: payload })
+      }
+      if (action === 'mcp/pair') {
+        return api('/audio/dsh-mcp/pair', { method: 'POST', body: payload })
+      }
+      throw new Error(`后端直调通道暂不支持 ${action}`)
+    }
+    if (deepshareRpc) {
+      try {
+        return await deepshareRpc(action, payload)
+      } catch (err) {
+        if (hasHostDshMcpChannel() && ['mcp/list', 'mcp/connect', 'mcp/pair'].includes(action)) {
+          return runHostApi()
+        }
+        throw err
+      }
+    }
+    if (hasHostDshMcpChannel()) {
+      return runHostApi()
+    }
+    throw new Error('当前宿主未检测到 DeepShare MCP 通道')
+  }
+
   async function refreshDshMcpServices({ silent = false } = {}) {
     const d = state.settingsDraft
-    if (!d || !deepshareRpc) return []
+    if (!d || !hasDshMcpChannel()) return []
     d.remoteAsrDshLoading = true
     if (!silent) d.remoteAsrDshError = ''
     refreshSettingsDshUi()
     try {
-      const res = await deepshareRpc('mcp/list', {})
+      const res = await invokeDshMcp('mcp/list', silent ? {} : { force: true })
       const services = summarizeDshMcpServices(res?.services, d.remoteAsrDstnIntegrationId)
       d.remoteAsrDshServices = services
       d.remoteAsrDshLoaded = true
@@ -8285,12 +8520,12 @@ export function mountWorkbench(element, options = {}) {
         || remoteAsrRuntime.hasDstnToken
         || (remoteAsrCfg.baseUrl && remoteAsrCfg.baseUrl !== 'http://127.0.0.1:18100'),
       )
-      if (deepshareRpc && !hasLegacyTunnel) {
+      if (hasDshMcpChannel() && !hasLegacyTunnel) {
         initialTransport = 'dsh_host_mcp'
       } else if (['dsh_host_mcp', 'mcp_http', 'direct_http', 'dstn_mcp'].includes(resolvedRt)) {
         initialTransport = resolvedRt
       } else {
-        initialTransport = deepshareRpc ? 'dsh_host_mcp' : 'direct_http'
+        initialTransport = hasDshMcpChannel() ? 'dsh_host_mcp' : 'direct_http'
       }
     }
     const mappedTab = normalizeSettingsTab(initialTab)
@@ -8349,7 +8584,7 @@ export function mountWorkbench(element, options = {}) {
     }
     state.modal = { kind: 'settings', saving: false, error: '' }
     renderModal({ resetScroll: true })
-    if (state.settingsDraft.remoteAsrEnabled && state.settingsDraft.remoteAsrTransport === 'dsh_host_mcp' && deepshareRpc) {
+    if (state.settingsDraft.remoteAsrEnabled && state.settingsDraft.remoteAsrTransport === 'dsh_host_mcp' && hasDshMcpChannel()) {
       void refreshDshMcpServices({ silent: true })
     }
   }
@@ -8648,7 +8883,7 @@ export function mountWorkbench(element, options = {}) {
           if (state.settingsTab === id) return
           state.settingsTab = id
           renderModal({ resetScroll: true })
-          if (id === 'voice' && d.remoteAsrEnabled && d.remoteAsrTransport === 'dsh_host_mcp' && deepshareRpc && !d.remoteAsrDshLoaded && !d.remoteAsrDshLoading) {
+          if (id === 'voice' && d.remoteAsrEnabled && d.remoteAsrTransport === 'dsh_host_mcp' && hasDshMcpChannel() && !d.remoteAsrDshLoaded && !d.remoteAsrDshLoading) {
             void refreshDshMcpServices({ silent: true })
           }
         },
@@ -8745,7 +8980,7 @@ export function mountWorkbench(element, options = {}) {
         const slotFocus = captureFocusSnapshot(dshSlotEl)
 
         const connectAndEnableDshService = async (svc) => {
-          if (!deepshareRpc || !svc) return
+          if (!hasDshMcpChannel() || !svc) return
           d.remoteAsrDshBusy = true
           d.remoteAsrDshError = ''
           d.remoteAsrDshNotice = ''
@@ -8753,7 +8988,7 @@ export function mountWorkbench(element, options = {}) {
           try {
             let integrationId = textOf(svc.integrationId)
             if (!integrationId) {
-              const connected = await deepshareRpc('mcp/connect', {
+              const connected = await invokeDshMcp('mcp/connect', {
                 supplyId: svc.supplyId,
                 serviceId: svc.id,
                 values: {},
@@ -8783,6 +9018,7 @@ export function mountWorkbench(element, options = {}) {
               },
             })
             await refreshDshMcpServices({ silent: true })
+            await loadState({ silent: true }).catch(() => {})
             d.remoteAsrDshNotice = `已通过小助理后台专用通道接入：${svc.name || svc.id}（免重登、不污染日常聊天）`
           } catch (err) {
             d.remoteAsrDshError = err?.message ?? String(err)
@@ -8816,7 +9052,7 @@ export function mountWorkbench(element, options = {}) {
 
         const pairAndEnableDshService = async () => {
           const code = textOf(d.remoteAsrDshPairInput)
-          if (!deepshareRpc) return
+          if (!hasDshMcpChannel()) return
           if (!code) {
             d.remoteAsrDshError = '请先粘贴 H20 私有配对码'
             fillDshSlot()
@@ -8827,7 +9063,7 @@ export function mountWorkbench(element, options = {}) {
           d.remoteAsrDshNotice = ''
           fillDshSlot()
           try {
-            const paired = await deepshareRpc('mcp/pair', { code })
+            const paired = await invokeDshMcp('mcp/pair', { code })
             d.remoteAsrDshPairInput = ''
             const services = await refreshDshMcpServices({ silent: true })
             const wantId = textOf(paired?.serviceId || paired?.id || d.remoteAsrDstnServiceId) || 'h20-ear-asr'
@@ -8835,6 +9071,8 @@ export function mountWorkbench(element, options = {}) {
             const target = findMatchedDshService(services, wantId, wantSupply)
             if (target) {
               await connectAndEnableDshService(target)
+            } else if (wantSupply) {
+              await connectAndEnableDshService({ id: wantId, supplyId: wantSupply, name: wantId })
             } else {
               d.remoteAsrDshNotice = '配对码已兑换，点击「刷新匹配」查看可用服务'
             }
@@ -8846,8 +9084,10 @@ export function mountWorkbench(element, options = {}) {
           }
         }
 
+        const canUseDshChannel = hasDshMcpChannel()
+        const savedServiceId = textOf(d.remoteAsrDstnServiceId) || 'h20-ear-asr'
         const panelNode = el('div', { class: 'wb-field', dataset: { remoteAsrDshPanel: 'true' } },
-          !deepshareRpc
+          !canUseDshChannel
             ? el('p', { class: 'wb-hint', text: '未检测到 DSH DeepShare 通道，可在下方「高级选项」切换其他连接方式。' })
             : el('div', { class: 'wb-field' },
               d.remoteAsrDshLoading
@@ -8881,7 +9121,7 @@ export function mountWorkbench(element, options = {}) {
                         }),
                       ),
                     ),
-                    matchedDshSvc.integrationId && matchedDshSvc.defaultEnabled
+                    matchedDshSvc.integrationId && matchedDshSvc.defaultEnabled && deepshareRpc
                       ? el('div', { class: 'wb-hint-row', dataset: { remoteAsrDshChatDefaultWarn: 'true' } },
                         el('span', {
                           class: 'wb-hint',
@@ -8901,7 +9141,13 @@ export function mountWorkbench(element, options = {}) {
                   : el('div', { class: 'wb-field' },
                     el('span', {
                       class: 'wb-field-label',
-                      text: `已复用 DSH 宿主账号 · 尚未匹配「${d.remoteAsrDstnServiceId || 'h20-ear-asr'}」`,
+                      text: `已复用 DSH 宿主账号 · 当前账号尚未配对私有服务「${savedServiceId}」`,
+                    }),
+                    el('p', {
+                      class: 'wb-hint',
+                      text: d.remoteAsrDshLoaded
+                        ? '该服务为私有 MCP，需在当前客户端粘贴 H20 配对码（mcp_pair_...）完成首次配对并自动接入。'
+                        : '正在检测宿主 DeepShare 目录；也可直接粘贴 H20 私有配对码（mcp_pair_...）配对并接入。',
                     }),
                     el('div', { class: 'wb-action-row' },
                       el('input', {
@@ -8959,6 +9205,14 @@ export function mountWorkbench(element, options = {}) {
 
         dshSlotEl.replaceChildren(panelNode)
         if (slotFocus) restoreFocusSnapshot(dshSlotEl, slotFocus)
+        syncSettingsRemoteAsrAlert()
+      }
+
+      const remoteAsrAlertSlotEl = el('div', { dataset: { remoteAsrSettingsAlertSlot: 'true' } })
+      const syncSettingsRemoteAsrAlert = () => {
+        const banner = renderRemoteAsrAlertBanner(state.snapshot, { surface: 'settings' })
+        remoteAsrAlertSlotEl.hidden = !banner
+        remoteAsrAlertSlotEl.replaceChildren(...(banner ? [banner] : []))
       }
 
       fillDshSlot()
@@ -9024,6 +9278,7 @@ export function mountWorkbench(element, options = {}) {
             probeBtnEl.textContent = '测试 H20 连接'
             probeResultEl.textContent = d.remoteAsrProbeResult || ''
             probeResultEl.hidden = !d.remoteAsrProbeResult
+            void loadState({ silent: true }).then(() => syncSettingsRemoteAsrAlert()).catch(() => {})
           }
         },
       })
@@ -9090,7 +9345,7 @@ export function mountWorkbench(element, options = {}) {
                   d.remoteAsrProbeResult = null
                   state.settingsAdvancedOpen = true
                   renderModal()
-                  if (d.remoteAsrTransport === 'dsh_host_mcp' && deepshareRpc && !d.remoteAsrDshLoaded && !d.remoteAsrDshLoading) {
+                  if (d.remoteAsrTransport === 'dsh_host_mcp' && hasDshMcpChannel() && !d.remoteAsrDshLoaded && !d.remoteAsrDshLoading) {
                     void refreshDshMcpServices({ silent: true })
                   }
                 },
@@ -9193,7 +9448,7 @@ export function mountWorkbench(element, options = {}) {
           ) : null,
           // 模式 D：历史独立无宿主 DSTN
           d.remoteAsrEnabled && isStandaloneDstn ? el('div', { class: 'wb-field', dataset: { remoteAsrStandaloneDstnPanel: 'true' } },
-            deepshareRpc ? el('div', { class: 'wb-hint-row' },
+            hasDshMcpChannel() ? el('div', { class: 'wb-hint-row' },
               el('span', { class: 'wb-hint', text: '检测到运行在 DSH 宿主中，推荐切回复用已登录账号，免重登。' }),
               el('button', {
                 class: 'wb-btn is-subtle is-sm',
@@ -9303,7 +9558,7 @@ export function mountWorkbench(element, options = {}) {
         toggleRow('H20 远端语音中枢', d.remoteAsrEnabled, (v) => {
           d.remoteAsrEnabled = v
           renderModal()
-          if (v && d.remoteAsrTransport === 'dsh_host_mcp' && deepshareRpc && !d.remoteAsrDshLoaded && !d.remoteAsrDshLoading) {
+          if (v && d.remoteAsrTransport === 'dsh_host_mcp' && hasDshMcpChannel() && !d.remoteAsrDshLoaded && !d.remoteAsrDshLoading) {
             void refreshDshMcpServices({ silent: true })
           }
         }, {
@@ -9312,6 +9567,7 @@ export function mountWorkbench(element, options = {}) {
           focusKey: 'set-remote-asr-enabled',
         }),
         d.remoteAsrEnabled ? el('div', { class: 'wb-settings-subrows' },
+          remoteAsrAlertSlotEl,
           el('label', { class: 'wb-field' },
             el('span', { class: 'wb-field-label', text: '识别策略' }),
             el('select', {
@@ -9427,7 +9683,7 @@ export function mountWorkbench(element, options = {}) {
             remoteAsr: {
               enabled: d.remoteAsrEnabled,
               mode: d.remoteAsrMode || 'auto',
-              transport: d.remoteAsrTransport || (deepshareRpc ? 'dsh_host_mcp' : 'direct_http'),
+              transport: d.remoteAsrTransport || (hasDshMcpChannel() ? 'dsh_host_mcp' : 'direct_http'),
               baseUrl: d.remoteAsrBaseUrl.trim() || 'http://127.0.0.1:18100',
               mcpUrl: d.remoteAsrMcpUrl.trim(),
               dstnPlatformUrl: d.remoteAsrDstnPlatformUrl.trim(),
@@ -10486,6 +10742,8 @@ export function mountWorkbench(element, options = {}) {
     document.getSelection?.()?.removeAllRanges?.()
   })
 
+  let pendingOpenSettingsTab = null
+
   const bridgeUnsubs = bridge ? [
     bridge.subscribe?.('rail', (open) => {
       state.railOpen = Boolean(open)
@@ -10509,6 +10767,11 @@ export function mountWorkbench(element, options = {}) {
         })
       } else if (target.page) {
         navigateTo(target.page, target)
+      }
+      if (typeof target.openSettingsTab === 'string' && target.openSettingsTab.trim()) {
+        const wantTab = target.openSettingsTab.trim()
+        if (state.snapshot) openSettingsModal(wantTab)
+        else pendingOpenSettingsTab = wantTab
       }
     }),
     bridge.subscribe?.('memoryChanged', () => {
@@ -10580,7 +10843,13 @@ export function mountWorkbench(element, options = {}) {
 
   renderAll()
   void loadState().then(() => {
-    if (!state.disposed) void startEventLoop()
+    if (state.disposed) return
+    if (pendingOpenSettingsTab) {
+      const tab = pendingOpenSettingsTab
+      pendingOpenSettingsTab = null
+      openSettingsModal(tab)
+    }
+    void startEventLoop()
   })
 
   return function dispose() {

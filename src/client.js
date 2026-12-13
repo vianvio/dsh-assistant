@@ -40,6 +40,7 @@ window.__ModuleLoader__.load({
       let pickerActive = false
       let railOpen = true
       let ticketsSnapshot = null
+      let pendingNavigate = null
       const pendingTokens = []
       const listeners = {
         session: new Set(),
@@ -135,12 +136,22 @@ window.__ModuleLoader__.load({
           emit('tickets', ticketsSnapshot)
         },
         navigate(target) {
+          if (!target || typeof target !== 'object') return
+          if (listeners.navigate.size === 0) {
+            pendingNavigate = target
+            return
+          }
           emit('navigate', target)
         },
         subscribe(kind, fn) {
           const set = listeners[kind]
           if (!set || typeof fn !== 'function') return () => {}
           set.add(fn)
+          if (kind === 'navigate' && pendingNavigate) {
+            const queued = pendingNavigate
+            pendingNavigate = null
+            try { fn(queued) } catch (err) { console.warn('[dsh-assistant] bridge pending navigate error:', err) }
+          }
           return () => set.delete(fn)
         },
       }
@@ -1334,7 +1345,6 @@ window.__ModuleLoader__.load({
      * 空闲时 20 秒一个请求，点通知到界面切换之间几乎没有延迟。
      */
     function runCommands(ctx, openSession) {
-      if (typeof openSession !== 'function') return
       let stopped = false
       let controller
       const dispose = () => {
@@ -1362,7 +1372,21 @@ window.__ModuleLoader__.load({
             const body = response.ok ? await response.json() : {}
             const commands = body?.commands ?? []
             for (const command of commands) {
-              if (command?.kind !== 'open-session' || typeof command.sessionId !== 'string') continue
+              if (command?.kind === 'open-workbench') {
+                try {
+                  const layout = readClientService(ctx, 'layout')
+                  layout?.selectPanel?.('dsh-assistant')
+                  workbenchBridge.navigate({
+                    page: typeof command.page === 'string' && command.page ? command.page : 'today',
+                    openSettingsTab: typeof command.settingsTab === 'string' && command.settingsTab ? command.settingsTab : null,
+                  })
+                  window.focus?.()
+                } catch (cause) {
+                  console.warn('[dsh-assistant] 打开小助理工作台失败:', command, cause)
+                }
+                continue
+              }
+              if (command?.kind !== 'open-session' || typeof command.sessionId !== 'string' || typeof openSession !== 'function') continue
               try {
                 openSession(command.sessionId)
                 // 顺手把窗口带到前台：用户点宠物的意图就是"我要看它"

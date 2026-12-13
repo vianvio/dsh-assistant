@@ -177,6 +177,15 @@ export function createWorkbenchHandler(getCore, { archiveDir, logger = console }
       if (method === 'GET' && route === '/audio/dstn/directory') {
         return json(res, 200, await core.dstnListDirectory())
       }
+      if (method === 'GET' && route === '/audio/dsh-mcp/services') {
+        return json(res, 200, await core.dshListMcpServices({ force: url.searchParams.get('force') === '1' }))
+      }
+      if (method === 'POST' && route === '/audio/dsh-mcp/connect') {
+        return json(res, 200, await core.dshConnectMcpService(await body()))
+      }
+      if (method === 'POST' && route === '/audio/dsh-mcp/pair') {
+        return json(res, 200, await core.dshPairMcpService(await body()))
+      }
       if (method === 'POST' && route === '/audio/refine/batch') {
         const opts = req.headers['content-type'] ? await body().catch(() => ({})) : {}
         return json(res, 202, core.batchRefineRecordings(opts))

@@ -137,6 +137,7 @@ export function mountWorkbench(ctx, logger = console, options = {}) {
           cloudSyncExecFile: options.cloudSyncExecFile ?? null,
           worktreeBaseDir,
           onPetNotice: options.onPetNotice ?? null,
+          onPetNoticeClear: options.onPetNoticeClear ?? null,
           defaultAssistantWorkspace,
           analysisWorkspaceDir,
           routineWorkspaceDir,

@@ -1346,6 +1346,7 @@ export function createLocalAsrRunner({
       idleUnloadSec: workerState.idleUnloadSec,
       lastActivityAt: workerState.lastActivityAt,
       lastError: workerState.lastError ?? rSt.lastError,
+      lastErrorCode: workerState.lastError ? null : rSt.lastErrorCode,
       remote: rSt,
     }
   }
@@ -1370,6 +1371,9 @@ export function createLocalAsrRunner({
     dstnVerifyEmailCode: (opts) => remote.dstnVerifyEmailCode(opts),
     dstnPairMcp: (code, opts) => remote.dstnPairMcp(code, opts),
     dstnListDirectory: (opts) => remote.dstnListDirectory(opts),
+    dshListMcpServices: (opts) => remote.dshListMcpServices(opts),
+    dshConnectMcpService: (opts) => remote.dshConnectMcpService(opts),
+    dshPairMcpService: (code) => remote.dshPairMcpService(code),
     openStream,
     pushStreamPcm,
     flushStream,

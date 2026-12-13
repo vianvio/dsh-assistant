@@ -1682,3 +1682,459 @@ test('旧版 plugin-deepshare 兼容降级（无 deepshareMcp）：给出升级�
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('refineAudio: WAV Opus 压缩分支在 H20 MCP 未接入时应正常 reject 且绝不触发 unhandledRejection', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-asr-opus-reject-'))
+  const store = createMemoryStore(join(dir, 'workbench.sqlite'))
+  const unhandled = []
+  const onUnhandled = (reason) => { unhandled.push(reason) }
+  process.on('unhandledRejection', onUnhandled)
+  try {
+    store.updateSettings({
+      audioSources: {
+        remoteAsr: {
+          enabled: true,
+          mode: 'auto',
+          transport: 'dsh_host_mcp',
+          dstnSupplyId: 's-missing-h20',
+          dstnServiceId: 'h20-ear-asr',
+        },
+      },
+    })
+    const wavPath = join(dir, 'sample.wav')
+    writeFileSync(wavPath, Buffer.alloc(600 * 1024, 1))
+
+    const missingH20Ctx = {
+      get(key) {
+        if (key === 'deepshareMcp') {
+          return {
+            version: 1,
+            status: async () => ({ ready: true, loggedIn: true }),
+            listServices: async () => ({ services: [] }),
+            callTool: async () => ({ structuredContent: { ok: true } }),
+          }
+        }
+        return undefined
+      },
+    }
+
+    const fakeExecFile = (bin, args, _opts, cb) => {
+      const done = typeof _opts === 'function' ? _opts : cb
+      if (String(bin).includes('ffprobe')) {
+        done(null, JSON.stringify({ format: { duration: '60.0' } }), '')
+        return
+      }
+      const outPath = args[args.length - 1]
+      writeFileSync(outPath, Buffer.alloc(120 * 1024, 2))
+      done(null, '', '')
+    }
+
+    const client = createRemoteAsrClient({
+      ctx: missingH20Ctx,
+      store,
+      secretPath: join(dir, 'missing-secret.json'),
+      ignoreEnv: true,
+      execFileImpl: fakeExecFile,
+      logger: silentLogger,
+    })
+
+    await assert.rejects(
+      () => client.refineAudio({ audioPath: wavPath, sourceId: 'rec:test-opus' }),
+      (err) => err?.code === 'REMOTE_ASR_MCP_UNAVAILABLE',
+    )
+    await new Promise((r) => setTimeout(r, 50))
+    assert.equal(unhandled.length, 0, `不得触发 unhandledRejection，实际捕获: ${unhandled.map((e) => e?.message ?? e).join('; ')}`)
+    assert.equal(client.status().lastErrorCode, 'REMOTE_ASR_MCP_UNAVAILABLE')
+    assert.equal(client.status().actionRequired, 'pair_h20_mcp')
+    client.stop()
+  } finally {
+    process.off('unhandledRejection', onUnhandled)
+    store.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('Workbench UI 兜底提示：REMOTE_ASR_MCP_UNAVAILABLE 在首页/来源页/听觉设置页透出，支持一键跳转接入或切回仅本机 MLX', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-asr-ui-fallback-'))
+  const store = createMemoryStore(join(dir, 'workbench.sqlite'))
+  store.updateSettings({
+    onboardingCompleted: true,
+    audioSources: {
+      remoteAsr: {
+        enabled: true,
+        mode: 'auto',
+        transport: 'dsh_host_mcp',
+        dstnSupplyId: 's-missing-h20',
+        dstnServiceId: 'h20-ear-asr',
+      },
+    },
+  })
+
+  const missingH20Ctx = {
+    get(key) {
+      if (key === 'deepshareMcp') {
+        return {
+          version: 1,
+          status: async () => ({ ready: true, loggedIn: true }),
+          listServices: async () => ({ services: [] }),
+          callTool: async () => ({ structuredContent: { ok: true } }),
+        }
+      }
+      return undefined
+    },
+  }
+
+  const localAsr = createLocalAsrRunner({
+    ctx: missingH20Ctx,
+    store,
+    pythonPath: process.execPath, // 模拟本机 MLX 可用（isLocalAvailable = true）
+    remoteSecretPath: join(dir, 'none.json'),
+    remoteIgnoreEnv: true,
+    logger: silentLogger,
+  })
+  const probeRes = await localAsr.probeRemoteHealth({ force: true })
+  assert.equal(probeRes.ok, false)
+  assert.equal(probeRes.code, 'REMOTE_ASR_MCP_UNAVAILABLE')
+  assert.equal(localAsr.remoteStatus().lastErrorCode, 'REMOTE_ASR_MCP_UNAVAILABLE')
+  assert.equal(localAsr.remoteStatus().actionRequired, 'pair_h20_mcp')
+
+  const capture = createCapture({ store, localAsr, archiveDir: join(dir, 'rec'), enableNativeMacAudio: false, defaultA1ConfigPath: '', logger: silentLogger })
+  const core = createWorkbenchCore({ store, capture, archiveDir: join(dir, 'rec'), remoteAsrSecretPath: join(dir, 'none.json'), logger: silentLogger })
+  const wbServer = createServer(createWorkbenchHandler(() => core, { archiveDir: join(dir, 'rec'), logger: silentLogger }))
+  await new Promise((resolve) => wbServer.listen(0, '127.0.0.1', resolve))
+
+  const mockDeepshareRpc = async (endpoint) => {
+    if (endpoint === 'mcp/list') return { services: [] }
+    throw new Error(`unexpected rpc ${endpoint}`)
+  }
+
+  const origFetch = globalThis.fetch
+  const dom = installMiniDom()
+  let disposeView = null
+  try {
+    globalThis.fetch = (url, init) => {
+      const target = String(url).startsWith('http') ? url : `http://127.0.0.1:${wbServer.address().port}${url}`
+      return origFetch(target, init)
+    }
+    const container = document.createElement('div')
+    disposeView = mountWorkbench(container, { deepshareRpc: mockDeepshareRpc })
+    await new Promise((r) => setTimeout(r, 180))
+
+    const collectText = (root) => root
+      .walk((n) => n.childNodes.some((c) => c instanceof MiniText))
+      .map((n) => n.childNodes.filter((c) => c instanceof MiniText).map((c) => c.textContent).join(''))
+      .join(' ')
+
+    // 1. 首页（今日 Todo）应主动渲染 H20 未接入兜底横幅与可操作按钮
+    const homeBanner = container.walk((n) => n.dataset?.remoteAsrAlertBanner === 'home')[0]
+    assert.ok(homeBanner, '首页应渲染 H20 未接入兜底提示横幅')
+    assert.equal(homeBanner.dataset.remoteAsrAlertKind, 'pair_h20_mcp')
+    const homeText = collectText(homeBanner)
+    assert.equal(homeText.includes('尚未在当前客户端接入'), true)
+    assert.equal(homeText.includes('h20-ear-asr'), true)
+    assert.equal(homeText.includes('已自动降级为本机 MLX'), true)
+
+    // 2. 点击「去听觉设置接入」直接打开设置弹窗的听觉页，并在弹窗内展示实时错误提示 + 配对入口
+    const fixBtn = homeBanner.walk((n) => n.dataset?.remoteAsrAlertFixBtn === 'home')[0]
+    assert.ok(fixBtn, '首页横幅应提供「去听觉设置接入」按钮')
+    fixBtn.click()
+    await new Promise((r) => setTimeout(r, 150))
+
+    const settingsBanner = container.walk((n) => n.dataset?.remoteAsrAlertBanner === 'settings')[0]
+      || document.body.walk((n) => n.dataset?.remoteAsrAlertBanner === 'settings')[0]
+    assert.ok(settingsBanner, '听觉设置弹窗内应展示 H20 未接入实时错误提示')
+    const pairInput = container.walk((n) => n.dataset?.remoteAsrDshPairInput === 'true')[0]
+      || document.body.walk((n) => n.dataset?.remoteAsrDshPairInput === 'true')[0]
+    assert.ok(pairInput, '听觉设置弹窗应直接呈现 H20 配对码输入框')
+
+    // 关闭弹窗后切换到「来源与同步」，验证听觉源卡片内也有兜底横幅
+    const closeBtn = container.walk((n) => n.tagName === 'BUTTON' && n.getAttribute('aria-label') === '关闭')[0]
+    closeBtn?.click()
+    await new Promise((r) => setTimeout(r, 80))
+
+    const sourcesBtn = container.walk((n) => n.tagName === 'BUTTON' && n.getAttribute('aria-label') === '来源与同步')[0]
+    assert.ok(sourcesBtn)
+    sourcesBtn.click()
+    await new Promise((r) => setTimeout(r, 150))
+
+    const sourcesBanner = container.walk((n) => n.dataset?.remoteAsrAlertBanner === 'sources')[0]
+    assert.ok(sourcesBanner, '来源与同步页听觉源卡片内应渲染 H20 异常兜底提示')
+
+    // 3. 点击「暂用本机 MLX」一键关闭远端 H20 并消除提示横幅
+    const localOnlyBtn = sourcesBanner.walk((n) => n.dataset?.remoteAsrAlertLocalOnlyBtn === 'sources')[0]
+    assert.ok(localOnlyBtn, '应提供「暂用本机 MLX」一键降级按钮')
+    localOnlyBtn.click()
+    await new Promise((r) => setTimeout(r, 200))
+
+    assert.equal(store.settings().audioSources.remoteAsr.enabled, false, '点击「暂用本机 MLX」后应关闭 remoteAsr.enabled')
+    assert.equal(store.settings().audioSources.remoteAsr.dstnServiceId, 'h20-ear-asr', '切换本机 MLX 不得丢失已保存的 H20 服务标识')
+    const afterBanner = container.walk((n) => Boolean(n.dataset?.remoteAsrAlertBanner))[0]
+    assert.equal(afterBanner, undefined, '关闭 H20 后兜底提示横幅应立即消失')
+  } finally {
+    disposeView?.()
+    globalThis.fetch = origFetch
+    dom.restore()
+    await new Promise((resolve) => wbServer.close(resolve))
+    await core.stop()
+    store.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('星河启智/无前端 connection.rpc 场景：deepshareRpc=null 时通过后端 deepshareMcp 通道展示「一键接入」与「匹配并接入」', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-asr-host-mcp-ui-'))
+  const store = createMemoryStore(join(dir, 'workbench.sqlite'))
+  store.updateSettings({
+    onboardingCompleted: true,
+    audioSources: {
+      remoteAsr: {
+        enabled: true,
+        mode: 'auto',
+        transport: 'dsh_host_mcp',
+        dstnSupplyId: 's-h20-sciverse',
+        dstnServiceId: 'h20-ear-asr',
+      },
+    },
+  })
+
+  let paired = false
+  let connectedIntegrationId = ''
+  const hostCalls = []
+  const fakeDeepshareMcp = {
+    version: 1,
+    status: async () => ({ ready: true, loggedIn: true }),
+    listServices: async () => {
+      hostCalls.push('listServices')
+      if (!paired) return { services: [] }
+      return {
+        services: [{
+          id: 'h20-ear-asr',
+          supplyId: 's-h20-sciverse',
+          name: 'H20 实时与精修语音中枢',
+          online: true,
+          integrationId: connectedIntegrationId || undefined,
+          defaultEnabled: false,
+          tools: [{ name: 'ear_health' }],
+        }],
+      }
+    },
+    redeemPair: async (code) => {
+      hostCalls.push(`redeemPair:${code}`)
+      assert.equal(code, 'mcp_pair_sciverse_ok')
+      paired = true
+      return { ok: true, supplyId: 's-h20-sciverse', serviceId: 'h20-ear-asr' }
+    },
+    connectService: async ({ supplyId, serviceId }) => {
+      hostCalls.push(`connectService:${supplyId}/${serviceId}`)
+      assert.equal(supplyId, 's-h20-sciverse')
+      assert.equal(serviceId, 'h20-ear-asr')
+      connectedIntegrationId = 'int-sciverse-h20-001'
+      return { integrationId: connectedIntegrationId, supplyId, serviceId }
+    },
+    callTool: async ({ name }) => {
+      if (name === 'ear_health') {
+        return { structuredContent: { ok: true, fastReady: true, slowReady: true, refineReady: true, gpuMemUsedGb: 20, gpuMemTotalGb: 96 } }
+      }
+      return { structuredContent: { ok: true } }
+    },
+  }
+
+  const hostCtx = {
+    get(key) {
+      if (key === 'deepshareMcp') return fakeDeepshareMcp
+      return undefined
+    },
+  }
+
+  const localAsr = createLocalAsrRunner({
+    ctx: hostCtx,
+    store,
+    pythonPath: process.execPath,
+    remoteSecretPath: join(dir, 'none.json'),
+    remoteIgnoreEnv: true,
+    logger: silentLogger,
+  })
+  await localAsr.probeRemoteHealth({ force: true })
+
+  const capture = createCapture({ store, localAsr, archiveDir: join(dir, 'rec'), enableNativeMacAudio: false, defaultA1ConfigPath: '', logger: silentLogger })
+  const core = createWorkbenchCore({ store, capture, archiveDir: join(dir, 'rec'), remoteAsrSecretPath: join(dir, 'none.json'), logger: silentLogger })
+  const wbServer = createServer(createWorkbenchHandler(() => core, { archiveDir: join(dir, 'rec'), logger: silentLogger }))
+  await new Promise((resolve) => wbServer.listen(0, '127.0.0.1', resolve))
+
+  const origFetch = globalThis.fetch
+  const dom = installMiniDom()
+  let disposeView = null
+  try {
+    globalThis.fetch = (url, init) => {
+      const target = String(url).startsWith('http') ? url : `http://127.0.0.1:${wbServer.address().port}${url}`
+      return origFetch(target, init)
+    }
+    const container = document.createElement('div')
+    // 明确模拟星河启智：前端不传 deepshareRpc（ctx.get('connection') 不可用）
+    disposeView = mountWorkbench(container, { deepshareRpc: null })
+    await new Promise((r) => setTimeout(r, 180))
+
+    // 1. 首页横幅点击「去听觉设置接入」
+    const fixBtn = container.walk((n) => n.dataset?.remoteAsrAlertFixBtn === 'home')[0]
+    assert.ok(fixBtn, '首页应展示 H20 未接入横幅')
+    fixBtn.click()
+    await new Promise((r) => setTimeout(r, 180))
+
+    // 2. 即使 deepshareRpc=null，未配对私有服务时绝不展示会报 not found 的误导性「一键接入」，而是展示清晰配对指引与「匹配并接入」
+    const misleadingBtn = container.walk((n) => n.dataset?.remoteAsrDshConnectBtn === 'true')[0]
+      || document.body.walk((n) => n.dataset?.remoteAsrDshConnectBtn === 'true')[0]
+    assert.equal(misleadingBtn, undefined, '目录未发现私有服务时不得展示必报 not found 的「一键接入」按钮')
+
+    const pairInput = container.walk((n) => n.dataset?.remoteAsrDshPairInput === 'true')[0]
+      || document.body.walk((n) => n.dataset?.remoteAsrDshPairInput === 'true')[0]
+    const pairBtn = container.walk((n) => n.dataset?.remoteAsrDshPairBtn === 'true')[0]
+      || document.body.walk((n) => n.dataset?.remoteAsrDshPairBtn === 'true')[0]
+    assert.ok(pairInput && pairBtn, '应展示 H20 配对码输入与「匹配并接入」主按钮')
+
+    // 3. 输入配对码并点击「匹配并接入」 -> 通过后端 /audio/dsh-mcp/pair + /connect 闭环接入并消除告警
+    pairInput.value = 'mcp_pair_sciverse_ok'
+    pairInput.dispatch('input')
+    pairBtn.click()
+    await new Promise((r) => setTimeout(r, 250))
+
+    assert.ok(hostCalls.includes('redeemPair:mcp_pair_sciverse_ok'), '应走后端 deepshareMcp.redeemPair')
+    assert.ok(hostCalls.includes('connectService:s-h20-sciverse/h20-ear-asr'), '应走后端 deepshareMcp.connectService')
+    assert.equal(store.settings().audioSources.remoteAsr.dstnIntegrationId, 'int-sciverse-h20-001')
+    assert.equal(localAsr.remoteStatus().actionRequired, null, '接入成功后 actionRequired 应清零')
+  } finally {
+    disposeView?.()
+    globalThis.fetch = origFetch
+    dom.restore()
+    await new Promise((resolve) => wbServer.close(resolve))
+    await core.stop()
+    store.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('桌面宠物兜底通知：H20 未接入时推送可点击宠物提示并直达听觉设置，接入或关闭后自动收起 + not found 友好转译', async () => {
+  const { parseWorkbenchCommand } = await import('../src/pet.js')
+  assert.deepEqual(parseWorkbenchCommand('workbench:settings:voice'), {
+    kind: 'open-workbench',
+    page: 'sources',
+    settingsTab: 'voice',
+  })
+
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-asr-pet-notice-'))
+  const store = createMemoryStore(join(dir, 'workbench.sqlite'))
+  store.updateSettings({
+    onboardingCompleted: true,
+    audioSources: {
+      remoteAsr: {
+        enabled: true,
+        mode: 'auto',
+        transport: 'dsh_host_mcp',
+        dstnSupplyId: 's-private-unpaired',
+        dstnServiceId: 'h20-ear-asr',
+      },
+    },
+  })
+
+  const hostCtx = {
+    get(key) {
+      if (key === 'deepshareMcp') {
+        return {
+          version: 1,
+          status: async () => ({ ready: true, loggedIn: true }),
+          listServices: async () => ({ services: [] }),
+          connectService: async () => { throw new Error('not found') },
+          redeemPair: async () => ({ ok: true }),
+          callTool: async () => ({ structuredContent: { ok: true } }),
+        }
+      }
+      return undefined
+    },
+  }
+
+  const pushedNotices = []
+  const clearedNotices = []
+  const localAsr = createLocalAsrRunner({
+    ctx: hostCtx,
+    store,
+    pythonPath: process.execPath,
+    remoteSecretPath: join(dir, 'none.json'),
+    remoteIgnoreEnv: true,
+    logger: silentLogger,
+  })
+  const capture = createCapture({ store, localAsr, archiveDir: join(dir, 'rec'), enableNativeMacAudio: false, defaultA1ConfigPath: '', logger: silentLogger })
+  const core = createWorkbenchCore({
+    store,
+    capture,
+    archiveDir: join(dir, 'rec'),
+    remoteAsrSecretPath: join(dir, 'none.json'),
+    onPetNotice: (p) => { pushedNotices.push(p); return true },
+    onPetNoticeClear: (id, reason) => { clearedNotices.push({ id, reason }); return true },
+    logger: silentLogger,
+  })
+  const wbServer = createServer(createWorkbenchHandler(() => core, { archiveDir: join(dir, 'rec'), logger: silentLogger }))
+  await new Promise((resolve) => wbServer.listen(0, '127.0.0.1', resolve))
+
+  try {
+    // 1. connectService 返回原始 "not found" 时必须转译为清晰配对提示
+    await assert.rejects(
+      () => core.dshConnectMcpService({ supplyId: 's-private-unpaired', serviceId: 'h20-ear-asr' }),
+      (err) => err?.code === 'REMOTE_ASR_MCP_NOT_PAIRED' && err.message.includes('尚未配对私有服务') && err.message.includes('配对码'),
+    )
+
+    // 2. 启动探活失败并触发通知 -> 推送一条可点击宠物通知（含 workbench:settings:voice）且去重不刷屏
+    await localAsr.probeRemoteHealth({ force: true })
+    core.notify({ kind: 'remote_asr_status', ok: false, code: 'REMOTE_ASR_MCP_UNAVAILABLE' })
+    core.notify({ kind: 'remote_asr_status', ok: false, code: 'REMOTE_ASR_MCP_UNAVAILABLE' })
+    assert.equal(pushedNotices.length, 1, '相同 H20 未接入告警应去重，仅向宠物推送一次')
+    assert.equal(pushedNotices[0].id, 'workbench:remote-asr:action-required')
+    assert.equal(pushedNotices[0].sessionId, 'workbench:settings:voice')
+    assert.equal(pushedNotices[0].title.includes('H20 语音未接入'), true)
+
+    // 3. 模拟点击宠物通知：bridge 先发 navigate({ page: 'sources', openSettingsTab: 'voice' })，挂载工作台后自动打开听觉设置弹窗
+    const origFetch = globalThis.fetch
+    const dom = installMiniDom()
+    let disposeView = null
+    try {
+      globalThis.fetch = (url, init) => {
+        const target = String(url).startsWith('http') ? url : `http://127.0.0.1:${wbServer.address().port}${url}`
+        return origFetch(target, init)
+      }
+      let pendingNav = { page: 'sources', openSettingsTab: 'voice' }
+      const navListeners = new Set()
+      const fakeBridge = {
+        subscribe(kind, fn) {
+          if (kind === 'navigate') {
+            navListeners.add(fn)
+            if (pendingNav) {
+              const target = pendingNav
+              pendingNav = null
+              fn(target)
+            }
+          }
+          return () => navListeners.delete(fn)
+        },
+      }
+      const container = document.createElement('div')
+      disposeView = mountWorkbench(container, { bridge: fakeBridge, deepshareRpc: null })
+      await new Promise((r) => setTimeout(r, 220))
+
+      const settingsModalBanner = container.walk((n) => n.dataset?.remoteAsrAlertBanner === 'settings')[0]
+        || document.body.walk((n) => n.dataset?.remoteAsrAlertBanner === 'settings')[0]
+      assert.ok(settingsModalBanner, '点击宠物通知切入工作台后应自动弹出「听觉设置」并展示 H20 接入提示')
+    } finally {
+      disposeView?.()
+      globalThis.fetch = origFetch
+      dom.restore()
+    }
+
+    // 4. 关闭 H20 远端后应自动清除宠物通知气泡
+    await core.updateSettings({ audioSources: { remoteAsr: { enabled: false } } })
+    assert.equal(clearedNotices.length, 1, '关闭 H20 后应自动清除宠物通知气泡')
+    assert.equal(clearedNotices[0].id, 'workbench:remote-asr:action-required')
+  } finally {
+    await new Promise((resolve) => wbServer.close(resolve))
+    await core.stop()
+    store.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
