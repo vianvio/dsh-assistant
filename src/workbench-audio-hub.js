@@ -2176,16 +2176,28 @@ export function createAudioIngestHub({
    *  - 每条轨道先比对本机 `3dspeaker-eres2netv2-zh-192` 声纹主库，命中则整轨批量归属，未命中才从本机原音裁出 4-6s 试听切片生成 1 个高纯度 pending；
    *  - 若与 v1 存在显著纠偏（人名/专词修正或说话人分轨升级），自动切出 v2 Episode 触发增量 L2 记忆重综合。
    */
-  async function refineArchivedRecording(taskUuid, { force = false, reason = 'manual', skipOralTodos = false, skipReDigest = false, signal } = {}) {
+  async function refineArchivedRecording(taskUuid, {
+    force = false,
+    reason = 'manual',
+    skipOralTodos = false,
+    skipReDigest = false,
+    providerId: speechProviderId = '',
+    route = '',
+    preferBatch = false,
+    precomputedResult = null,
+    signal,
+  } = {}) {
     const cleanUuid = String(taskUuid ?? '').trim().replace(/^recording:/, '')
     const sourceId = `${RECORDING_PREFIX}${cleanUuid}`
     const source = store.getSource(sourceId)
     if (!source) return { ok: false, reason: 'source_not_found' }
     const audioPath = source.metadata?.audioPath
     if (!audioPath || !existsSync(audioPath)) return { ok: false, reason: 'audio_missing' }
-    if (!localAsr || typeof localAsr.refine !== 'function') return { ok: false, reason: 'remote_refine_not_configured' }
-    if (typeof localAsr.isRemoteConfigured === 'function' && !localAsr.isRemoteConfigured()) {
-      return { ok: false, reason: 'remote_asr_disabled' }
+    if (!precomputedResult) {
+      if (!localAsr || typeof localAsr.refine !== 'function') return { ok: false, reason: 'remote_refine_not_configured' }
+      if (typeof localAsr.isRemoteConfigured === 'function' && !localAsr.isRemoteConfigured()) {
+        return { ok: false, reason: 'remote_asr_disabled' }
+      }
     }
 
     const audioSha = source.metadata?.audio?.sha256 ?? null
@@ -2212,13 +2224,21 @@ export function createAudioIngestHub({
     })
 
     try {
-      const res = await localAsr.refine({
+      const res = precomputedResult ?? await localAsr.refine({
         audioPath,
         sourceId,
         language: 'zh',
         useMemoryContext: true,
+        providerId: speechProviderId,
+        route,
+        preferBatch: Boolean(preferBatch),
         signal,
       })
+      const isMeshRoute = res?.routeKind === 'compute_mesh' || res?.providerKind === 'compute_mesh' || res?.backend === 'compute_mesh'
+      const refineIngestTier = isMeshRoute ? 'slow_refined_mesh' : 'slow_refined_h20'
+      const refineAsrEngine = res?.engine || (isMeshRoute ? 'compute-mesh-refine' : 'h20-slow-track')
+      const refineProviderId = res?.providerId || (isMeshRoute ? 'compute_mesh' : 'remote_service')
+      const refineRouteKind = res?.routeKind || res?.providerKind || (isMeshRoute ? 'compute_mesh' : 'remote_service')
       const segments = Array.isArray(res?.segments) ? res.segments : []
       if (!segments.length) {
         store.putSource({
@@ -2228,11 +2248,15 @@ export function createAudioIngestHub({
             refineStatus: 'empty_speech',
             refineAudioSha256: audioSha,
             refineCompletedAt: iso(),
+            refineProviderId,
+            refineRouteKind,
+            ...(res?.meshJobId ? { refineMeshJobId: res.meshJobId } : {}),
+            ...(Array.isArray(res?.assignedMachines) && res.assignedMachines.length ? { refineAssignedMachines: res.assignedMachines } : {}),
             refineTimings: res?.timings ?? null,
-            ...(source.capturedSeq > 0 ? {} : { asrStatus: 'empty_speech', asrEngine: 'h20-slow-track' }),
+            ...(source.capturedSeq > 0 ? {} : { asrStatus: 'empty_speech', asrEngine: refineAsrEngine }),
           },
         })
-        return { ok: true, sourceId, segments: 0, tracks: 0, episodes: 0, emptySpeech: true }
+        return { ok: true, sourceId, segments: 0, tracks: 0, episodes: 0, emptySpeech: true, providerId: refineProviderId, routeKind: refineRouteKind }
       }
 
       const prevVersion = Math.max(1, Number(source.version ?? 1))
@@ -2435,7 +2459,9 @@ export function createAudioIngestHub({
             taskUuid: cleanUuid,
             providerId,
             ingestMode,
-            ingestTier: 'slow_refined_h20',
+            ingestTier: refineIngestTier,
+            refineProviderId,
+            refineRouteKind,
             ...(captureMode ? { captureMode } : {}),
             ...(mediaSource ? { mediaSource } : {}),
             fromSeq: seq,
@@ -2484,10 +2510,10 @@ export function createAudioIngestHub({
             transcriptHash,
             transcriptSample: fp.sample,
             transcriptComplete: true,
-            ingestTier: 'slow_refined_h20',
+            ingestTier: refineIngestTier,
             asrStatus: 'completed',
-            asrEngine: 'h20-slow-track',
-            asrModel: 'fireredasr2-llm + qwen3-14b-fp8',
+            asrEngine: refineAsrEngine,
+            asrModel: isMeshRoute ? 'compute-mesh-speech' : 'fireredasr2-llm + qwen3-14b-fp8',
             asrHotwordsCount: res.hotwordsCount ?? 0,
             asrAudioSha256: audioSha,
             asrCompletedAt: iso(),
@@ -2495,6 +2521,11 @@ export function createAudioIngestHub({
             refineVersion: targetVersion,
             refineAudioSha256: audioSha,
             refineCompletedAt: iso(),
+            refineProviderId,
+            refineRouteKind,
+            ...(res.providerName ? { refineProviderName: res.providerName } : {}),
+            ...(res.meshJobId ? { refineMeshJobId: res.meshJobId } : {}),
+            ...(Array.isArray(res.assignedMachines) && res.assignedMachines.length ? { refineAssignedMachines: res.assignedMachines } : {}),
             refineRtf: res.rtf ?? null,
             refineEnhanceModel: res.enhanceModel ?? null,
             refineEnhanceFallback: Boolean(res.enhanceFallback),
@@ -2540,7 +2571,9 @@ export function createAudioIngestHub({
           taskUuid: cleanUuid,
           events: storedEvents,
           extraMeta: {
-            ingestTier: 'slow_refined_h20',
+            ingestTier: refineIngestTier,
+            refineProviderId,
+            refineRouteKind,
             ...(prevEvents.length > 0 ? { supersedesVersion: prevVersion } : {}),
             refineDiffReason: diff.reason,
           },
@@ -2551,13 +2584,17 @@ export function createAudioIngestHub({
       }
 
       logger?.info?.(
-        `dsh-assistant: H20 慢轨精修完成（sourceId=${sourceId}，v${prevVersion}->v${targetVersion}，`
+        `dsh-assistant: 离线精修完成（route=${refineProviderId}，sourceId=${sourceId}，v${prevVersion}->v${targetVersion}，`
         + `segments=${events.length}，tracks=${tracks.length}，matched=${tracksMatched}，pending=${tracksPending}，`
         + `edits=${res.totalEditCount ?? 0}，reDigest=${episodes.length}，rtf=${res.rtf ?? '?'}）`,
       )
       return {
         ok: true,
-        backend: 'remote_h20',
+        backend: isMeshRoute ? 'compute_mesh' : 'remote_h20',
+        providerId: refineProviderId,
+        routeKind: refineRouteKind,
+        ...(res.meshJobId ? { meshJobId: res.meshJobId } : {}),
+        ...(Array.isArray(res.assignedMachines) && res.assignedMachines.length ? { assignedMachines: res.assignedMachines } : {}),
         sourceId,
         version: targetVersion,
         previousVersion: prevEvents.length > 0 ? prevVersion : null,
@@ -2585,8 +2622,8 @@ export function createAudioIngestHub({
     }
   }
 
-  /** 将录音加入独立异步 H20 慢轨精修队列（绝不阻塞实时流与本地 MLX）。 */
-  function enqueueRecordingRefine(taskUuid, { force = false, reason = 'manual', skipOralTodos = false, skipReDigest = false } = {}) {
+  /** 将录音加入独立异步慢轨精修队列（绝不阻塞实时流与本地 MLX）。 */
+  function enqueueRecordingRefine(taskUuid, { force = false, reason = 'manual', skipOralTodos = false, skipReDigest = false, providerId = '', route = '', preferBatch = false } = {}) {
     const id = String(taskUuid ?? '').trim().replace(/^recording:/, '')
     if (!id) return { ok: false, reason: 'invalid_task_uuid' }
     const sourceId = `${RECORDING_PREFIX}${id}`
@@ -2609,6 +2646,9 @@ export function createAudioIngestHub({
         reason,
         skipOralTodos: Boolean(skipOralTodos),
         skipReDigest: Boolean(skipReDigest),
+        ...(providerId ? { providerId: String(providerId) } : {}),
+        ...(route ? { route: String(route) } : {}),
+        ...(preferBatch ? { preferBatch: true } : {}),
       },
     })
     store.putSource({
@@ -2620,11 +2660,7 @@ export function createAudioIngestHub({
     return { ok: true, queued: true, taskId: task.task_id, sourceId }
   }
 
-  /**
-   * Phase 3 批处理：筛选高价值历史录音批量入队 H20 慢轨 5 步精修 + ERes2NetV2 192d 声纹重提。
-   * 默认排除纯系统音（system_only）与 <400KB / <8 句的环境短片段，避免浪费算力，且默认 0 LLM token 回填（不重触发旧待办与 L2 重消化）。
-   */
-  function enqueueBatchRefineRecent({
+  function selectBatchRefineCandidates({
     sinceDays = 30,
     limit = 20,
     force = false,
@@ -2632,20 +2668,7 @@ export function createAudioIngestHub({
     minAudioBytes = 400_000,
     minEvents = 8,
     excludeSystemOnly = true,
-    cleanupLegacyFragments = false,
-    skipOralTodos = true,
-    skipReDigest = true,
   } = {}) {
-    if (!localAsr || typeof localAsr.refine !== 'function' || (typeof localAsr.isRemoteConfigured === 'function' && !localAsr.isRemoteConfigured())) {
-      return { ok: false, reason: 'remote_asr_disabled', queued: 0, items: [] }
-    }
-    let cleanup = null
-    if (cleanupLegacyFragments) {
-      cleanup = voiceprints.cleanupFragmentedPending({
-        legacyEnginesOnly: true,
-        removeAudioFiles: true,
-      })
-    }
     const safeDays = Math.min(3650, Math.max(1, Number(sinceDays) || 30))
     const safeLimit = Math.min(500, Math.max(1, Number(limit) || 20))
     const safeMinBytes = Math.max(0, Number(minAudioBytes) || 0)
@@ -2683,6 +2706,46 @@ export function createAudioIngestHub({
       })
       .sort((a, b) => Date.parse(b.occurredAt || b.updatedAt || 0) - Date.parse(a.occurredAt || a.updatedAt || 0))
       .slice(0, safeLimit)
+    return { safeDays, candidates }
+  }
+
+  /**
+   * 批处理：筛选高价值历史录音批量入队离线慢轨精修与声纹重提。
+   * 支持经通用 SpeechRouter 路由至常驻远端服务或个人算力网批处理路线。
+   */
+  function enqueueBatchRefineRecent({
+    sinceDays = 30,
+    limit = 20,
+    force = false,
+    highValueOnly = true,
+    minAudioBytes = 400_000,
+    minEvents = 8,
+    excludeSystemOnly = true,
+    cleanupLegacyFragments = false,
+    skipOralTodos = true,
+    skipReDigest = true,
+    providerId = '',
+    route = '',
+  } = {}) {
+    if (!localAsr || typeof localAsr.refine !== 'function' || (typeof localAsr.isRemoteConfigured === 'function' && !localAsr.isRemoteConfigured())) {
+      return { ok: false, reason: 'remote_asr_disabled', queued: 0, items: [] }
+    }
+    let cleanup = null
+    if (cleanupLegacyFragments) {
+      cleanup = voiceprints.cleanupFragmentedPending({
+        legacyEnginesOnly: true,
+        removeAudioFiles: true,
+      })
+    }
+    const { safeDays, candidates } = selectBatchRefineCandidates({
+      sinceDays,
+      limit,
+      force,
+      highValueOnly,
+      minAudioBytes,
+      minEvents,
+      excludeSystemOnly,
+    })
 
     const items = []
     let queued = 0
@@ -2693,6 +2756,9 @@ export function createAudioIngestHub({
         reason: 'batch_recent_refine',
         skipOralTodos,
         skipReDigest,
+        providerId,
+        route,
+        preferBatch: true,
       })
       if (res.queued) queued += 1
       items.push({ sourceId: s.id, taskUuid, title: s.title, ...res })
@@ -2703,8 +2769,110 @@ export function createAudioIngestHub({
       highValueOnly: Boolean(highValueOnly),
       scanned: candidates.length,
       queued,
+      ...(route ? { route } : {}),
+      ...(providerId ? { providerId } : {}),
       ...(cleanup ? { cleanup } : {}),
       items,
+    }
+  }
+
+  /**
+   * 并行批处理精修：将筛选出的历史录音打包下发至个人算力网并行执行（或平滑回落逐条执行），
+   * 每条回收并经 0-LLM 防幻觉守门后直接写入 v2 叠层与轨道级声纹匹配。
+   */
+  async function runBatchRefineRecentParallel({
+    sinceDays = 30,
+    limit = 20,
+    force = false,
+    highValueOnly = true,
+    minAudioBytes = 400_000,
+    minEvents = 8,
+    excludeSystemOnly = true,
+    cleanupLegacyFragments = false,
+    skipOralTodos = true,
+    skipReDigest = true,
+    providerId = '',
+    route = 'compute_mesh',
+    signal = null,
+  } = {}) {
+    if (!localAsr || typeof localAsr.refineBatch !== 'function' || (typeof localAsr.isRemoteConfigured === 'function' && !localAsr.isRemoteConfigured())) {
+      return { ok: false, reason: 'remote_asr_disabled', completed: 0, failed: 0, items: [] }
+    }
+    let cleanup = null
+    if (cleanupLegacyFragments) {
+      cleanup = voiceprints.cleanupFragmentedPending({
+        legacyEnginesOnly: true,
+        removeAudioFiles: true,
+      })
+    }
+    const { safeDays, candidates } = selectBatchRefineCandidates({
+      sinceDays,
+      limit,
+      force,
+      highValueOnly,
+      minAudioBytes,
+      minEvents,
+      excludeSystemOnly,
+    })
+    if (!candidates.length) {
+      return { ok: true, sinceDays: safeDays, scanned: 0, completed: 0, failed: 0, jobs: [], items: [], ...(cleanup ? { cleanup } : {}) }
+    }
+
+    const batchItems = candidates.map((s) => {
+      const taskUuid = s.metadata?.taskUuid ?? s.id.replace(/^recording:/, '')
+      return {
+        itemId: taskUuid,
+        taskUuid,
+        sourceId: s.id,
+        audioPath: s.metadata.audioPath,
+        language: 'zh',
+      }
+    })
+    const batchRes = await localAsr.refineBatch(batchItems, {
+      providerId,
+      route,
+      signal: signal ?? hubController?.signal,
+    })
+
+    const applied = []
+    let completed = 0
+    let failed = 0
+    for (const entry of (batchRes?.results ?? [])) {
+      const taskUuid = entry.itemId || String(entry.sourceId ?? '').replace(/^recording:/, '')
+      if (entry.ok && entry.result) {
+        const res = await refineArchivedRecording(taskUuid, {
+          force,
+          reason: 'batch_mesh_refine',
+          skipOralTodos,
+          skipReDigest,
+          precomputedResult: entry.result,
+          signal: signal ?? hubController?.signal,
+        })
+        if (res.ok) completed += 1
+        else failed += 1
+        applied.push({ sourceId: entry.sourceId, taskUuid, meshJobId: entry.meshJobId ?? null, ...res })
+      } else {
+        failed += 1
+        store.putSource({
+          id: entry.sourceId,
+          metadata: { refineStatus: 'failed', refineError: entry.error ?? 'batch_refine_failed' },
+        })
+        applied.push({ sourceId: entry.sourceId, taskUuid, ok: false, error: entry.error, code: entry.code, meshJobId: entry.meshJobId ?? null })
+      }
+    }
+
+    return {
+      ok: completed > 0 || failed === 0,
+      mode: batchRes?.mode ?? 'compute_mesh_batch',
+      providerId: batchRes?.providerId ?? null,
+      routeKind: batchRes?.routeKind ?? batchRes?.providerKind ?? null,
+      jobs: batchRes?.jobs ?? [],
+      sinceDays: safeDays,
+      scanned: candidates.length,
+      completed,
+      failed,
+      ...(cleanup ? { cleanup } : {}),
+      items: applied,
     }
   }
 
@@ -2720,6 +2888,9 @@ export function createAudioIngestHub({
       const reason = String(task.payload?.reason ?? 'queue')
       const skipOralTodos = Boolean(task.payload?.skipOralTodos)
       const skipReDigest = Boolean(task.payload?.skipReDigest)
+      const speechProviderId = String(task.payload?.providerId ?? '')
+      const route = String(task.payload?.route ?? '')
+      const preferBatch = Boolean(task.payload?.preferBatch)
       const source = store.getSource(`${RECORDING_PREFIX}${taskUuid}`)
       refiningState = { taskUuid, title: source?.title ?? taskUuid, reason, startedAt: iso() }
       onCaptured({ kind: 'recording_refine_started', sourceId: `${RECORDING_PREFIX}${taskUuid}` })
@@ -2729,6 +2900,9 @@ export function createAudioIngestHub({
           reason,
           skipOralTodos,
           skipReDigest,
+          providerId: speechProviderId,
+          route,
+          preferBatch,
           signal: hubController?.signal,
         })
         if (res.ok) {
@@ -3446,6 +3620,7 @@ export function createAudioIngestHub({
     refineArchivedRecording,
     enqueueRecordingRefine,
     enqueueBatchRefineRecent,
+    runBatchRefineRecentParallel,
     kickAudioWorker,
     whenAudioIdle,
     kickRefineWorker,

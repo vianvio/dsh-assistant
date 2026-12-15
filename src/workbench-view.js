@@ -2089,17 +2089,18 @@ export function mountWorkbench(element, options = {}) {
 
       const asr = lt.asrWorker ?? null
       const remoteAsr = asr?.remote ?? null
+      const remoteLabel = textOf(remoteAsr?.displayName || settings()?.audioSources?.remoteAsr?.displayName || settings()?.audioSources?.speech?.remoteServiceLabel) || '远端语音服务'
       const remoteAlertLive = resolveRemoteAsrAlert({
         connectionStatus: { audio: { asrWorker: asr, refineQueue: state.snapshot?.connectionStatus?.audio?.refineQueue } },
       })
       const asrLabel = asr?.activeBackend === 'remote_h20'
-        ? (lt.refining ? 'H20 双轨 · 精修中' : 'H20 快轨 · Qwen3-ASR')
+        ? (lt.refining ? `${remoteLabel} · 精修中` : `${remoteLabel} · 实时快轨`)
         : remoteAlertLive?.kind === 'pair_h20_mcp'
-          ? (remoteAlertLive.localFallback ? 'H20 未接入 · 本地 MLX 兜底' : 'H20 未接入（点击配置）')
+          ? (remoteAlertLive.localFallback ? `${remoteLabel}未接入 · 本地 MLX 兜底` : `${remoteLabel}未接入（点击配置）`)
           : remoteAlertLive?.kind === 'check_credentials'
-            ? (remoteAlertLive.localFallback ? 'H20 鉴权异常 · 本地 MLX 兜底' : 'H20 鉴权异常（点击检查）')
+            ? (remoteAlertLive.localFallback ? `${remoteLabel}鉴权异常 · 本地 MLX 兜底` : `${remoteLabel}鉴权异常（点击检查）`)
             : asr?.fallbackActive
-              ? '本地 MLX（H20 熔断兜底）'
+              ? `本地 MLX（${remoteLabel}熔断兜底）`
               : asr?.modelLoaded
                 ? '语音模型就绪'
                 : asr?.available && asr?.running
@@ -2119,13 +2120,13 @@ export function mountWorkbench(element, options = {}) {
       if (remoteAsr?.enabled) {
         const remoteTransport = remoteAsr.effectiveTransport || remoteAsr.resolvedTransport || remoteAsr.transport
         const remoteTarget = remoteTransport === 'dsh_host_mcp'
-          ? `DSTN（${remoteAsr.dstnServiceId || 'h20-ear-asr'}）`
+          ? `DSTN（${remoteAsr.dstnServiceId || 'remote-speech'}）`
           : remoteTransport === 'mcp_http'
             ? (remoteAsr.mcpUrl || remoteAsr.baseUrl)
             : remoteAsr.baseUrl
-        asrTitleParts.push(`H20：${remoteTarget}（circuit=${remoteAsr.circuit}）`)
+        asrTitleParts.push(`${remoteLabel}：${remoteTarget}（circuit=${remoteAsr.circuit}）`)
         if (remoteAsr.health?.gpuMemUsedGb != null) {
-          asrTitleParts.push(`显存：${remoteAsr.health.gpuMemUsedGb}/${remoteAsr.health.gpuMemTotalGb ?? 96} GB`)
+          asrTitleParts.push(`显存：${remoteAsr.health.gpuMemUsedGb}/${remoteAsr.health.gpuMemTotalGb ?? '?'} GB`)
         }
         if (remoteAsr.lastError) {
           asrTitleParts.push(`原因：${remoteAsr.lastError}`)
@@ -2773,31 +2774,32 @@ export function mountWorkbench(element, options = {}) {
     } else {
       return null
     }
-    const localFallback = Boolean(asr?.localAvailable !== false && mode !== 'remote_h20')
+    const localFallback = Boolean(asr?.localAvailable !== false && mode !== 'remote_h20' && mode !== 'remote_service')
     const queuedRefine = Number(audioConn?.refineQueue?.queued ?? 0)
-    const serviceId = textOf(remote?.dstnServiceId || cfgRemote.dstnServiceId) || 'h20-ear-asr'
+    const serviceId = textOf(remote?.dstnServiceId || cfgRemote.dstnServiceId) || 'remote-speech'
+    const serviceLabel = textOf(remote?.displayName || cfgRemote.displayName || settings()?.audioSources?.speech?.remoteServiceLabel) || '远端语音服务'
     let headline = ''
     let severity = localFallback ? 'warn' : 'danger'
     let primaryLabel = '听觉设置'
     let promoteToHome = !localFallback
     if (kind === 'pair_h20_mcp') {
       headline = localFallback
-        ? `H20 远端语音（${serviceId}）尚未在当前客户端接入，已自动降级为本机 MLX${queuedRefine > 0 ? `（${queuedRefine} 条慢轨精修待接入）` : ''}`
-        : `H20 远端语音（${serviceId}）尚未在当前客户端接入，当前无法执行远端语音转写`
+        ? `${serviceLabel}（${serviceId}）尚未在当前客户端接入，已自动降级为本机 MLX${queuedRefine > 0 ? `（${queuedRefine} 条慢轨精修待接入）` : ''}`
+        : `${serviceLabel}（${serviceId}）尚未在当前客户端接入，当前无法执行远端语音转写`
       severity = localFallback ? 'warn' : 'danger'
       primaryLabel = '去听觉设置接入'
       promoteToHome = true
     } else if (kind === 'check_credentials') {
       headline = localFallback
-        ? `H20 远端语音凭据校验失败（${errorCode || 'AUTH'}），已暂降级为本机 MLX`
-        : `H20 远端语音凭据校验失败（${errorCode || 'AUTH'}）`
+        ? `${serviceLabel}凭据校验失败（${errorCode || 'AUTH'}），已暂降级为本机 MLX`
+        : `${serviceLabel}凭据校验失败（${errorCode || 'AUTH'}）`
       severity = 'danger'
       primaryLabel = '检查听觉设置'
       promoteToHome = true
     } else {
       headline = localFallback
-        ? `H20 远端语音暂不可达，已自动降级为本机 MLX${queuedRefine > 0 ? `（${queuedRefine} 条慢轨精修排队中）` : ''}`
-        : 'H20 远端语音不可达，当前无法执行远端语音转写'
+        ? `${serviceLabel}暂不可达，已自动降级为本机 MLX${queuedRefine > 0 ? `（${queuedRefine} 条慢轨精修排队中）` : ''}`
+        : `${serviceLabel}不可达，当前无法执行远端语音转写`
       severity = localFallback ? 'warn' : 'danger'
       primaryLabel = '检查听觉设置'
       promoteToHome = !localFallback
@@ -2809,6 +2811,7 @@ export function mountWorkbench(element, options = {}) {
       headline,
       detail,
       serviceId,
+      serviceLabel,
       localFallback,
       queuedRefine,
       primaryLabel,
@@ -2829,7 +2832,7 @@ export function mountWorkbench(element, options = {}) {
       }
       await loadState({ silent: true })
       if (state.modal?.kind === 'settings') renderModal()
-      toast('已切换为仅本机 MLX，可随时在「听觉设置」重新开启 H20')
+      toast('已切换为仅本机 MLX，可随时在「听觉设置」重新开启远端语音路线')
     })
   }
 
@@ -7638,6 +7641,8 @@ export function mountWorkbench(element, options = {}) {
         const arbMuted = Boolean(audioArbiter?.muted || audioArbiter?.state === 'MUTED')
         const remoteAsrSourcesAlert = resolveRemoteAsrAlert(snap)
         const remoteAsrSourcesBanner = renderRemoteAsrAlertBanner(snap, { surface: 'sources' })
+        const sourcesRemoteLabel = textOf(audioConn?.asrWorker?.remote?.displayName || settings()?.audioSources?.remoteAsr?.displayName || settings()?.audioSources?.speech?.remoteServiceLabel) || '远端语音服务'
+        const computeMeshSpeechState = audioConn?.asrWorker?.computeMesh ?? null
         const audioHubCard = el('section', { class: 'wb-card', dataset: { audioHub: 'true' } },
           el('div', { class: 'wb-section-head' },
             el('div', { class: 'wb-meta-row' },
@@ -7647,7 +7652,7 @@ export function mountWorkbench(element, options = {}) {
                 ? el('span', { class: 'wb-pill is-verified', text: `实时收音中 · ${activeAudioStreams.length} 路` })
                 : null,
               audioConn?.asrWorker?.activeBackend === 'remote_h20'
-                ? el('span', { class: 'wb-pill is-verified', text: 'H20 快慢双轨已接入' })
+                ? el('span', { class: 'wb-pill is-verified', text: `${sourcesRemoteLabel}已接入` })
                 : remoteAsrSourcesAlert
                   ? el('button', {
                     class: `wb-pill ${remoteAsrSourcesAlert.severity === 'danger' ? 'is-contested' : 'is-waiting'}`,
@@ -7655,17 +7660,25 @@ export function mountWorkbench(element, options = {}) {
                     style: { cursor: 'pointer' },
                     attrs: { title: `${remoteAsrSourcesAlert.detail}（点击打开听觉设置）` },
                     text: remoteAsrSourcesAlert.kind === 'pair_h20_mcp'
-                      ? (remoteAsrSourcesAlert.localFallback ? 'H20 未接入 · 本地 MLX 兜底' : 'H20 未接入')
+                      ? (remoteAsrSourcesAlert.localFallback ? `${sourcesRemoteLabel}未接入 · 本地 MLX 兜底` : `${sourcesRemoteLabel}未接入`)
                       : remoteAsrSourcesAlert.kind === 'check_credentials'
-                        ? (remoteAsrSourcesAlert.localFallback ? 'H20 鉴权异常 · 本地 MLX 兜底' : 'H20 鉴权异常')
-                        : 'H20 熔断 · 本地 MLX 兜底',
+                        ? (remoteAsrSourcesAlert.localFallback ? `${sourcesRemoteLabel}鉴权异常 · 本地 MLX 兜底` : `${sourcesRemoteLabel}鉴权异常`)
+                        : `${sourcesRemoteLabel}熔断 · 本地 MLX 兜底`,
                     onClick: () => openSettingsModal('voice'),
                   })
                   : audioConn?.asrWorker?.fallbackActive
-                    ? el('span', { class: 'wb-pill is-waiting', text: 'H20 熔断 · 本地 MLX 兜底' })
+                    ? el('span', { class: 'wb-pill is-waiting', text: `${sourcesRemoteLabel}熔断 · 本地 MLX 兜底` })
                     : audioConn?.asrWorker?.modelLoaded
                       ? el('span', { class: 'wb-pill', text: '本地语音模型已预热' })
                       : null,
+              computeMeshSpeechState?.enabled
+                ? el('span', {
+                  class: `wb-pill${computeMeshSpeechState.available ? ' is-brand' : ''}`,
+                  text: computeMeshSpeechState.pool?.eligibleNodeCount
+                    ? `算力网批处理 · ${computeMeshSpeechState.pool.eligibleNodeCount} 节点`
+                    : '算力网批处理已启用',
+                })
+                : null,
             ),
             el('button', {
               class: 'wb-btn is-ghost is-sm',
@@ -7776,7 +7789,7 @@ export function mountWorkbench(element, options = {}) {
       const vpActiveProfiles = vpProfiles.filter((p) => p.status === 'active')
       const vpIgnoredProfiles = vpProfiles.filter((p) => p.status === 'ignored')
       const vpOwnerRegistered = Boolean(vpState.stats?.ownerRegistered || vpActiveProfiles.some((p) => p.isOwner))
-      const remoteEnabled = Boolean(audioConn?.asrWorker?.remote?.enabled)
+      const remoteEnabled = Boolean(audioConn?.asrWorker?.remote?.enabled || audioConn?.asrWorker?.computeMesh?.enabled)
       const legacyProfiles = Number(vpState.stats?.legacyProfiles ?? 0)
       const legacyPending = Number(vpState.stats?.legacyPending ?? 0)
       const eres2netProfiles = Number(vpState.stats?.eres2netProfiles ?? 0)
@@ -7840,7 +7853,7 @@ export function mountWorkbench(element, options = {}) {
         const toolsTray = (hasMaintenanceTools && state.vpToolsOpen)
           ? el('div', { class: 'wb-vp-tools-tray', dataset: { vpToolsTray: 'true' } },
             eres2netProfiles > 0
-              ? el('span', { class: 'wb-pill is-brand', text: `H20 ERes2NetV2 · ${eres2netProfiles}` })
+              ? el('span', { class: 'wb-pill is-brand', text: `ERes2NetV2 192d · ${eres2netProfiles}` })
               : null,
             remoteEnabled && legacyProfiles > 0 ? el('button', {
               class: 'wb-btn is-ghost is-sm',
@@ -7851,7 +7864,7 @@ export function mountWorkbench(element, options = {}) {
               onClick: () => void runBusy('vpMigrate', async () => {
                 const r = await api('/voiceprints/migrate-engine', { method: 'POST', body: {} })
                 await refreshVoiceprints({ render: true, reason: 'user' })
-                toast(`已迁移 ${r?.migratedCount ?? 0} 个声纹档案至 H20 ERes2NetV2`)
+                toast(`已迁移 ${r?.migratedCount ?? 0} 个声纹档案至 ERes2NetV2`)
               }),
             }) : null,
             legacyPending > 0 ? el('button', {
@@ -7880,7 +7893,7 @@ export function mountWorkbench(element, options = {}) {
                 await loadState({ silent: true })
                 await refreshVoiceprints({ render: true, reason: 'user' })
                 const cleaned = Number(r?.cleanup?.dismissed ?? 0)
-                toast(`已将 ${r?.queued ?? 0} 场高质量历史录音加入 H20 慢轨精修队列${cleaned > 0 ? `（并清空 ${cleaned} 条旧碎片）` : ''}`)
+                toast(`已将 ${r?.queued ?? 0} 场高质量历史录音加入离线精修队列${cleaned > 0 ? `（并清空 ${cleaned} 条旧碎片）` : ''}`)
               }),
             }) : null,
           )
@@ -7982,8 +7995,8 @@ export function mountWorkbench(element, options = {}) {
               el('span', {
                 class: 'wb-pill is-waiting',
                 text: audioConn?.refining
-                  ? `H20 慢轨精修中：${audioConn.refining.title || audioConn.refining.taskUuid}`
-                  : 'H20 慢轨精修排队中',
+                  ? `离线慢轨精修中：${audioConn.refining.title || audioConn.refining.taskUuid}`
+                  : '离线慢轨精修排队中',
               }),
               el('span', {
                 class: 'wb-hint wb-num',
@@ -8055,7 +8068,7 @@ export function mountWorkbench(element, options = {}) {
             ? el('span', { class: 'wb-pill is-waiting', text: `转写中：${recConn.transcribing.title || recConn.transcribing.taskUuid}` })
             : (audioQueue.queued ? el('span', { class: 'wb-pill', text: `排队 ${audioQueue.queued}` }) : null),
           recConn.refining
-            ? el('span', { class: 'wb-pill is-brand', text: `H20 精修中：${recConn.refining.title || recConn.refining.taskUuid}` })
+            ? el('span', { class: 'wb-pill is-brand', text: `精修中：${recConn.refining.title || recConn.refining.taskUuid}` })
             : ((cov.queue?.byType?.audio_refine?.queued ?? 0) > 0
               ? el('span', { class: 'wb-pill is-brand', text: `慢轨排队 ${cov.queue.byType.audio_refine.queued}` })
               : null),
@@ -8100,9 +8113,12 @@ export function mountWorkbench(element, options = {}) {
                   }),
                   originTag ? el('span', { class: 'wb-pill', text: originTag }) : null,
                   m.refineStatus === 'completed'
-                    ? el('span', { class: 'wb-pill is-brand', text: `H20 精修 v${s.version || 2}${m.refineTrackCount ? ` · ${m.refineTrackCount}轨` : ''}` })
+                    ? el('span', {
+                      class: 'wb-pill is-brand',
+                      text: `${m.refineRouteKind === 'compute_mesh' ? '算力网精修' : '慢轨精修'} v${s.version || 2}${m.refineTrackCount ? ` · ${m.refineTrackCount}轨` : ''}`,
+                    })
                     : m.refineStatus === 'running' || m.refineStatus === 'queued'
-                      ? el('span', { class: 'wb-pill is-waiting', text: m.refineStatus === 'running' ? 'H20 精修中' : '慢轨排队' })
+                      ? el('span', { class: 'wb-pill is-waiting', text: m.refineStatus === 'running' ? '慢轨精修中' : '慢轨排队' })
                       : null,
                   mergedCount > 1 ? el('span', { class: 'wb-hint', text: `已去重融合 ${mergedCount} 源` }) : null,
                   el('button', {
@@ -8124,15 +8140,15 @@ export function mountWorkbench(element, options = {}) {
                     text: isExpanded ? '收起逐字稿' : '查看逐字稿',
                     onClick: () => toggleRecordingTranscript(s.id, { liveActive: Boolean(m.liveActive) }),
                   }),
-                  m.audioPath && asrState !== 'streaming' && audioConn?.asrWorker?.remote?.enabled ? el('button', {
+                  m.audioPath && asrState !== 'streaming' && (audioConn?.asrWorker?.remote?.enabled || audioConn?.asrWorker?.computeMesh?.enabled) ? el('button', {
                     class: 'wb-btn is-ghost is-sm',
                     type: 'button',
                     dataset: { refineRecording: taskUuid },
-                    text: m.refineStatus === 'completed' ? '再精修' : 'H20 精修',
+                    text: m.refineStatus === 'completed' ? '再精修' : '离线精修',
                     onClick: () => void runBusy(`refine:${taskUuid}`, async () => {
                       await api(`/recordings/${encodeURIComponent(taskUuid)}/refine`, { method: 'POST', body: { force: m.refineStatus === 'completed' } })
                       await loadState({ silent: true })
-                      toast('已加入 H20 慢轨精修队列')
+                      toast('已加入离线慢轨精修队列')
                     }),
                   }) : null,
                   m.audioPath && asrState !== 'streaming' ? el('button', {
@@ -8343,6 +8359,15 @@ export function mountWorkbench(element, options = {}) {
     }
   }
 
+  const SPEECH_MCP_ID_RE = /(?:^|[-_.:/])(ear|asr|speech|voice|audio|whisper|funasr|sensevoice|stt|transcrib)/i
+  const SPEECH_MCP_NAME_RE = /语音|听觉|耳朵|转写|声纹|ear[-_]?asr|speech|whisper|funasr|asr/iu
+
+  function isLikelySpeechMcpService(svc) {
+    if (!svc) return false
+    if (SPEECH_MCP_ID_RE.test(svc.id || '') || SPEECH_MCP_NAME_RE.test(svc.name || '')) return true
+    return arr(svc.toolNames).some((n) => /^ear_|asr|transcrib|voiceprint|diariz/i.test(String(n || '')))
+  }
+
   function summarizeDshMcpServices(cards, preferredIntegrationId = '') {
     const groups = new Map()
     const wantIntegrationId = textOf(preferredIntegrationId)
@@ -8355,6 +8380,11 @@ export function mountWorkbench(element, options = {}) {
       const integrationId = textOf(card?.integrationId)
       const defaultEnabled = card?.defaultEnabled === true
       const online = card?.online !== false && card?.unavailable !== true
+      const unavailable = card?.unavailable === true || !online
+      const error = textOf(card?.error)
+      const toolNames = Array.isArray(card?.tools)
+        ? card.tools.map((t) => (typeof t === 'string' ? t : textOf(t?.name))).filter(Boolean)
+        : []
       const toolCount = Number.isFinite(Number(card?.toolCount))
         ? Number(card.toolCount)
         : (Array.isArray(card?.tools) ? card.tools.length : undefined)
@@ -8367,9 +8397,12 @@ export function mountWorkbench(element, options = {}) {
           supplierName: textOf(card?.supplierName),
           visibility: textOf(card?.visibility) || 'public',
           online,
+          unavailable,
+          error,
           integrationId,
           defaultEnabled,
           toolCount,
+          toolNames,
         })
       } else {
         if (wantIntegrationId && integrationId === wantIntegrationId) {
@@ -8382,8 +8415,15 @@ export function mountWorkbench(element, options = {}) {
           prev.defaultEnabled = true
           if (integrationId && !prev.integrationId) prev.integrationId = integrationId
         }
-        if (online) prev.online = true
+        if (online) {
+          prev.online = true
+          prev.unavailable = false
+          prev.error = ''
+        } else if (!prev.error && error) {
+          prev.error = error
+        }
         if (prev.toolCount == null && toolCount != null) prev.toolCount = toolCount
+        if (toolNames.length && !prev.toolNames.length) prev.toolNames = toolNames
       }
     }
     return [...groups.values()]
@@ -8394,17 +8434,64 @@ export function mountWorkbench(element, options = {}) {
     const wantIntegrationId = textOf(preferredIntegrationId)
     const wantId = textOf(preferredServiceId) || 'h20-ear-asr'
     const wantSupply = textOf(preferredSupplyId)
+    const pickBest = (cands) => {
+      if (!cands.length) return null
+      return [...cands].sort((a, b) => {
+        const aScore = (a.online ? 4 : 0) + (a.integrationId ? 2 : 0) + (wantIntegrationId && a.integrationId === wantIntegrationId ? 1 : 0)
+        const bScore = (b.online ? 4 : 0) + (b.integrationId ? 2 : 0) + (wantIntegrationId && b.integrationId === wantIntegrationId ? 1 : 0)
+        return bScore - aScore
+      })[0] ?? null
+    }
     if (wantIntegrationId) {
       const byInt = list.find((s) => s.integrationId === wantIntegrationId)
-      if (byInt) return byInt
+      if (byInt) {
+        if (byInt.online) return byInt
+        const onlineSameId = pickBest(list.filter((s) => s.id === wantId && s.online))
+        if (onlineSameId) return onlineSameId
+        return byInt
+      }
     }
     if (wantSupply) {
-      const exact = list.find((s) => s.id === wantId && s.supplyId === wantSupply)
-      if (exact) return exact
+      const exact = pickBest(list.filter((s) => s.id === wantId && s.supplyId === wantSupply))
+      if (exact) {
+        if (exact.online) return exact
+        const onlineSameId = pickBest(list.filter((s) => s.id === wantId && s.online))
+        if (onlineSameId) return onlineSameId
+        return exact
+      }
     }
-    const byId = list.find((s) => s.id === wantId)
+    const byId = pickBest(list.filter((s) => s.id === wantId))
     if (byId) return byId
-    return list.find((s) => s.id === 'h20-ear-asr' || /ear[-_]?asr/i.test(s.id) || /h20.*语音|ear[-_]?asr/i.test(s.name)) ?? null
+    return pickBest(list.filter((s) => isLikelySpeechMcpService(s)))
+  }
+
+  let renderSettingsMeshSlotFn = null
+  function refreshSettingsMeshUi() {
+    if (typeof renderSettingsMeshSlotFn === 'function') {
+      renderSettingsMeshSlotFn()
+    }
+  }
+
+  async function refreshMeshSpeechPool({ force = false, silent = false } = {}) {
+    const d = state.settingsDraft
+    if (!d) return null
+    d.speechMeshPoolLoading = true
+    if (!silent) d.speechMeshPoolError = ''
+    refreshSettingsMeshUi()
+    try {
+      const res = await api(`/audio/speech/mesh/pool${force ? '?force=1' : ''}`)
+      d.speechMeshPoolLoaded = true
+      d.speechMeshPool = res ?? null
+      d.speechMeshPoolError = res?.error ? String(res.error) : ''
+      return res
+    } catch (err) {
+      d.speechMeshPoolLoaded = true
+      d.speechMeshPoolError = err?.message ?? String(err)
+      return null
+    } finally {
+      d.speechMeshPoolLoading = false
+      refreshSettingsMeshUi()
+    }
   }
 
   function parseDshMcpToolPayload(raw) {
@@ -8477,7 +8564,11 @@ export function mountWorkbench(element, options = {}) {
     const d = state.settingsDraft
     if (!d || !hasDshMcpChannel()) return []
     d.remoteAsrDshLoading = true
-    if (!silent) d.remoteAsrDshError = ''
+    if (!silent) {
+      d.remoteAsrDshError = ''
+      d.remoteAsrDshNotice = ''
+      d.remoteAsrProbeResult = null
+    }
     refreshSettingsDshUi()
     try {
       const res = await invokeDshMcp('mcp/list', silent ? {} : { force: true })
@@ -8491,6 +8582,12 @@ export function mountWorkbench(element, options = {}) {
         d.remoteAsrDstnSupplyId = matched.supplyId
         if (matched.integrationId) d.remoteAsrDstnIntegrationId = matched.integrationId
       }
+      // 手动点击「刷新匹配」且远端供给刚恢复在线时，自动复测后端健康以立即消除顶部旧断连横幅
+      const remoteRt = state.snapshot?.connectionStatus?.audio?.asrWorker?.remote
+      if (!silent && matched?.integrationId && matched.online && remoteRt?.enabled && remoteRt?.lastHealthOk !== true) {
+        await api('/audio/asr/health?force=1').catch(() => null)
+        await loadState({ silent: true }).catch(() => {})
+      }
       return services
     } catch (err) {
       d.remoteAsrDshLoaded = true
@@ -8499,6 +8596,7 @@ export function mountWorkbench(element, options = {}) {
     } finally {
       d.remoteAsrDshLoading = false
       refreshSettingsDshUi()
+      refreshSettingsMeshUi()
     }
   }
 
@@ -8507,7 +8605,11 @@ export function mountWorkbench(element, options = {}) {
     const audioCfg = cur.audioSources ?? {}
     const a1Cfg = audioCfg.a1Ble ?? {}
     const remoteAsrCfg = audioCfg.remoteAsr ?? {}
+    const speechCfg = audioCfg.speech ?? {}
+    const meshCfg = speechCfg.computeMesh ?? {}
+    const meshReq = meshCfg.requirements ?? {}
     const remoteAsrRuntime = state.snapshot?.connectionStatus?.audio?.asrWorker?.remote ?? {}
+    const meshRuntime = state.snapshot?.connectionStatus?.audio?.asrWorker?.computeMesh ?? {}
     const rawCfgTransport = textOf(remoteAsrCfg.transport)
     let initialTransport = ['dsh_host_mcp', 'mcp_http', 'direct_http', 'dstn_mcp'].includes(rawCfgTransport)
       ? rawCfgTransport
@@ -8550,6 +8652,7 @@ export function mountWorkbench(element, options = {}) {
       pushIngestEnabled: audioCfg.pushIngest?.enabled !== false,
       asrIdleUnloadSeconds: Number(audioCfg.asrIdleUnloadSeconds ?? 180),
       remoteAsrEnabled: remoteAsrCfg.enabled === true,
+      remoteAsrDisplayName: textOf(remoteAsrCfg.displayName || speechCfg.remoteServiceLabel) || '',
       remoteAsrMode: textOf(remoteAsrCfg.mode) || 'auto',
       remoteAsrTransport: initialTransport,
       remoteAsrBaseUrl: textOf(remoteAsrCfg.baseUrl) || 'http://127.0.0.1:18100',
@@ -8560,6 +8663,21 @@ export function mountWorkbench(element, options = {}) {
       remoteAsrDstnServiceId: textOf(remoteAsrCfg.dstnServiceId) || 'h20-ear-asr',
       remoteAsrFastTimeoutMs: Number(remoteAsrCfg.fastTimeoutMs ?? 1500),
       remoteAsrSlowRefineEnabled: remoteAsrCfg.slowRefineEnabled !== false,
+      speechMeshEnabled: meshCfg.enabled === true,
+      speechMeshPreferBatch: meshCfg.preferForBatchRefine !== false,
+      speechMeshPreferVoiceprint: meshCfg.preferForVoiceprintMigration === true,
+      speechMeshRequireGpu: (meshReq.requireGpu ?? meshCfg.requireGpu) !== false,
+      speechMeshMinGpuMemMb: Number(meshReq.minGpuMemoryMb ?? meshCfg.minGpuMemoryMb ?? 12000),
+      speechMeshPreferredMachineId: textOf(meshReq.preferredMachineId ?? meshCfg.preferredMachineId),
+      speechMeshWorkerMode: textOf(meshCfg.workerMode) || 'auto',
+      speechMeshWorkerEndpointUrl: textOf(meshCfg.workerEndpointUrl),
+      speechMeshWorkerEnvFile: textOf(meshCfg.workerEnvFile),
+      speechMeshWorkerCommand: textOf(meshCfg.workerCommand),
+      speechMeshHostSupported: Boolean(meshRuntime.hostSupported),
+      speechMeshPoolLoading: false,
+      speechMeshPoolLoaded: false,
+      speechMeshPoolError: '',
+      speechMeshPool: meshRuntime.pool ? { hostSupported: Boolean(meshRuntime.hostSupported), ...meshRuntime.pool } : null,
       remoteAsrTokenInput: '',
       remoteAsrHmacInput: '',
       remoteAsrDstnTokenInput: '',
@@ -8586,6 +8704,9 @@ export function mountWorkbench(element, options = {}) {
     renderModal({ resetScroll: true })
     if (state.settingsDraft.remoteAsrEnabled && state.settingsDraft.remoteAsrTransport === 'dsh_host_mcp' && hasDshMcpChannel()) {
       void refreshDshMcpServices({ silent: true })
+    }
+    if (mappedTab === 'voice') {
+      void refreshMeshSpeechPool({ silent: true })
     }
   }
 
@@ -8867,6 +8988,7 @@ export function mountWorkbench(element, options = {}) {
     const tab = normalizeSettingsTab(state.settingsTab)
     state.settingsTab = tab
     renderSettingsDshSlotFn = null
+    renderSettingsMeshSlotFn = null
 
     const tabBar = el('div', { class: 'wb-dialog-tabs', dataset: { settingsTabs: 'true' } },
       ...[
@@ -8885,6 +9007,9 @@ export function mountWorkbench(element, options = {}) {
           renderModal({ resetScroll: true })
           if (id === 'voice' && d.remoteAsrEnabled && d.remoteAsrTransport === 'dsh_host_mcp' && hasDshMcpChannel() && !d.remoteAsrDshLoaded && !d.remoteAsrDshLoading) {
             void refreshDshMcpServices({ silent: true })
+          }
+          if (id === 'voice' && !d.speechMeshPoolLoaded && !d.speechMeshPoolLoading) {
+            void refreshMeshSpeechPool({ silent: true })
           }
         },
       })),
@@ -8965,6 +9090,17 @@ export function mountWorkbench(element, options = {}) {
 
       // ② 语音识别（H20 远端语音中枢 + 本地 MLX 兜底 + 统一折叠高级选项）
       const dshSlotEl = el('div', { class: 'wb-field', dataset: { remoteAsrDshSlot: 'true' } })
+      // 远端语音连通性测试结果槽位（提前声明以便刷新匹配或切换服务时同步清理旧探测结果）
+      const probeResultEl = el('span', {
+        class: 'wb-hint',
+        hidden: !d.remoteAsrProbeResult,
+        dataset: { remoteAsrProbeResult: 'true' },
+        text: d.remoteAsrProbeResult || '',
+      })
+      const syncProbeResultUi = () => {
+        probeResultEl.textContent = d.remoteAsrProbeResult || ''
+        probeResultEl.hidden = !d.remoteAsrProbeResult
+      }
 
       const fillDshSlot = () => {
         if (!d.remoteAsrEnabled || d.remoteAsrTransport !== 'dsh_host_mcp') {
@@ -9054,7 +9190,7 @@ export function mountWorkbench(element, options = {}) {
           const code = textOf(d.remoteAsrDshPairInput)
           if (!hasDshMcpChannel()) return
           if (!code) {
-            d.remoteAsrDshError = '请先粘贴 H20 私有配对码'
+            d.remoteAsrDshError = '请先粘贴远端语音私有配对码'
             fillDshSlot()
             return
           }
@@ -9085,21 +9221,34 @@ export function mountWorkbench(element, options = {}) {
         }
 
         const canUseDshChannel = hasDshMcpChannel()
-        const savedServiceId = textOf(d.remoteAsrDstnServiceId) || 'h20-ear-asr'
+        const savedServiceId = textOf(d.remoteAsrDstnServiceId) || 'remote-speech'
+        const speechDshServices = d.remoteAsrDshServices.filter((s) =>
+          isLikelySpeechMcpService(s)
+          || (matchedDshSvc && s.key === matchedDshSvc.key),
+        )
+        const matchedOffline = Boolean(matchedDshSvc && !matchedDshSvc.online)
+        const matchedStatusText = matchedDshSvc
+          ? (matchedDshSvc.integrationId
+            ? (matchedDshSvc.online
+              ? `已通过小助理后台专用通道接入：${matchedDshSvc.name}（在线${matchedDshSvc.toolCount ? ` · ${matchedDshSvc.toolCount} 项能力` : ''}）`
+              : `已配对但供给方当前离线：${matchedDshSvc.name}（无需重新配对；请先在远端启动语音服务与 DeepShare 桥后点击「刷新匹配」）`)
+            : (matchedDshSvc.online
+              ? `已发现远端语音服务：${matchedDshSvc.name}（复用 DSH 宿主账号，免重登免密钥）`
+              : `已发现远端语音服务（当前离线）：${matchedDshSvc.name}（请先在远端启动后再接入）`))
+          : ''
         const panelNode = el('div', { class: 'wb-field', dataset: { remoteAsrDshPanel: 'true' } },
           !canUseDshChannel
             ? el('p', { class: 'wb-hint', text: '未检测到 DSH DeepShare 通道，可在下方「高级选项」切换其他连接方式。' })
             : el('div', { class: 'wb-field' },
               d.remoteAsrDshLoading
-                ? el('p', { class: 'wb-hint', text: '正在复用 DSH 宿主账号自动匹配 H20 服务…' })
+                ? el('p', { class: 'wb-hint', text: '正在复用 DSH 宿主账号自动匹配远端语音服务…' })
                 : matchedDshSvc
                   ? el('div', { class: 'wb-field' },
                     el('div', { class: 'wb-hint-row' },
                       el('span', {
                         class: 'wb-hint',
-                        text: matchedDshSvc.integrationId
-                          ? `已通过小助理后台专用通道接入：${matchedDshSvc.name}（${matchedDshSvc.online ? '在线' : '离线'}${matchedDshSvc.toolCount ? ` · ${matchedDshSvc.toolCount} 项能力` : ''}）`
-                          : `已发现 H20 服务：${matchedDshSvc.name}（复用 DSH 宿主账号，免重登免密钥）`,
+                        ...(matchedOffline ? { style: { color: 'var(--wb-warn, #f59e0b)' }, dataset: { remoteAsrDshOffline: 'true' } } : {}),
+                        text: matchedStatusText,
                       }),
                       el('div', { class: 'wb-action-row' },
                         !matchedDshSvc.integrationId
@@ -9146,15 +9295,15 @@ export function mountWorkbench(element, options = {}) {
                     el('p', {
                       class: 'wb-hint',
                       text: d.remoteAsrDshLoaded
-                        ? '该服务为私有 MCP，需在当前客户端粘贴 H20 配对码（mcp_pair_...）完成首次配对并自动接入。'
-                        : '正在检测宿主 DeepShare 目录；也可直接粘贴 H20 私有配对码（mcp_pair_...）配对并接入。',
+                        ? '该服务为私有 MCP，需在当前客户端粘贴私有配对码（mcp_pair_...）完成首次配对并自动接入。'
+                        : '正在检测宿主 DeepShare 目录；也可直接粘贴私有配对码（mcp_pair_...）配对并接入。',
                     }),
                     el('div', { class: 'wb-action-row' },
                       el('input', {
                         class: 'wb-input',
                         value: d.remoteAsrDshPairInput,
                         dataset: { remoteAsrDshPairInput: 'true', focusKey: 'set-dsh-pair-input' },
-                        placeholder: '粘贴 H20 配对码（mcp_pair_...）',
+                        placeholder: '粘贴私有配对码（mcp_pair_...）',
                         onInput: (e) => { d.remoteAsrDshPairInput = e.target.value },
                       }),
                       el('button', {
@@ -9174,23 +9323,32 @@ export function mountWorkbench(element, options = {}) {
                       }),
                     ),
                   ),
-              d.remoteAsrDshServices.length > 1
+              speechDshServices.length > 1
                 ? el('label', { class: 'wb-field' },
                   el('span', { class: 'wb-field-label', text: '切换已发现的语音服务' }),
                   el('select', {
                     class: 'wb-select',
                     dataset: { focusKey: 'set-dsh-service-select' },
                     onChange: (e) => {
-                      const picked = d.remoteAsrDshServices.find((s) => s.key === e.target.value)
+                      const picked = speechDshServices.find((s) => s.key === e.target.value)
                       if (picked) {
                         d.remoteAsrDstnServiceId = picked.id
                         d.remoteAsrDstnSupplyId = picked.supplyId
                         d.remoteAsrDstnIntegrationId = picked.integrationId || ''
+                        d.remoteAsrProbeResult = null
+                        const curRemote = settings()?.audioSources?.remoteAsr ?? {}
+                        const changedFromSaved = (
+                          textOf(curRemote.dstnServiceId) !== textOf(picked.id)
+                          || textOf(curRemote.dstnSupplyId) !== textOf(picked.supplyId)
+                          || textOf(curRemote.dstnIntegrationId) !== textOf(picked.integrationId)
+                        )
+                        d.remoteAsrDshNotice = changedFromSaved ? '已切换候选语音服务，点击下方「保存」后生效' : ''
+                        syncProbeResultUi()
                         fillDshSlot()
                       }
                     },
                   },
-                    ...d.remoteAsrDshServices.map((s) => el('option', {
+                    ...speechDshServices.map((s) => el('option', {
                       value: s.key,
                       selected: matchedDshSvc?.key === s.key,
                       text: `${s.name}（${s.id} · ${s.online ? '在线' : '离线'}）`,
@@ -9205,6 +9363,7 @@ export function mountWorkbench(element, options = {}) {
 
         dshSlotEl.replaceChildren(panelNode)
         if (slotFocus) restoreFocusSnapshot(dshSlotEl, slotFocus)
+        syncProbeResultUi()
         syncSettingsRemoteAsrAlert()
       }
 
@@ -9218,36 +9377,48 @@ export function mountWorkbench(element, options = {}) {
       fillDshSlot()
       renderSettingsDshSlotFn = fillDshSlot
 
-      // H20 连通性测试（就地更新状态文案，不触发表单重绘与滚动回弹）
-      const probeResultEl = el('span', {
-        class: 'wb-hint',
-        hidden: !d.remoteAsrProbeResult,
-        dataset: { remoteAsrProbeResult: 'true' },
-        text: d.remoteAsrProbeResult || '',
-      })
+      // 远端语音连通性测试（就地更新状态文案，不触发表单重绘与滚动回弹）
       let probeBtnEl = null
       probeBtnEl = el('button', {
         class: 'wb-btn is-subtle is-sm',
         type: 'button',
         disabled: Boolean(d.remoteAsrProbing),
         dataset: { remoteAsrProbeBtn: 'true', focusKey: 'set-remote-probe-btn' },
-        text: d.remoteAsrProbing ? '探测中…' : '测试 H20 连接',
+        text: d.remoteAsrProbing ? '探测中…' : '测试远端连接',
         onClick: async () => {
           d.remoteAsrProbing = true
           d.remoteAsrProbeResult = null
           probeBtnEl.disabled = true
           probeBtnEl.textContent = '探测中…'
-          probeResultEl.hidden = true
-          probeResultEl.textContent = ''
+          syncProbeResultUi()
           try {
-            const res = await api('/audio/asr/health?force=1')
-            const rh = res?.remoteHealth ?? {}
             const matchedDshSvc = isDshDstn
               ? findMatchedDshService(d.remoteAsrDshServices, d.remoteAsrDstnServiceId, d.remoteAsrDstnSupplyId, d.remoteAsrDstnIntegrationId)
               : null
+            const savedRemote = settings()?.audioSources?.remoteAsr ?? {}
+            const draftDiffersFromSaved = Boolean(
+              isDshDstn
+              && matchedDshSvc
+              && (
+                (textOf(savedRemote.dstnSupplyId) && textOf(savedRemote.dstnSupplyId) !== textOf(matchedDshSvc.supplyId))
+                || (textOf(savedRemote.dstnServiceId) && textOf(savedRemote.dstnServiceId) !== textOf(matchedDshSvc.id))
+                || (textOf(savedRemote.dstnIntegrationId) && textOf(savedRemote.dstnIntegrationId) !== textOf(matchedDshSvc.integrationId))
+              ),
+            )
+            const res = draftDiffersFromSaved ? {} : await api('/audio/asr/health?force=1')
+            const rh = res?.remoteHealth ?? {}
+            const isSupplierOfflineErr = (msg) => /没有在线连接|供给方.*离线|supplier.*offline|not\s+online/iu.test(String(msg || ''))
             if (rh.ok) {
               const channelNote = rh.dshChannel === 'deepshare_mcp' ? ' · 后台专用通道' : ''
-              d.remoteAsrProbeResult = `已连通（显存 ${rh.gpuMemUsedGb ?? '?'}/${rh.gpuMemTotalGb ?? 96} GB · 快轨=${rh.fastReady ? 'OK' : 'NO'} · 慢轨=${rh.slowReady ? 'OK' : 'NO'} · 纠错=${rh.refineReady ? 'OK' : 'NO'} · ${rh.latencyMs ?? '?'}ms${channelNote}）`
+              d.remoteAsrProbeResult = `已连通（显存 ${rh.gpuMemUsedGb ?? '?'}/${rh.gpuMemTotalGb ?? '?'} GB · 快轨=${rh.fastReady ? 'OK' : 'NO'} · 慢轨=${rh.slowReady ? 'OK' : 'NO'} · 纠错=${rh.refineReady ? 'OK' : 'NO'} · ${rh.latencyMs ?? '?'}ms${channelNote}）`
+              if (isDshDstn && hasDshMcpChannel() && (!matchedDshSvc || !matchedDshSvc.online)) {
+                void refreshDshMcpServices({ silent: true })
+              }
+            } else if (isDshDstn && !draftDiffersFromSaved && isSupplierOfflineErr(rh.error)) {
+              d.remoteAsrProbeResult = '未连通：远端供给方当前离线（请先在服务端启动语音服务与 DeepShare 桥后再试）'
+              if (hasDshMcpChannel() && matchedDshSvc?.online) {
+                void refreshDshMcpServices({ silent: true })
+              }
             } else if (isDshDstn && deepshareRpc && matchedDshSvc) {
               const raw = await deepshareRpc('mcp/call', {
                 supplyId: matchedDshSvc.supplyId,
@@ -9260,10 +9431,10 @@ export function mountWorkbench(element, options = {}) {
               if (h?.ok) {
                 const tail = !matchedDshSvc.integrationId
                   ? ' · 请先点击上方「一键接入」建立小助理后台专用通道'
-                  : (rh.transport !== 'dsh_host_mcp'
-                    ? ' · 请点击下方「保存」以启用后台专用通道'
+                  : (draftDiffersFromSaved || rh.transport !== 'dsh_host_mcp'
+                    ? ' · 请点击下方「保存」以启用所选后台专用通道'
                     : ` · 后端直调未就绪（${rh.error || rh.reason || '请升级 DeepShare 插件'}）`)
-                d.remoteAsrProbeResult = `H20 远端在线（显存 ${h.gpuMemUsedGb ?? '?'}/${h.gpuMemTotalGb ?? 96} GB · 快轨=${h.fastReady ? 'OK' : 'NO'} · 慢轨=${h.slowReady ? 'OK' : 'NO'} · 纠错=${h.refineReady ? 'OK' : 'NO'}）${tail}`
+                d.remoteAsrProbeResult = `远端服务在线（显存 ${h.gpuMemUsedGb ?? '?'}/${h.gpuMemTotalGb ?? '?'} GB · 快轨=${h.fastReady ? 'OK' : 'NO'} · 慢轨=${h.slowReady ? 'OK' : 'NO'} · 纠错=${h.refineReady ? 'OK' : 'NO'}）${tail}`
               } else {
                 d.remoteAsrProbeResult = `未连通（${rh.error || rh.reason || 'unreachable'}）`
               }
@@ -9271,13 +9442,15 @@ export function mountWorkbench(element, options = {}) {
               d.remoteAsrProbeResult = `未连通（${rh.error || rh.reason || 'unreachable'}）`
             }
           } catch (err) {
-            d.remoteAsrProbeResult = `探测失败：${err?.message ?? err}`
+            const msg = String(err?.message ?? err)
+            d.remoteAsrProbeResult = /没有在线连接|供给方.*离线|supplier.*offline|not\s+online/iu.test(msg)
+              ? '未连通：远端供给方当前离线（请先在服务端启动语音服务与 DeepShare 桥后再试）'
+              : `探测失败：${msg}`
           } finally {
             d.remoteAsrProbing = false
             probeBtnEl.disabled = false
-            probeBtnEl.textContent = '测试 H20 连接'
-            probeResultEl.textContent = d.remoteAsrProbeResult || ''
-            probeResultEl.hidden = !d.remoteAsrProbeResult
+            probeBtnEl.textContent = '测试远端连接'
+            syncProbeResultUi()
             void loadState({ silent: true }).then(() => syncSettingsRemoteAsrAlert()).catch(() => {})
           }
         },
@@ -9334,9 +9507,19 @@ export function mountWorkbench(element, options = {}) {
             }),
           ) : null,
           d.remoteAsrEnabled ? el('div', { class: 'wb-settings-divider' }) : null,
+          d.remoteAsrEnabled ? el('label', { class: 'wb-field' },
+            el('span', { class: 'wb-field-label', text: '远端服务显示名称（可选，如「我的 GPU 语音服务」）' }),
+            el('input', {
+              class: 'wb-input',
+              value: d.remoteAsrDisplayName,
+              placeholder: '远端语音服务',
+              dataset: { focusKey: 'set-remote-display-name' },
+              onInput: (e) => { d.remoteAsrDisplayName = e.target.value },
+            }),
+          ) : null,
           d.remoteAsrEnabled ? el('div', { class: 'wb-form-row-2' },
             el('label', { class: 'wb-field' },
-              el('span', { class: 'wb-field-label', text: 'H20 连接方式' }),
+              el('span', { class: 'wb-field-label', text: '远端连接方式' }),
               el('select', {
                 class: 'wb-select',
                 dataset: { remoteAsrTransportSelect: 'true', focusKey: 'set-remote-transport' },
@@ -9370,11 +9553,11 @@ export function mountWorkbench(element, options = {}) {
             ),
           ) : null,
           d.remoteAsrEnabled && (isDshDstn || isStandaloneDstn) ? el('label', { class: 'wb-field' },
-            el('span', { class: 'wb-field-label', text: '目标服务 ID（默认 h20-ear-asr）' }),
+            el('span', { class: 'wb-field-label', text: '目标 MCP 服务 ID' }),
             el('input', {
               class: 'wb-input',
               value: d.remoteAsrDstnServiceId,
-              placeholder: 'h20-ear-asr',
+              placeholder: '例如 ear-asr',
               dataset: { focusKey: 'set-dstn-service-id' },
               onInput: (e) => {
                 const nextId = e.target.value
@@ -9412,7 +9595,7 @@ export function mountWorkbench(element, options = {}) {
           // 模式 C：直连隧道（仅在手动切换时展示）
           d.remoteAsrEnabled && isDirectHttp ? el('div', { class: 'wb-field', dataset: { remoteAsrDirectPanel: 'true' } },
             el('label', { class: 'wb-field' },
-              el('span', { class: 'wb-field-label', text: 'H20 隧道网关地址' }),
+              el('span', { class: 'wb-field-label', text: '远端语音隧道网关地址' }),
               el('input', {
                 class: 'wb-input',
                 value: d.remoteAsrBaseUrl,
@@ -9518,7 +9701,7 @@ export function mountWorkbench(element, options = {}) {
                 ),
               ),
               el('label', { class: 'wb-field' },
-                el('span', { class: 'wb-field-label', text: '兑换 H20 私有 MCP 配对码' }),
+                el('span', { class: 'wb-field-label', text: '兑换远端私有 MCP 配对码' }),
                 el('div', { class: 'wb-action-row' },
                   el('input', {
                     class: 'wb-input',
@@ -9547,15 +9730,147 @@ export function mountWorkbench(element, options = {}) {
             ),
             d.remoteAsrDstnNotice ? el('p', { class: 'wb-hint', text: d.remoteAsrDstnNotice }) : null,
           ) : null,
+          d.speechMeshEnabled ? el('div', { class: 'wb-settings-divider' }) : null,
+          d.speechMeshEnabled ? el('div', { class: 'wb-field', dataset: { speechMeshAdvancedPanel: 'true' } },
+            el('span', { class: 'wb-field-label', text: '算力网批处理节点执行器（高级）' }),
+            el('div', { class: 'wb-form-row-2' },
+              el('label', { class: 'wb-field' },
+                el('span', { class: 'wb-field-label', text: '节点执行模式' }),
+                el('select', {
+                  class: 'wb-select',
+                  dataset: { speechMeshWorkerMode: 'true', focusKey: 'set-mesh-worker-mode' },
+                  onChange: (e) => { d.speechMeshWorkerMode = e.target.value },
+                },
+                  el('option', { value: 'auto', selected: d.speechMeshWorkerMode === 'auto', text: '自动探测（本地服务 / Python ASR）' }),
+                  el('option', { value: 'loopback_service', selected: d.speechMeshWorkerMode === 'loopback_service', text: '节点本地语音服务（127.0.0.1 HTTP）' }),
+                  el('option', { value: 'openai_asr_api', selected: d.speechMeshWorkerMode === 'openai_asr_api', text: 'OpenAI 兼容 ASR API' }),
+                  el('option', { value: 'local_python_asr', selected: d.speechMeshWorkerMode === 'local_python_asr', text: '节点本地 Python ASR（faster-whisper）' }),
+                  el('option', { value: 'custom_command', selected: d.speechMeshWorkerMode === 'custom_command', text: '自定义节点命令模板' }),
+                ),
+              ),
+              el('label', { class: 'wb-field' },
+                el('span', { class: 'wb-field-label', text: '最低可用显存（MB，0 表示不限）' }),
+                el('input', {
+                  class: 'wb-input',
+                  type: 'number',
+                  min: '0',
+                  max: '196608',
+                  value: String(d.speechMeshMinGpuMemMb),
+                  dataset: { focusKey: 'set-mesh-min-gpu' },
+                  onInput: (e) => { d.speechMeshMinGpuMemMb = Math.max(0, Number(e.target.value) || 0) },
+                }),
+              ),
+            ),
+            el('div', { class: 'wb-form-row-2' },
+              el('label', { class: 'wb-field' },
+                el('span', { class: 'wb-field-label', text: '节点本地语音接口（可选）' }),
+                el('input', {
+                  class: 'wb-input',
+                  value: d.speechMeshWorkerEndpointUrl,
+                  placeholder: '默认 http://127.0.0.1:8100',
+                  dataset: { focusKey: 'set-mesh-endpoint' },
+                  onInput: (e) => { d.speechMeshWorkerEndpointUrl = e.target.value },
+                }),
+              ),
+              el('label', { class: 'wb-field' },
+                el('span', { class: 'wb-field-label', text: '节点本地凭据路径（仅节点侧读取，不跨网）' }),
+                el('input', {
+                  class: 'wb-input',
+                  value: d.speechMeshWorkerEnvFile,
+                  placeholder: '例如 ~/.config/dsh-assistant/ear-worker.env',
+                  dataset: { focusKey: 'set-mesh-env-file' },
+                  onInput: (e) => { d.speechMeshWorkerEnvFile = e.target.value },
+                }),
+              ),
+            ),
+            el('label', { class: 'wb-field' },
+              el('span', { class: 'wb-field-label', text: '自定义节点命令模板（可选，支持 {{manifest}} {{audio}} {{output}}）' }),
+              el('input', {
+                class: 'wb-input',
+                value: d.speechMeshWorkerCommand,
+                placeholder: '留空使用内置通用执行器',
+                dataset: { focusKey: 'set-mesh-custom-cmd' },
+                onInput: (e) => { d.speechMeshWorkerCommand = e.target.value },
+              }),
+            ),
+          ) : null,
         ),
       )
+
+      // 个人算力网批处理路线实时节点池槽位（就地刷新，避免表单重绘回弹）
+      const meshSlotEl = el('div', { dataset: { speechMeshPoolSlot: 'true' } })
+      const fillMeshSlot = () => {
+        const pool = d.speechMeshPool
+        const hostSupported = Boolean(pool?.hostSupported ?? d.speechMeshHostSupported)
+        const nodes = arr(pool?.allNodes)
+        const eligible = arr(pool?.eligibleNodes)
+        const summaryText = d.speechMeshPoolLoading
+          ? '正在探测星河启智个人算力网节点池…'
+          : !hostSupported && d.speechMeshPoolLoaded
+            ? '当前宿主环境未提供个人算力网服务（sciverseDispatch）；在星河启智客户端中可用。'
+            : d.speechMeshPoolError
+              ? `算力网探测异常：${d.speechMeshPoolError}`
+              : eligible.length
+                ? `已就绪 · 匹配 ${eligible.length} 个在线节点（最优：${eligible[0].name}${eligible[0].freeGpuMemoryMb ? ` · 空闲显存 ${Math.round(eligible[0].freeGpuMemoryMb / 1024)}GB` : ''}）`
+                : pool
+                  ? `在线节点 ${pool.onlineNodes ?? 0} 个，暂无满足当前 GPU/显存约束的节点`
+                  : '点击「刷新算力池」查看可用节点'
+
+        const nodeSelect = nodes.length
+          ? el('label', { class: 'wb-field' },
+            el('span', { class: 'wb-field-label', text: '优先调度节点（可选）' }),
+            el('select', {
+              class: 'wb-select',
+              dataset: { speechMeshPreferredMachine: 'true', focusKey: 'set-mesh-preferred-node' },
+              onChange: (e) => { d.speechMeshPreferredMachineId = e.target.value },
+            },
+              el('option', { value: '', selected: !d.speechMeshPreferredMachineId, text: '自动按硬件与显存余量择优' }),
+              ...nodes.map((n) => el('option', {
+                value: String(n.id),
+                selected: String(d.speechMeshPreferredMachineId) === String(n.id),
+                text: `${n.name} (${n.online ? '在线' : '离线'}${n.resourceSummary ? ` · ${n.resourceSummary}` : ''})`,
+              })),
+            ),
+          )
+          : null
+
+        const matchedRemoteForMeshHint = d.remoteAsrEnabled && d.remoteAsrTransport === 'dsh_host_mcp'
+          ? findMatchedDshService(d.remoteAsrDshServices, d.remoteAsrDstnServiceId, d.remoteAsrDstnSupplyId, d.remoteAsrDstnIntegrationId)
+          : null
+        const showMeshChannelNote = Boolean(eligible.length && matchedRemoteForMeshHint && !matchedRemoteForMeshHint.online)
+
+        meshSlotEl.replaceChildren(
+          el('div', { class: 'wb-field', dataset: { speechMeshPoolSummary: 'true' } },
+            el('div', { class: 'wb-hint-row' },
+              el('span', { class: 'wb-hint', text: summaryText }),
+              el('button', {
+                class: 'wb-btn is-subtle is-sm',
+                type: 'button',
+                disabled: Boolean(d.speechMeshPoolLoading),
+                dataset: { speechMeshRefreshPoolBtn: 'true' },
+                text: d.speechMeshPoolLoading ? '探测中…' : '刷新算力池',
+                onClick: () => void refreshMeshSpeechPool({ force: true }),
+              }),
+            ),
+            showMeshChannelNote
+              ? el('p', {
+                class: 'wb-hint',
+                text: '说明：此处仅检测星河启智算力节点在线与显存余量，与上方「常驻远端语音服务」通道独立；节点上未启动语音服务时，批处理也会失败。',
+              })
+              : null,
+            nodeSelect,
+          ),
+        )
+      }
+      renderSettingsMeshSlotFn = fillMeshSlot
+      if (d.speechMeshEnabled) fillMeshSlot()
 
       const speechAsrGroup = el('div', {
         class: 'wb-form-group',
         dataset: { settingsSection: 'speech-asr', remoteAsrSettings: 'true' },
       },
-        el('div', { class: 'wb-settings-section-title', text: '② 语音识别' }),
-        toggleRow('H20 远端语音中枢', d.remoteAsrEnabled, (v) => {
+        el('div', { class: 'wb-settings-section-title', text: '② 听觉处理路线（语音识别与精修）' }),
+        toggleRow('常驻远端语音服务（可选）', d.remoteAsrEnabled, (v) => {
           d.remoteAsrEnabled = v
           renderModal()
           if (v && d.remoteAsrTransport === 'dsh_host_mcp' && hasDshMcpChannel() && !d.remoteAsrDshLoaded && !d.remoteAsrDshLoading) {
@@ -9563,25 +9878,25 @@ export function mountWorkbench(element, options = {}) {
           }
         }, {
           icon: ICONS.mic,
-          title: '提供实时转写、会后慢轨精修与声纹说话人分离',
+          title: '连接你的远端语音服务（DeepShare MCP / HTTP），提供低延迟实时流、会后慢轨精修与声纹提取',
           focusKey: 'set-remote-asr-enabled',
         }),
         d.remoteAsrEnabled ? el('div', { class: 'wb-settings-subrows' },
           remoteAsrAlertSlotEl,
           el('label', { class: 'wb-field' },
-            el('span', { class: 'wb-field-label', text: '识别策略' }),
+            el('span', { class: 'wb-field-label', text: '实时与离线策略' }),
             el('select', {
               class: 'wb-select',
               dataset: { focusKey: 'set-remote-mode' },
               onChange: (e) => { d.remoteAsrMode = e.target.value },
             },
-              el('option', { value: 'auto', selected: d.remoteAsrMode === 'auto', text: '自动（H20 优先 · 断网回落本机 MLX）' }),
-              el('option', { value: 'remote_h20', selected: d.remoteAsrMode === 'remote_h20', text: '仅 H20 远端' }),
-              el('option', { value: 'local_mlx', selected: d.remoteAsrMode === 'local_mlx', text: '仅本机 MLX' }),
+              el('option', { value: 'auto', selected: d.remoteAsrMode === 'auto', text: '自动（远端优先 · 断网回落本机 MLX）' }),
+              el('option', { value: 'remote_h20', selected: d.remoteAsrMode === 'remote_h20' || d.remoteAsrMode === 'remote_service', text: '仅常驻远端服务' }),
+              el('option', { value: 'local_mlx', selected: d.remoteAsrMode === 'local_mlx' || d.remoteAsrMode === 'local_edge', text: '仅本机端侧 MLX' }),
             ),
           ),
-          toggleRow('会后自动精修与声纹归并', d.remoteAsrSlowRefineEnabled, (v) => { d.remoteAsrSlowRefineEnabled = v }, {
-            title: '录音结束后自动使用 H20 慢轨精修与说话人聚类',
+          toggleRow('会后自动慢轨精修与声纹归并', d.remoteAsrSlowRefineEnabled, (v) => { d.remoteAsrSlowRefineEnabled = v }, {
+            title: '录音结束后自动使用高精度离线精修与说话人聚类',
             focusKey: 'set-remote-slow-refine',
           }),
           isDshDstn ? dshSlotEl : el('p', {
@@ -9595,8 +9910,35 @@ export function mountWorkbench(element, options = {}) {
           el('div', { class: 'wb-action-row' }, probeBtnEl, probeResultEl),
         ) : null,
         el('div', { class: 'wb-settings-divider' }),
+        el('div', { dataset: { speechMeshSettings: 'true' } },
+          toggleRow('个人算力网批处理路线（星河启智）', d.speechMeshEnabled, (v) => {
+            d.speechMeshEnabled = v
+            renderModal()
+            if (v && !d.speechMeshPoolLoaded && !d.speechMeshPoolLoading) {
+              void refreshMeshSpeechPool({ force: true })
+            }
+          }, {
+            title: '复用星河启智个人算力网，将历史批量精修、长录音分窗与声纹迁移按需派发至任意在线 GPU 节点',
+            focusKey: 'set-speech-mesh-enabled',
+          }),
+          d.speechMeshEnabled ? el('div', { class: 'wb-settings-subrows' },
+            meshSlotEl,
+            toggleRow('历史批量精修优先走算力网并行分片', d.speechMeshPreferBatch, (v) => { d.speechMeshPreferBatch = v }, {
+              title: '批量回刷历史录音时自动打包并行派发，释放常驻实时流通道',
+              focusKey: 'set-speech-mesh-prefer-batch',
+            }),
+            toggleRow('声纹库批量迁移优先走算力网', d.speechMeshPreferVoiceprint, (v) => { d.speechMeshPreferVoiceprint = v }, {
+              title: '迁移存量声纹档案时优先通过算力网 GPU 节点提取向量',
+              focusKey: 'set-speech-mesh-prefer-vp',
+            }),
+            toggleRow('仅调度带 GPU 的算力节点', d.speechMeshRequireGpu, (v) => { d.speechMeshRequireGpu = v }, {
+              focusKey: 'set-speech-mesh-require-gpu',
+            }),
+          ) : null,
+        ),
+        el('div', { class: 'wb-settings-divider' }),
         el('label', { class: 'wb-field' },
-          el('span', { class: 'wb-field-label', text: '本地 MLX 兜底模型' }),
+          el('span', { class: 'wb-field-label', text: '本机端侧 MLX 兜底模型' }),
           el('select', {
             class: 'wb-select',
             dataset: { focusKey: 'set-local-asr-model' },
@@ -9682,6 +10024,7 @@ export function mountWorkbench(element, options = {}) {
             },
             remoteAsr: {
               enabled: d.remoteAsrEnabled,
+              ...(d.remoteAsrDisplayName.trim() ? { displayName: d.remoteAsrDisplayName.trim() } : {}),
               mode: d.remoteAsrMode || 'auto',
               transport: d.remoteAsrTransport || (hasDshMcpChannel() ? 'dsh_host_mcp' : 'direct_http'),
               baseUrl: d.remoteAsrBaseUrl.trim() || 'http://127.0.0.1:18100',
@@ -9692,6 +10035,23 @@ export function mountWorkbench(element, options = {}) {
               dstnServiceId: d.remoteAsrDstnServiceId.trim() || 'h20-ear-asr',
               fastTimeoutMs: Math.max(300, Number(d.remoteAsrFastTimeoutMs) || 1500),
               slowRefineEnabled: d.remoteAsrSlowRefineEnabled,
+            },
+            speech: {
+              ...(d.remoteAsrDisplayName.trim() ? { remoteServiceLabel: d.remoteAsrDisplayName.trim() } : {}),
+              computeMesh: {
+                enabled: d.speechMeshEnabled,
+                preferForBatchRefine: d.speechMeshPreferBatch,
+                preferForVoiceprintMigration: d.speechMeshPreferVoiceprint,
+                workerMode: d.speechMeshWorkerMode || 'auto',
+                workerEndpointUrl: d.speechMeshWorkerEndpointUrl.trim(),
+                workerEnvFile: d.speechMeshWorkerEnvFile.trim(),
+                workerCommand: d.speechMeshWorkerCommand.trim(),
+                requirements: {
+                  requireGpu: d.speechMeshRequireGpu,
+                  minGpuMemoryMb: Math.max(0, Number(d.speechMeshMinGpuMemMb) || 0),
+                  ...(d.speechMeshPreferredMachineId.trim() ? { preferredMachineId: d.speechMeshPreferredMachineId.trim() } : {}),
+                },
+              },
             },
             asrIdleUnloadSeconds: Math.max(30, Number(d.asrIdleUnloadSeconds) || 180),
           },

@@ -98,6 +98,8 @@ export function mountWorkbench(ctx, logger = console, options = {}) {
           store,
           remoteSecretPath: remoteAsrSecretPath,
           remoteIgnoreEnv: options.filePath ? true : false,
+          ...(options.dispatchClient ? { dispatchClient: options.dispatchClient } : {}),
+          ...(options.meshWorkerScriptPath ? { meshWorkerScriptPath: options.meshWorkerScriptPath } : {}),
           logger,
         })
         const defaultA1ConfigPath = options.defaultA1ConfigPath !== undefined

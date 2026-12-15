@@ -1111,7 +1111,7 @@ function unwrapHostToolOutput(raw) {
 const DEEPSHARE_TARGET_CACHE_TTL_MS = 30_000
 const DEEPSHARE_STATUS_POLL_TTL_MS = 5_000
 const DEEPSHARE_HEADLESS_CLIENT_ID = 'dsh-assistant'
-const DEEPSHARE_STALE_INTEGRATION_RE = /找不到.*接入|未找到.*接入|接入.*不存在|接入.*无效|integration.*not found|unknown integration|不属于|配置已更新|重新连接/iu
+const DEEPSHARE_STALE_INTEGRATION_RE = /找不到.*接入|未找到.*接入|接入.*不存在|接入.*无效|integration.*not found|unknown integration|不属于|配置已更新|重新连接|供给方.*没有在线连接|供给方.*离线|supplier.*offline|not\s+online/iu
 
 function normalizeDeepshareServiceItem(raw) {
   if (!raw || typeof raw !== 'object') return null
@@ -1159,15 +1159,29 @@ function matchDeepshareService(rawList, {
   const wantSupplyId = String(supplyId ?? '').trim()
   const wantServiceId = String(serviceId ?? DEFAULT_DSTN_SERVICE_ID).trim() || DEFAULT_DSTN_SERVICE_ID
 
+  const isOnlineCandidate = (s) => Boolean(s && s.online && !s.unavailable)
   const matchIn = (pool) => {
     if (!pool.length) return null
+    const onlinePool = pool.filter(isOnlineCandidate)
     if (wantIntegrationId) {
       const exactInt = pool.find((s) => s.integrationId === wantIntegrationId)
-      if (exactInt) return exactInt
+      if (exactInt) {
+        if (isOnlineCandidate(exactInt)) return exactInt
+        if (wantServiceId) {
+          const onlineSameService = pickBestDeepshareCandidate(onlinePool.filter((s) => s.serviceId === wantServiceId))
+          if (onlineSameService) return onlineSameService
+        }
+        return exactInt
+      }
     }
     if (wantSupplyId && wantServiceId) {
       const exactPair = pickBestDeepshareCandidate(pool.filter((s) => s.supplyId === wantSupplyId && s.serviceId === wantServiceId))
-      if (exactPair) return exactPair
+      if (exactPair) {
+        if (isOnlineCandidate(exactPair)) return exactPair
+        const onlineSameService = pickBestDeepshareCandidate(onlinePool.filter((s) => s.serviceId === wantServiceId))
+        if (onlineSameService) return onlineSameService
+        return exactPair
+      }
     }
     if (wantServiceId) {
       const byService = pickBestDeepshareCandidate(pool.filter((s) => s.serviceId === wantServiceId))

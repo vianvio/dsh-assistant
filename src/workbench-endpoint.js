@@ -133,8 +133,24 @@ export function createWorkbenchHandler(getCore, { archiveDir, logger = console }
         return json(res, 202, await core.syncRecordings({ ...qOpts, ...(rawOpts && typeof rawOpts === 'object' ? rawOpts : {}) }))
       }
       if (method === 'GET' && route === '/audio/sources') return json(res, 200, core.audioStatus())
+      if (method === 'GET' && route === '/audio/speech/routes') {
+        return json(res, 200, core.speechRoutesStatus())
+      }
+      if (method === 'GET' && route === '/audio/speech/mesh/pool') {
+        return json(res, 200, await core.speechMeshPoolStatus({
+          force: url.searchParams.get('force') === '1',
+          includeOffline: url.searchParams.get('includeOffline') !== '0',
+        }))
+      }
+      if (method === 'POST' && route === '/audio/speech/health') {
+        const opts = req.headers['content-type'] ? await body().catch(() => ({})) : {}
+        return json(res, 200, await core.probeSpeechHealth(opts))
+      }
       if (method === 'GET' && route === '/audio/asr/health') {
-        return json(res, 200, await core.asrHealth({ force: url.searchParams.get('force') !== '0' }))
+        return json(res, 200, await core.asrHealth({
+          force: url.searchParams.get('force') !== '0',
+          providerId: url.searchParams.get('providerId') || '',
+        }))
       }
       if (route === '/audio/mcp') {
         const bodyText = method === 'POST' ? (await rawBody(16 * 1024 * 1024)).toString('utf8') : ''
@@ -188,7 +204,8 @@ export function createWorkbenchHandler(getCore, { archiveDir, logger = console }
       }
       if (method === 'POST' && route === '/audio/refine/batch') {
         const opts = req.headers['content-type'] ? await body().catch(() => ({})) : {}
-        return json(res, 202, core.batchRefineRecordings(opts))
+        const result = await core.batchRefineRecordings(opts)
+        return json(res, opts?.parallelMesh ? 200 : 202, result)
       }
       if (method === 'POST' && route === '/audio/mute') return json(res, 200, await core.setAudioMuted(await body().catch(() => ({}))))
       if (method === 'GET' && route === '/audio/live-context') {

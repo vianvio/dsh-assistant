@@ -1445,8 +1445,8 @@ test('Phase 3 E2E: ERes2NetV2 profile migration, legacy fragment cleanup, HTTP r
       assert.ok(sourcesBtn, '应找到来源与同步入口')
       sourcesBtn.click()
       await new Promise((r) => setTimeout(r, 200))
-      assert.equal(renderedText().includes('H20 快慢双轨已接入'), true, '来源页应显示 H20 快慢双轨状态徽标')
-      assert.equal(renderedText().includes('H20 精修 v'), true, '录音行应显示 H20 精修版本徽标')
+      assert.equal(renderedText().includes('远端语音服务已接入'), true, '来源页应显示远端语音服务已接入状态徽标')
+      assert.equal(renderedText().includes('慢轨精修 v'), true, '录音行应显示慢轨精修版本徽标')
       assert.equal(renderedText().includes('ERes2NetV2 192d'), true, '声纹档案应显示 ERes2NetV2 192d 引擎标识')
 
       const settingsBtn = container.walk((n) => n.tagName === 'BUTTON' && n.textContent === '听觉设置')[0]

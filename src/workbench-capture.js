@@ -1317,7 +1317,14 @@ export function createCapture({
     refineArchivedRecording: (taskUuid, opts) => audioHub.refineArchivedRecording(taskUuid, opts),
     enqueueRecordingRefine: (taskUuid, opts) => audioHub.enqueueRecordingRefine(taskUuid, opts),
     enqueueBatchRefineRecent: (opts) => audioHub.enqueueBatchRefineRecent(opts),
+    runBatchRefineRecentParallel: (opts) => audioHub.runBatchRefineRecentParallel(opts),
     asrHealth: async (opts) => (typeof localAsr?.probeRemoteHealth === 'function' ? localAsr.probeRemoteHealth(opts) : { ok: false, reason: 'local_asr_only' }),
+    probeSpeechHealth: async (opts) => (typeof localAsr?.probeSpeechHealth === 'function' ? localAsr.probeSpeechHealth(opts) : { ok: false, providers: {} }),
+    speechStatus: () => localAsr?.speechStatus?.() ?? null,
+    meshPoolStatus: (opts) => (typeof localAsr?.meshPoolStatus === 'function'
+      ? localAsr.meshPoolStatus(opts)
+      : Promise.resolve({ hostSupported: false, ok: false, reason: 'unsupported', eligibleNodes: [], allNodes: [] })),
+    registerSpeechProvider: (spec) => localAsr?.registerSpeechProvider?.(spec),
     asrWorkerStatus: () => localAsr?.workerStatus?.() ?? null,
     resetRemoteAsrCircuit: () => localAsr?.resetRemoteCircuit?.(),
     listAudioMcpTools: (opts) => (typeof localAsr?.listMcpTools === 'function' ? localAsr.listMcpTools(opts) : Promise.reject(new Error('远端 MCP 工具不可用'))),
@@ -1333,8 +1340,13 @@ export function createCapture({
     extractVoiceprintRemote: (opts) => (typeof localAsr?.extractVoiceprint === 'function' ? localAsr.extractVoiceprint(opts) : Promise.reject(new Error('远端声纹提取不可用'))),
     migrateVoiceprintsToRemote: (opts = {}) => audioHub.voiceprints.migrateProfilesToEngine({
       extractEmbedding: (inOpts) => {
-        if (typeof localAsr?.extractVoiceprint !== 'function') throw new Error('远端 H20 声纹提取未配置')
-        return localAsr.extractVoiceprint(inOpts)
+        if (typeof localAsr?.extractVoiceprint !== 'function') throw new Error('声纹提取执行路线未配置')
+        return localAsr.extractVoiceprint({
+          ...inOpts,
+          ...(opts.providerId ? { providerId: opts.providerId } : {}),
+          ...(opts.route ? { route: opts.route } : {}),
+          preferBatch: true,
+        })
       },
       ...opts,
     }),

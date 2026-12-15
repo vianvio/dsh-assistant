@@ -37,7 +37,8 @@ export const DEFAULT_REMOTE_ASR_HEALTH_PROBE_MS = 30_000
 export const DEFAULT_REMOTE_ASR_SLOW_TIMEOUT_MS = 600_000
 export const DEFAULT_REMOTE_ASR_SLOW_POLL_MS = 1500
 export const DEFAULT_REMOTE_ASR_SECRET_PATH = join(homedir(), '.config', 'dsh-assistant', 'ear-remote.json')
-export const H20_EMBEDDING_ENGINE = '3dspeaker-eres2netv2-zh-192'
+export const DEFAULT_SPEECH_EMBEDDING_ENGINE = '3dspeaker-eres2netv2-zh-192'
+export const H20_EMBEDDING_ENGINE = DEFAULT_SPEECH_EMBEDDING_ENGINE
 export const FAST_STREAM_FRAME_BYTES = 6400 // 200ms @ 16kHz mono s16le PCM
 export const DEFAULT_REFINE_WINDOW_SEC = 1080 // 18 分钟窗口（32kbps Opus ≈ 4.3 MB，稳居 32 MB 上传上限与 1 MB MCP 响应上限之内）
 export const DEFAULT_COMPRESS_THRESHOLD_BYTES = 512 * 1024 // >= 512 KiB 的 WAV/大音频经本机 ffmpeg 压为 32kbps Opus 再上传
@@ -616,7 +617,7 @@ function runExecFileAsync(bin, args, { timeoutMs = 120_000, signal = null } = {}
   })
 }
 
-async function probeAudioDurationSec(audioPath, { execImpl = runExecFileAsync, ffprobeBin = 'ffprobe', signal = null, logger = console } = {}) {
+export async function probeAudioDurationSec(audioPath, { execImpl = runExecFileAsync, ffprobeBin = 'ffprobe', signal = null, logger = console } = {}) {
   try {
     const { stdout } = await execImpl(ffprobeBin, [
       '-v', 'error',
@@ -632,7 +633,7 @@ async function probeAudioDurationSec(audioPath, { execImpl = runExecFileAsync, f
   return null
 }
 
-async function transcodeAudioWindowToOpus({
+export async function transcodeAudioWindowToOpus({
   audioPath,
   outPath,
   startSec = null,
@@ -683,7 +684,7 @@ export function toWebSocketStreamUrl(baseUrl) {
   return clean.replace(/^http:/i, 'ws:').replace(/^https:/i, 'wss:') + '/v1/stream'
 }
 
-function guessAudioMime(filename) {
+export function guessAudioMime(filename) {
   const lower = String(filename ?? '').toLowerCase()
   if (lower.endsWith('.wav')) return 'audio/wav'
   if (lower.endsWith('.ogg') || lower.endsWith('.opus')) return 'audio/ogg'
@@ -732,10 +733,20 @@ export function resolveRemoteAsrConfig(settings = {}, { secretPath = '', ignoreE
   const nested = settings?.audioSources?.remoteAsr ?? {}
   const rawMode = String(
     nested.mode
+    ?? settings?.audioSources?.speech?.mode
     ?? settings?.asrBackendMode
     ?? 'auto',
   ).trim().toLowerCase()
-  const mode = ['auto', 'remote_h20', 'local_mlx'].includes(rawMode) ? rawMode : 'auto'
+  const canonicalLegacyMode = rawMode === 'remote_service'
+    ? 'remote_h20'
+    : (rawMode === 'local_edge' ? 'local_mlx' : rawMode)
+  const mode = ['auto', 'remote_h20', 'local_mlx'].includes(canonicalLegacyMode) ? canonicalLegacyMode : 'auto'
+  const displayName = String(
+    nested.displayName
+    ?? nested.label
+    ?? settings?.audioSources?.speech?.remoteServiceLabel
+    ?? '',
+  ).trim() || '远端语音服务'
 
   const envUrl = ignoreEnv ? '' : String(process.env.EAR_BASE_URL ?? '').trim()
   const envMcpUrl = ignoreEnv ? '' : String(process.env.EAR_MCP_URL ?? '').trim()
@@ -825,6 +836,7 @@ export function resolveRemoteAsrConfig(settings = {}, { secretPath = '', ignoreE
 
   return {
     mode,
+    displayName,
     enabled,
     transport,
     resolvedTransport,
@@ -2227,6 +2239,7 @@ export function createRemoteAsrClient({
             : null
     return {
       mode: cfg.mode,
+      displayName: cfg.displayName,
       enabled: cfg.enabled,
       transport: cfg.transport,
       resolvedTransport: cfg.resolvedTransport,

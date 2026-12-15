@@ -145,12 +145,13 @@ export function registerWorkbenchTools(ctx, core) {
     },
     {
       name: 'dsh_assistant_recordings',
-      description: '小助理内置「无感连续双耳 + H20 快慢双轨」正交听觉中枢（耳朵）工具（0 LLM 确定性执行）：物理环境麦由钉钉 A1 蓝牙主耳与 Mac 内置麦互斥仲裁（A1 实时收音时立即释放 Mac 麦克风灭橙点，同时保持 Mac 系统音频 Process Tap `system_only` 独立常驻并行监听视频/网会音频，带外放回声同窗去重与媒体声纹防污染）；支持私有 NVIDIA H20 快慢双轨语音中枢（快轨 Qwen3-ASR-1.7B 真流式 <1s 出字、禁建 pending；慢轨 ClearerVoice + pyannote 4 + FireRedASR2-LLM + ForcedAligner + ERes2NetV2 + Qwen3-14B-FP8 5 步精修以 v2 叠层回填）与断网 1.5s 无感回落本地 MLX 兜底。支持：status（双耳仲裁/各听觉源/H20 与本地 ASR 双轨状态/慢轨队列/现场上下文）、asr_health（主动探测 H20 显存与各模型就绪状态）、recent（刚听到的实时片段+快轨实时草稿+关联事情）、live_context（近 5-10 分钟活跃说话人/关系/关联事项/口头待办）、list（全部多源录音归档及精修状态）、sync（离线同步与跨源去重）、mute / unmute（临时静音/恢复）、transcribe（入队转写）、refine（触发 H20 慢轨 5 步精修：传 taskUuid 精修单条或 sinceDays+limit 批量精修近期录音）、search（毫秒级检索最新精修逐字稿）、voiceprints（查看已建声纹库与待确认聚类）、resolve_voiceprint（指认待确认音频身份并回填历史记录与关系）、migrate_voiceprints（Phase 3：将已确认声纹档案调用 H20 重提 192 维 ERes2NetV2 质心）、cleanup_voiceprint_fragments（Phase 3：预览或清理历史碎片化待确认声纹）。严禁自己写脚本连蓝牙或手动转写，请直接调用本工具。',
+      description: '小助理内置「无感连续双耳 + 多路线听觉引擎」正交听觉中枢（耳朵）工具（0 LLM 确定性执行）：输入侧统一编排钉钉 A1 蓝牙主耳、Mac 内置麦（互斥仲裁）与 Mac 系统音频 Process Tap `system_only`（独立并行监听视频/网会，带外放回声去重与媒体声纹防污染）；计算侧通过通用 SpeechRouter 将实时流、离线转写、高精度慢轨精修与声纹提取按能力槽位路由至多条可插拔执行路线——包括本机端侧 MLX（零配置离线兜底）、常驻远端语音服务（DeepShare MCP / HTTP，适合低延迟实时流与秒级精修）以及星河启智个人算力网批处理路线（Compute Mesh，复用宿主 sciverseDispatch 对任意匹配 GPU 节点并行分片回刷历史录音与声纹迁移），所有外部回流均经本机 0-LLM 防幻觉守门与本机声纹主库裁决。支持：status（双耳仲裁/各听觉源/四槽位路由/算力网与远端状态/慢轨队列/现场上下文）、speech_routes（查看四槽位听觉路线与算力网节点池状态）、asr_health（探测远端语音与各路线就绪态）、recent（刚听到的实时片段+实时草稿+关联事情）、live_context（近 5-10 分钟活跃说话人/关系/关联事项/口头待办）、list（全部多源录音归档及精修状态）、sync（离线同步与跨源去重）、mute / unmute（临时静音/恢复）、transcribe（入队转写）、refine（触发离线精修：传 taskUuid 精修单条或 sinceDays+limit 批量精修，可选 route="remote_service"|"compute_mesh" 与 parallelMesh=true 并行批处理）、search（毫秒级检索最新精修逐字稿）、voiceprints（查看已建声纹库与待确认聚类）、resolve_voiceprint（指认待确认音频身份并回填历史记录与关系）、migrate_voiceprints（重提已确认声纹档案的高维质心，可选 route="compute_mesh"）、cleanup_voiceprint_fragments（预览或清理历史碎片化待确认声纹）。严禁自己写脚本连蓝牙或手动转写，请直接调用本工具。',
       parameters: objectSchema({
         action: {
           type: 'string',
           enum: [
             'status',
+            'speech_routes',
             'asr_health',
             'recent',
             'live_context',
@@ -172,6 +173,8 @@ export function registerWorkbenchTools(ctx, core) {
           ],
         },
         providerId: str,
+        route: str,
+        parallelMesh: { type: 'boolean' },
         sourceId: str,
         sinceMinutes: { type: 'integer' },
         sinceDays: { type: 'integer' },
@@ -210,8 +213,13 @@ export function registerWorkbenchTools(ctx, core) {
             liveContext: core.liveAudioContext({ windowMinutes: args.windowMinutes ?? 10 }),
           }
         }
+        if (args.action === 'speech_routes') {
+          const routes = core.speechRoutesStatus()
+          const meshPool = await core.speechMeshPoolStatus({ force: Boolean(args.force) })
+          return { ...routes, meshPool }
+        }
         if (args.action === 'asr_health') {
-          return core.asrHealth({ force: args.force !== false })
+          return core.asrHealth({ force: args.force !== false, providerId: args.providerId || '' })
         }
         if (args.action === 'recent') {
           return {
@@ -247,7 +255,12 @@ export function registerWorkbenchTools(ctx, core) {
         if (args.action === 'transcribe') return core.transcribeRecording(args.taskUuid, { force: Boolean(args.force) })
         if (args.action === 'refine') {
           if (args.taskUuid) {
-            return core.refineRecording(args.taskUuid, { force: Boolean(args.force), sync: Boolean(args.sync) })
+            return core.refineRecording(args.taskUuid, {
+              force: Boolean(args.force),
+              sync: Boolean(args.sync),
+              ...(args.route ? { route: args.route } : {}),
+              ...(args.providerId ? { providerId: args.providerId } : {}),
+            })
           }
           return core.batchRefineRecordings({
             sinceDays: args.sinceDays ?? 30,
@@ -257,6 +270,9 @@ export function registerWorkbenchTools(ctx, core) {
             cleanupLegacyFragments: Boolean(args.cleanupLegacyFragments),
             ...(args.minAudioBytes != null ? { minAudioBytes: args.minAudioBytes } : {}),
             ...(args.minEvents != null ? { minEvents: args.minEvents } : {}),
+            ...(args.route ? { route: args.route } : {}),
+            ...(args.providerId ? { providerId: args.providerId } : {}),
+            parallelMesh: Boolean(args.parallelMesh),
           })
         }
         if (args.action === 'search') return core.searchRecordings(args.query ?? '', { limit: args.limit ?? 20 })
@@ -271,7 +287,11 @@ export function registerWorkbenchTools(ctx, core) {
           })
         }
         if (args.action === 'migrate_voiceprints') {
-          return core.migrateVoiceprintsToRemote({ force: Boolean(args.force) })
+          return core.migrateVoiceprintsToRemote({
+            force: Boolean(args.force),
+            ...(args.route ? { route: args.route } : {}),
+            ...(args.providerId ? { providerId: args.providerId } : {}),
+          })
         }
         if (args.action === 'cleanup_voiceprint_fragments') {
           return core.cleanupVoiceprintFragments({

@@ -23,6 +23,12 @@ import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
 import { createRemoteAsrClient } from './workbench-remote-asr.js'
+import { createComputeMeshSpeechClient } from './workbench-speech-mesh.js'
+import {
+  createSpeechRouter,
+  defineSpeechProvider,
+  resolveSpeechRoutingConfig,
+} from './workbench-speech-router.js'
 
 export const DEFAULT_LOCAL_ASR_MODEL = 'mlx-community/Fun-ASR-Nano-2512'
 export const DEFAULT_LOCAL_ASR_HF_ENDPOINT = 'https://hf-mirror.com'
@@ -276,6 +282,9 @@ export function createLocalAsrRunner({
   remoteClient = null,
   remoteSecretPath = '',
   remoteIgnoreEnv = null,
+  meshClient = null,
+  dispatchClient = null,
+  meshWorkerScriptPath = undefined,
   fetchImpl = undefined,
   webSocketImpl = undefined,
   now = () => Date.now(),
@@ -298,6 +307,18 @@ export function createLocalAsrRunner({
     ...(webSocketImpl ? { webSocketImpl } : {}),
     logger,
     now,
+  })
+  const mesh = meshClient ?? createComputeMeshSpeechClient({
+    ctx,
+    dispatchClient,
+    store,
+    ...(meshWorkerScriptPath ? { workerScriptPath: meshWorkerScriptPath } : {}),
+    logger,
+    now,
+  })
+  const speechRouter = createSpeechRouter({
+    getConfig: () => resolveSpeechRoutingConfig(store?.settings?.() ?? {}),
+    logger,
   })
 
   let lockTail = Promise.resolve()
@@ -358,11 +379,11 @@ export function createLocalAsrRunner({
   }
 
   function isRemoteConfigured() {
-    return Boolean(remote?.isConfigured?.())
+    return Boolean(remote?.isConfigured?.() || mesh?.isConfigured?.())
   }
 
   function isRemoteSlowRefineAvailable() {
-    return Boolean(remote?.shouldTrySlowTrack?.())
+    return Boolean(speechRouter.hasCapability('deep_refine'))
   }
 
   function isAvailable() {
@@ -1208,13 +1229,17 @@ export function createLocalAsrRunner({
     timeoutMs: reqTimeoutMs = null,
     pollIntervalMs = null,
     onProgress = null,
+    providerId = '',
+    route = '',
+    preferRoute = '',
+    preferBatch = false,
   } = {}) {
     if (!audioPath && !audioBuffer) throw new Error('refine 需要 audioPath 或 audioBuffer')
     const memCtx = useMemoryContext && store
       ? buildMemoryAsrContext(store, { maxHotwords: 128, maxDomainEntities: 200 })
       : { hotwords: [], domainEntities: [], context: '', asciiCanonical: new Map(), counts: { hotwords: 0, domainEntities: 0 } }
 
-    const res = await remote.refineAudio({
+    const res = await speechRouter.refine({
       audioPath,
       audioBuffer,
       filename,
@@ -1232,8 +1257,13 @@ export function createLocalAsrRunner({
       timeoutMs: reqTimeoutMs,
       pollIntervalMs,
       onProgress,
+      providerId,
+      preferRoute: preferRoute || route,
+      preferBatch: Boolean(preferBatch),
     })
 
+    const isMeshRoute = res?.providerKind === 'compute_mesh' || res?.routeKind === 'compute_mesh'
+    const ingestTier = isMeshRoute ? 'slow_refined_mesh' : 'slow_refined_h20'
     const segments = (res.segments ?? []).map((seg, idx) => {
       const norm = applyEntityLexiconHints(seg.refinedText || seg.rawText, memCtx)
       return {
@@ -1242,14 +1272,16 @@ export function createLocalAsrRunner({
         text: norm.text,
         refinedText: norm.text,
         rawText: seg.rawText,
-        ingestTier: 'slow_refined_h20',
+        ingestTier,
       }
     })
 
     return {
       ...res,
-      backend: 'remote_h20',
-      engine: 'h20-slow-track',
+      backend: isMeshRoute ? 'compute_mesh' : 'remote_h20',
+      engine: isMeshRoute ? 'compute-mesh-refine' : 'h20-slow-track',
+      routeKind: res?.routeKind || res?.providerKind || (isMeshRoute ? 'compute_mesh' : 'remote_service'),
+      providerId: res?.providerId || (isMeshRoute ? 'compute_mesh' : 'remote_service'),
       segments,
       hotwordsCount: memCtx.hotwords.length,
       domainEntitiesCount: memCtx.domainEntities.length,
@@ -1257,10 +1289,140 @@ export function createLocalAsrRunner({
     }
   }
 
-  /** 调用 H20 `POST /v1/voiceprint/embed` 提取 192 维 3D-Speaker ERes2NetV2 声纹向量。 */
-  async function extractVoiceprint(opts = {}) {
-    return remote.extractVoiceprint(opts)
+  /** 多条录音批量精修（优先走支持并行分片的算力网路线，否则平滑回落逐条精修）。 */
+  async function refineBatch(items = [], {
+    useMemoryContext = true,
+    language = 'zh',
+    asrMode = null,
+    signal = null,
+    timeoutMs: reqTimeoutMs = null,
+    providerId = '',
+    route = '',
+    preferRoute = '',
+    onItemCompleted = null,
+  } = {}) {
+    const list = Array.isArray(items) ? items : []
+    if (!list.length) return { ok: true, mode: 'empty', results: [] }
+    const memCtx = useMemoryContext && store
+      ? buildMemoryAsrContext(store, { maxHotwords: 128, maxDomainEntities: 200 })
+      : { hotwords: [], domainEntities: [], context: '', asciiCanonical: new Map(), counts: { hotwords: 0, domainEntities: 0 } }
+
+    const batchRes = await speechRouter.refineBatch(list.map((item) => ({
+      ...item,
+      language: item.language || language,
+      hotwords: item.hotwords ?? memCtx.hotwords,
+      domainEntities: item.domainEntities ?? memCtx.domainEntities,
+      asrMode: item.asrMode ?? asrMode,
+    })), {
+      language,
+      hotwords: memCtx.hotwords,
+      domainEntities: memCtx.domainEntities,
+      asrMode,
+      signal,
+      timeoutMs: reqTimeoutMs,
+      providerId,
+      preferRoute: preferRoute || route,
+      onItemCompleted: onItemCompleted
+        ? async (entry) => {
+            if (entry?.ok && entry?.result) {
+              const isMesh = entry.result.providerKind === 'compute_mesh' || entry.result.routeKind === 'compute_mesh'
+              const ingestTier = isMesh ? 'slow_refined_mesh' : 'slow_refined_h20'
+              entry.result = {
+                ...entry.result,
+                backend: isMesh ? 'compute_mesh' : 'remote_h20',
+                engine: isMesh ? 'compute-mesh-refine' : 'h20-slow-track',
+                segments: (entry.result.segments ?? []).map((seg, idx) => {
+                  const norm = applyEntityLexiconHints(seg.refinedText || seg.rawText, memCtx)
+                  return { ...seg, index: idx + 1, text: norm.text, refinedText: norm.text, rawText: seg.rawText, ingestTier }
+                }),
+                hotwordsCount: memCtx.hotwords.length,
+                domainEntitiesCount: memCtx.domainEntities.length,
+                memoryCounts: memCtx.counts,
+              }
+            }
+            return onItemCompleted(entry)
+          }
+        : null,
+    })
+
+    const normalizedResults = (batchRes?.results ?? []).map((entry) => {
+      if (!entry?.ok || !entry?.result) return entry
+      if (entry.result.memoryCounts) return entry
+      const isMesh = entry.result.providerKind === 'compute_mesh' || entry.result.routeKind === 'compute_mesh'
+      const ingestTier = isMesh ? 'slow_refined_mesh' : 'slow_refined_h20'
+      return {
+        ...entry,
+        result: {
+          ...entry.result,
+          backend: isMesh ? 'compute_mesh' : 'remote_h20',
+          engine: isMesh ? 'compute-mesh-refine' : 'h20-slow-track',
+          segments: (entry.result.segments ?? []).map((seg, idx) => {
+            const norm = applyEntityLexiconHints(seg.refinedText || seg.rawText, memCtx)
+            return { ...seg, index: idx + 1, text: norm.text, refinedText: norm.text, rawText: seg.rawText, ingestTier }
+          }),
+          hotwordsCount: memCtx.hotwords.length,
+          domainEntitiesCount: memCtx.domainEntities.length,
+          memoryCounts: memCtx.counts,
+        },
+      }
+    })
+
+    return {
+      ...batchRes,
+      results: normalizedResults,
+    }
   }
+
+  /** 经通用听觉路由器提取说话人声纹向量（支持常驻远端服务与个人算力网多路线）。 */
+  async function extractVoiceprint(opts = {}) {
+    return speechRouter.extractVoiceprint(opts)
+  }
+
+  // 注册三条内置通用听觉路线（本机端侧 MLX / 常驻远端语音服务 / 个人算力网批处理）
+  speechRouter.registerProvider(defineSpeechProvider({
+    id: 'local_edge',
+    name: () => '本机端侧 MLX',
+    kind: 'local_edge',
+    capabilities: ['stream_asr', 'batch_transcribe'],
+    latencyClass: 'realtime',
+    description: '本机 Apple Silicon MLX / 本地推理引擎，零外部依赖、断网离线兜底。',
+    isConfigured: () => isLocalAvailable(),
+    isAvailable: () => isLocalAvailable(),
+    status: () => ({
+      available: isLocalAvailable(),
+      running: workerState.running,
+      model: workerState.model ?? (store?.settings?.()?.localAsrModel || DEFAULT_LOCAL_ASR_MODEL),
+      modelLoaded: workerState.modelLoaded,
+      vadLoaded: workerState.vadLoaded,
+      lastError: workerState.lastError,
+    }),
+    probeHealth: async () => ({ ok: isLocalAvailable(), model: workerState.model ?? DEFAULT_LOCAL_ASR_MODEL }),
+    openStream: (inOpts) => openStream(inOpts),
+    transcribe: (inOpts) => transcribe(inOpts),
+  }))
+
+  speechRouter.registerProvider(defineSpeechProvider({
+    id: 'remote_service',
+    name: () => remote?.currentConfig?.()?.displayName || '远端语音服务',
+    kind: 'remote_service',
+    capabilities: ['stream_asr', 'deep_refine', 'voiceprint_embed'],
+    latencyClass: 'interactive',
+    description: '常驻远端语音服务（DeepShare MCP / Streamable HTTP MCP / 直连 HTTP+WS），适合低延迟实时流与会后秒级精修。',
+    isConfigured: () => Boolean(remote?.isConfigured?.()),
+    isAvailable: (cap) => {
+      if (cap === 'stream_asr') return Boolean(remote?.shouldTryFastTrack?.())
+      if (cap === 'deep_refine') return Boolean(remote?.shouldTrySlowTrack?.())
+      return Boolean(remote?.isConfigured?.() && !remote?.isCircuitOpen?.())
+    },
+    status: () => remote.status(),
+    probeHealth: (inOpts) => remote.checkHealth(inOpts),
+    openStream: (inOpts) => remote.openStream(inOpts),
+    refine: (inOpts) => remote.refineAudio(inOpts),
+    extractVoiceprint: (inOpts) => remote.extractVoiceprint(inOpts),
+    stop: async () => { remote.stop() },
+  }))
+
+  speechRouter.registerProvider(mesh.asSpeechProvider())
 
   /** 主动探测 H20 网关健康与显存状态。 */
   async function probeRemoteHealth(opts = {}) {
@@ -1320,33 +1482,39 @@ export function createLocalAsrRunner({
 
   function workerStatus() {
     const rSt = remote.status()
+    const mSt = mesh.status()
+    const sSt = speechRouter.status()
     const localAvail = isLocalAvailable()
     const remoteReady = Boolean(rSt.enabled && rSt.circuit !== 'open')
     const activeBackend = remoteReady
       ? 'remote_h20'
       : (localAvail ? 'local_mlx' : 'unavailable')
     const fallbackActive = Boolean(rSt.enabled && rSt.mode === 'auto' && rSt.circuit === 'open' && localAvail)
+    const remoteLabel = rSt.displayName || '远端语音服务'
     return {
       available: isAvailable(),
       localAvailable: localAvail,
       backendMode: rSt.mode,
       activeBackend,
       fallbackActive,
-      slowRefineEnabled: Boolean(rSt.enabled && rSt.slowRefineEnabled),
-      running: workerState.running || Boolean(remoteReady && rSt.lastHealthOk),
+      slowRefineEnabled: Boolean((rSt.enabled && rSt.slowRefineEnabled) || mSt.enabled),
+      running: workerState.running || Boolean(remoteReady && rSt.lastHealthOk) || Boolean(mSt.enabled && mSt.available),
       model: activeBackend === 'remote_h20'
-        ? 'qwen3-asr-1.7b / fireredasr2-llm (H20)'
+        ? `qwen3-asr-1.7b / fireredasr2-llm (${remoteLabel})`
         : (workerState.model ?? (store?.settings?.()?.localAsrModel || DEFAULT_LOCAL_ASR_MODEL)),
       localModel: workerState.model ?? (store?.settings?.()?.localAsrModel || DEFAULT_LOCAL_ASR_MODEL),
       modelLoaded: workerState.modelLoaded || Boolean(remoteReady && rSt.health?.fastReady),
       vadLoaded: workerState.vadLoaded || Boolean(remoteReady && rSt.health?.fastReady),
       activeStreams: streamMeta.size,
       activeRemoteStreams: rSt.activeRemoteStreams,
-      busy: busyCount > 0,
+      busy: busyCount > 0 || mSt.activeJobs > 0,
       idleUnloadSec: workerState.idleUnloadSec,
       lastActivityAt: workerState.lastActivityAt,
-      lastError: workerState.lastError ?? rSt.lastError,
-      lastErrorCode: workerState.lastError ? null : rSt.lastErrorCode,
+      lastError: workerState.lastError ?? rSt.lastError ?? mSt.lastError,
+      lastErrorCode: workerState.lastError ? null : (rSt.lastErrorCode ?? mSt.lastErrorCode),
+      activeRefineProvider: sSt.activeByCapability?.deep_refine ?? null,
+      speech: sSt,
+      computeMesh: mSt,
       remote: rSt,
     }
   }
@@ -1360,10 +1528,16 @@ export function createLocalAsrRunner({
     buildMemoryAsrContext: (opts) => buildMemoryAsrContext(store, opts),
     transcribe,
     refine,
+    refineBatch,
     extractVoiceprint,
     probeRemoteHealth,
+    probeSpeechHealth: (opts) => speechRouter.probeHealth(opts),
     resetRemoteCircuit,
     remoteStatus: () => remote.status(),
+    speechStatus: () => speechRouter.status(),
+    meshPoolStatus: (opts) => mesh.listPool(opts),
+    registerSpeechProvider: (spec) => speechRouter.registerProvider(spec),
+    speechRouter,
     listMcpTools: (opts) => remote.listMcpTools(opts),
     callMcpTool: (name, args, opts) => remote.callMcpTool(name, args, opts),
     readMcpResource: (uri, opts) => remote.readMcpResource(uri, opts),

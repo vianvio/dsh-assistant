@@ -218,12 +218,13 @@ export function createWorkbenchCore({
         && (action === 'pair_h20_mcp' || action === 'check_credentials'),
       )
       if (needsPrompt) {
-        const serviceId = String(remote.dstnServiceId || 'h20-ear-asr').trim() || 'h20-ear-asr'
+        const serviceId = String(remote.dstnServiceId || '').trim() || 'remote-speech'
+        const serviceLabel = String(remote.displayName || '').trim() || '远端语音服务'
         const key = `${action}:${serviceId}`
         if (lastRemoteAsrPetNoticeKey === key) return
         const title = action === 'pair_h20_mcp'
-          ? 'H20 语音未接入 · 点此配置'
-          : 'H20 语音鉴权异常 · 点此检查'
+          ? `${serviceLabel}未接入 · 点此配置`
+          : `${serviceLabel}鉴权异常 · 点此检查`
         const detail = asr?.fallbackActive
           ? `已降级本机 MLX，点此打开听觉设置接入 ${serviceId} 或切换`
           : `点此打开听觉设置完成 ${serviceId} 接入`
@@ -241,7 +242,7 @@ export function createWorkbenchCore({
         onPetNoticeClear?.(REMOTE_ASR_PET_NOTICE_ID, 'resolved')
       }
     } catch (err) {
-      logger?.debug?.(`dsh-assistant: 同步 H20 宠物提示跳过: ${err?.message ?? err}`)
+      logger?.debug?.(`dsh-assistant: 同步远端语音宠物提示跳过: ${err?.message ?? err}`)
     }
   }
 
@@ -3527,15 +3528,46 @@ export function createWorkbenchCore({
       notify()
       return { ...res, audioQueue: store.taskQueueStats({ types: ['audio_transcribe'] }) }
     },
-    async asrHealth({ force = true } = {}) {
+    async asrHealth({ force = true, providerId = '' } = {}) {
       const remoteHealth = await capture?.asrHealth?.({ force: Boolean(force) })
+      const speechHealth = providerId && typeof capture?.probeSpeechHealth === 'function'
+        ? await capture.probeSpeechHealth({ providerId, force: Boolean(force) })
+        : null
       const worker = capture?.asrWorkerStatus?.() ?? capture?.audioStatus?.()?.asrWorker ?? null
       return {
-        ok: Boolean(remoteHealth?.ok || worker?.available),
+        ok: Boolean(remoteHealth?.ok || speechHealth?.ok || worker?.available),
         remoteHealth: remoteHealth ?? { ok: false, reason: 'unavailable' },
+        ...(speechHealth ? { speechHealth } : {}),
+        speech: capture?.speechStatus?.() ?? worker?.speech ?? null,
         asrWorker: worker,
         audioQueue: store.taskQueueStats({ types: ['audio_transcribe'] }),
         refineQueue: store.taskQueueStats({ types: ['audio_refine'] }),
+      }
+    },
+    speechRoutesStatus() {
+      const worker = capture?.asrWorkerStatus?.() ?? capture?.audioStatus?.()?.asrWorker ?? null
+      return {
+        ok: true,
+        speech: capture?.speechStatus?.() ?? worker?.speech ?? null,
+        computeMesh: worker?.computeMesh ?? null,
+        refineQueue: store.taskQueueStats({ types: ['audio_refine'] }),
+      }
+    },
+    async speechMeshPoolStatus({ force = false, includeOffline = true } = {}) {
+      if (typeof capture?.meshPoolStatus !== 'function') {
+        return { hostSupported: false, ok: false, reason: 'unsupported', eligibleNodes: [], allNodes: [] }
+      }
+      return capture.meshPoolStatus({ force: Boolean(force), includeOffline: includeOffline !== false })
+    },
+    async probeSpeechHealth({ providerId = '', force = true } = {}) {
+      if (typeof capture?.probeSpeechHealth !== 'function') {
+        return this.asrHealth({ force })
+      }
+      const res = await capture.probeSpeechHealth({ providerId, force: Boolean(force) })
+      notify({ kind: 'remote_asr_status', ok: Boolean(res?.ok), providerId: providerId || null })
+      return {
+        ...res,
+        speech: capture?.speechStatus?.() ?? null,
       }
     },
     async listAudioMcpTools({ force = false } = {}) {
@@ -3623,24 +3655,71 @@ export function createWorkbenchCore({
       notify({ kind: 'dsh_mcp_paired', supplyId: res.supplyId ?? null, serviceId: res.serviceId ?? null })
       return res
     },
-    async refineRecording(taskUuid, { force = false, sync = false } = {}) {
+    async refineRecording(taskUuid, { force = false, sync = false, route = '', providerId = '' } = {}) {
       const id = string(taskUuid, '录音 taskUuid', 160)
       if (sync) {
         if (typeof capture?.refineArchivedRecording !== 'function') {
-          throw workbenchError('REFINE_UNAVAILABLE', 'H20 慢轨精修服务尚未就绪', 503)
+          throw workbenchError('REFINE_UNAVAILABLE', '离线精修服务尚未就绪', 503)
         }
-        const res = await capture.refineArchivedRecording(id, { force: Boolean(force), reason: 'manual_sync' })
+        const res = await capture.refineArchivedRecording(id, {
+          force: Boolean(force),
+          reason: 'manual_sync',
+          ...(route ? { route: String(route) } : {}),
+          ...(providerId ? { providerId: String(providerId) } : {}),
+        })
         if (!res?.ok) {
-          throw workbenchError('RECORDING_REFINE_FAILED', res?.error ?? res?.reason ?? 'H20 慢轨精修失败', res?.reason === 'source_not_found' ? 404 : 400)
+          throw workbenchError('RECORDING_REFINE_FAILED', res?.error ?? res?.reason ?? '离线慢轨精修失败', res?.reason === 'source_not_found' ? 404 : 400)
         }
         notify({ kind: 'recording_refined', sourceId: res.sourceId })
         return { ...res, refineQueue: store.taskQueueStats({ types: ['audio_refine'] }) }
       }
-      const res = capture?.enqueueRecordingRefine?.(id, { force: Boolean(force), reason: 'manual_queue' })
+      const res = capture?.enqueueRecordingRefine?.(id, {
+        force: Boolean(force),
+        reason: 'manual_queue',
+        ...(route ? { route: String(route) } : {}),
+        ...(providerId ? { providerId: String(providerId) } : {}),
+      })
       if (!res?.ok) {
-        throw workbenchError('RECORDING_REFINE_UNAVAILABLE', res?.reason ?? '无法入队 H20 慢轨精修', res?.reason === 'source_not_found' ? 404 : 400)
+        throw workbenchError('RECORDING_REFINE_UNAVAILABLE', res?.reason ?? '无法入队离线慢轨精修', res?.reason === 'source_not_found' ? 404 : 400)
       }
       notify({ kind: 'recording_refine_queued', sourceId: res.sourceId })
+      return { ...res, refineQueue: store.taskQueueStats({ types: ['audio_refine'] }) }
+    },
+    async batchRefineRecordingsParallel({
+      sinceDays = 30,
+      limit = 20,
+      force = false,
+      highValueOnly = true,
+      minAudioBytes = 400_000,
+      minEvents = 8,
+      excludeSystemOnly = true,
+      cleanupLegacyFragments = false,
+      skipOralTodos = true,
+      skipReDigest = true,
+      route = 'compute_mesh',
+      providerId = '',
+    } = {}) {
+      if (typeof capture?.runBatchRefineRecentParallel !== 'function') {
+        throw workbenchError('REFINE_UNAVAILABLE', '个人算力网并行批量精修尚未就绪', 503)
+      }
+      const res = await capture.runBatchRefineRecentParallel({
+        sinceDays: Number(sinceDays) || 30,
+        limit: Number(limit) || 20,
+        force: Boolean(force),
+        highValueOnly: highValueOnly !== false,
+        minAudioBytes: Number.isFinite(Number(minAudioBytes)) ? Number(minAudioBytes) : 400_000,
+        minEvents: Number.isFinite(Number(minEvents)) ? Number(minEvents) : 8,
+        excludeSystemOnly: excludeSystemOnly !== false,
+        cleanupLegacyFragments: Boolean(cleanupLegacyFragments),
+        skipOralTodos: skipOralTodos !== false,
+        skipReDigest: skipReDigest !== false,
+        route: route || 'compute_mesh',
+        providerId: providerId || '',
+      })
+      if (!res?.ok && res?.reason) {
+        throw workbenchError('RECORDING_REFINE_UNAVAILABLE', res.reason, 400)
+      }
+      notify({ kind: 'recording_refined' })
       return { ...res, refineQueue: store.taskQueueStats({ types: ['audio_refine'] }) }
     },
     batchRefineRecordings({
@@ -3654,9 +3733,28 @@ export function createWorkbenchCore({
       cleanupLegacyFragments = false,
       skipOralTodos = true,
       skipReDigest = true,
+      route = '',
+      providerId = '',
+      parallelMesh = false,
     } = {}) {
+      if (parallelMesh) {
+        return this.batchRefineRecordingsParallel({
+          sinceDays,
+          limit,
+          force,
+          highValueOnly,
+          minAudioBytes,
+          minEvents,
+          excludeSystemOnly,
+          cleanupLegacyFragments,
+          skipOralTodos,
+          skipReDigest,
+          route: route || 'compute_mesh',
+          providerId,
+        })
+      }
       if (typeof capture?.enqueueBatchRefineRecent !== 'function') {
-        throw workbenchError('REFINE_UNAVAILABLE', 'H20 慢轨精修服务尚未就绪', 503)
+        throw workbenchError('REFINE_UNAVAILABLE', '离线慢轨精修服务尚未就绪', 503)
       }
       const res = capture.enqueueBatchRefineRecent({
         sinceDays: Number(sinceDays) || 30,
@@ -3669,18 +3767,24 @@ export function createWorkbenchCore({
         cleanupLegacyFragments: Boolean(cleanupLegacyFragments),
         skipOralTodos: skipOralTodos !== false,
         skipReDigest: skipReDigest !== false,
+        ...(route ? { route: String(route) } : {}),
+        ...(providerId ? { providerId: String(providerId) } : {}),
       })
       if (!res?.ok) {
-        throw workbenchError('RECORDING_REFINE_UNAVAILABLE', res?.reason ?? 'H20 远端未启用', 400)
+        throw workbenchError('RECORDING_REFINE_UNAVAILABLE', res?.reason ?? '尚未启用远端语音服务或个人算力网精修路线', 400)
       }
       notify({ kind: 'recording_refine_queued' })
       return { ...res, refineQueue: store.taskQueueStats({ types: ['audio_refine'] }) }
     },
-    async migrateVoiceprintsToRemote({ force = false } = {}) {
+    async migrateVoiceprintsToRemote({ force = false, route = '', providerId = '' } = {}) {
       if (typeof capture?.migrateVoiceprintsToRemote !== 'function') {
         throw workbenchError('VOICEPRINT_UNAVAILABLE', '声纹迁移服务尚未就绪', 503)
       }
-      const res = await capture.migrateVoiceprintsToRemote({ force: Boolean(force) })
+      const res = await capture.migrateVoiceprintsToRemote({
+        force: Boolean(force),
+        ...(route ? { route: String(route) } : {}),
+        ...(providerId ? { providerId: String(providerId) } : {}),
+      })
       notify({ kind: 'audio_voiceprint_migrated', migratedCount: res?.migratedCount ?? 0 })
       return res
     },

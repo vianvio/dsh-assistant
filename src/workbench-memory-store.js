@@ -157,26 +157,61 @@ export const DEFAULT_SETTINGS = Object.freeze({
       speakerShiftSplitSeconds: 90, // 停顿后说话人组合切换切段阈值（秒）
     },
     remoteAsr: {
-      enabled: false, // 启用私有 NVIDIA H20 语音中枢（快慢双轨 + 1.5s 断网回落本地 MLX）
-      mode: 'auto', // 'auto'（H20 优先 + 1.5s 熔断回落本地 MLX）| 'remote_h20' | 'local_mlx'
+      enabled: false, // 启用常驻远端语音服务（快慢双轨 + 1.5s 断网回落本地 MLX）
+      displayName: '', // 用户自定义的远端语音服务显示名（留空默认展示「远端语音服务」）
+      mode: 'auto', // 'auto'（远端优先 + 1.5s 熔断回落本地 MLX）| 'remote_h20' | 'remote_service' | 'local_mlx' | 'local_edge'
       transport: 'auto', // 'auto' | 'dsh_host_mcp' | 'dstn_mcp' | 'mcp_http' | 'direct_http'
       baseUrl: 'http://127.0.0.1:18100', // 直连或 MCP Streamable HTTP 网关地址
       mcpUrl: '', // 标准 MCP Streamable HTTP 端点地址（留空时沿用 baseUrl）
       dstnPlatformUrl: '', // DSTN 共享网络平台地址（wss://<host>/deepshare/v2/ws，由用户配置或 EAR_DSTN_PLATFORM_URL 注入）
-      dstnIntegrationId: '', // DSH 宿主 DeepShare 中已建立的 H20 MCP 接入 ID（后台专用通道直调，不依赖聊天全局开关）
-      dstnSupplyId: '', // H20 注册到 DSTN 后获得的 supplyId（私有服务可经配对码自动填充）
-      dstnServiceId: 'h20-ear-asr', // DSTN 上注册的 H20 MCP 服务 ID
+      dstnIntegrationId: '', // DSH 宿主 DeepShare 中已建立的远端语音 MCP 接入 ID（后台专用通道直调，不依赖聊天全局开关）
+      dstnSupplyId: '', // 远端服务注册到 DSTN 后获得的 supplyId（私有服务可经配对码自动填充）
+      dstnServiceId: 'h20-ear-asr', // DSTN 上注册的远端语音 MCP 服务 ID（兼容旧默认，可按需修改）
       fastTimeoutMs: 1500, // 快轨建连/探活超时熔断阈值（ms）
       healthProbeIntervalMs: 30_000, // 熔断后后台健康探活恢复间隔（ms）
-      slowRefineEnabled: true, // 流结束/离线归档后自动入 H20 慢轨 5 步精修队列
+      slowRefineEnabled: true, // 流结束/离线归档后自动入慢轨精修队列
       slowRefineTimeoutMs: 600_000, // 慢轨精修轮询超时上限（ms）
       slowRefinePollIntervalMs: 1500, // 慢轨精修轮询步长（ms）
       slowRefineAsrMode: 'firered', // 'firered' | 'vibevoice' | 'ensemble'
-      enableEnhance: true, // ClearerVoice MossFormer2 降噪去混响
-      enableSeparate: true, // MossFormer2_SS_16K 重叠插话分离
-      enableAlign: true, // Qwen3-ForcedAligner-0.6B 字级对齐
-      enableRefineLlm: true, // Qwen3-14B-FP8 受约束 L2 专词纠错
+      enableEnhance: true, // 降噪去混响
+      enableSeparate: true, // 重叠插话分离
+      enableAlign: true, // 字级对齐
+      enableRefineLlm: true, // 受约束 L2 专词纠错
       requireHmacVerification: false, // 若本地 0600 密钥含 HMAC Secret 则自动强制验签
+    },
+    speech: {
+      remoteServiceLabel: '', // 常驻远端语音服务的显示名称（留空默认「远端语音服务」）
+      routes: {
+        stream_asr: ['remote_service', 'local_edge'],
+        batch_transcribe: ['local_edge', 'remote_service', 'compute_mesh'],
+        deep_refine: ['remote_service', 'compute_mesh'],
+        voiceprint_embed: ['remote_service', 'compute_mesh'],
+      },
+      computeMesh: {
+        enabled: false, // 启用星河启智个人算力网听觉批处理路线（复用宿主 sciverseDispatch）
+        preferForBatchRefine: true, // 历史批量精修优先走个人算力网并行分片
+        preferForVoiceprintMigration: false, // 声纹库批量迁移是否优先走个人算力网
+        workerMode: 'auto', // 'auto' | 'loopback_service' | 'custom_command' | 'openai_asr_api' | 'local_python_asr'
+        workerEndpointUrl: '', // 节点本地语音接口（可选，默认 http://127.0.0.1:8100）
+        workerEnvFile: '', // 节点本地凭据文件路径（仅节点本机读取，绝不跨网传输）
+        workerCommand: '', // 自定义节点执行命令模板（可选）
+        asrMode: 'firered', // 传给节点执行器的模型模式提示
+        enableEnhance: true,
+        enableSeparate: true,
+        enableAlign: true,
+        enableRefineLlm: true,
+        timeoutMs: 600_000,
+        maxTasksPerJob: 8,
+        windowSec: 1080,
+        requirements: {
+          requireGpu: true,
+          minGpuMemoryMb: 12_000,
+          os: '',
+          tags: [],
+          preferredMachineId: '',
+          excludeMachineIds: [],
+        },
+      },
     },
     asrIdleUnloadSeconds: 180, // 常驻本地 MLX ASR 空闲自动卸载秒数
   },
@@ -1512,6 +1547,8 @@ export function createMemoryStore({ filePath = ':memory:', logger = console, now
     delete mergedRemote.hmacSecret
     delete mergedRemote.dstnToken
     delete mergedRemote.dstnSessionToken
+    if (mergedRemote.mode === 'remote_service') mergedRemote.mode = 'remote_h20'
+    if (mergedRemote.mode === 'local_edge') mergedRemote.mode = 'local_mlx'
     if (!['auto', 'remote_h20', 'local_mlx'].includes(mergedRemote.mode)) {
       mergedRemote.mode = def.remoteAsr.mode
     }
@@ -1522,6 +1559,7 @@ export function createMemoryStore({ filePath = ':memory:', logger = console, now
       mergedRemote.slowRefineAsrMode = def.remoteAsr.slowRefineAsrMode
     }
     mergedRemote.enabled = Boolean(mergedRemote.enabled)
+    mergedRemote.displayName = String(mergedRemote.displayName ?? '').trim().slice(0, 64)
     mergedRemote.baseUrl = String(mergedRemote.baseUrl ?? def.remoteAsr.baseUrl).trim().replace(/\/+$/, '') || def.remoteAsr.baseUrl
     mergedRemote.mcpUrl = String(mergedRemote.mcpUrl ?? '').trim().replace(/\/+$/, '')
     mergedRemote.dstnPlatformUrl = String(mergedRemote.dstnPlatformUrl ?? def.remoteAsr.dstnPlatformUrl ?? '').trim()
@@ -1538,6 +1576,77 @@ export function createMemoryStore({ filePath = ':memory:', logger = console, now
     mergedRemote.enableAlign = mergedRemote.enableAlign !== false
     mergedRemote.enableRefineLlm = mergedRemote.enableRefineLlm !== false
     mergedRemote.requireHmacVerification = Boolean(mergedRemote.requireHmacVerification)
+
+    const curSpeech = cur.speech && typeof cur.speech === 'object' ? cur.speech : {}
+    const patSpeech = pat.speech && typeof pat.speech === 'object' ? pat.speech : {}
+    const defSpeech = def.speech
+    const curMesh = curSpeech.computeMesh && typeof curSpeech.computeMesh === 'object' ? curSpeech.computeMesh : {}
+    const patMesh = patSpeech.computeMesh && typeof patSpeech.computeMesh === 'object' ? patSpeech.computeMesh : {}
+    const defMesh = defSpeech.computeMesh
+    const mergedMeshReq = {
+      ...defMesh.requirements,
+      ...(curMesh.requirements ?? {}),
+      ...(patMesh.requirements ?? {}),
+    }
+    mergedMeshReq.requireGpu = mergedMeshReq.requireGpu !== false
+    mergedMeshReq.minGpuMemoryMb = Number.isFinite(Number(mergedMeshReq.minGpuMemoryMb))
+      ? Math.max(0, Math.min(262_144, Math.round(Number(mergedMeshReq.minGpuMemoryMb))))
+      : defMesh.requirements.minGpuMemoryMb
+    mergedMeshReq.os = String(mergedMeshReq.os ?? '').trim().slice(0, 32)
+    mergedMeshReq.tags = Array.isArray(mergedMeshReq.tags)
+      ? [...new Set(mergedMeshReq.tags.map((t) => String(t ?? '').trim()).filter(Boolean))].slice(0, 20)
+      : []
+    mergedMeshReq.preferredMachineId = String(mergedMeshReq.preferredMachineId ?? '').trim().slice(0, 64)
+    mergedMeshReq.excludeMachineIds = Array.isArray(mergedMeshReq.excludeMachineIds)
+      ? [...new Set(mergedMeshReq.excludeMachineIds.map((t) => String(t ?? '').trim()).filter(Boolean))].slice(0, 32)
+      : []
+
+    const mergedMesh = {
+      ...defMesh,
+      ...curMesh,
+      ...patMesh,
+      enabled: Boolean(patMesh.enabled !== undefined ? patMesh.enabled : (curMesh.enabled ?? defMesh.enabled)),
+      preferForBatchRefine: (patMesh.preferForBatchRefine ?? curMesh.preferForBatchRefine ?? defMesh.preferForBatchRefine) !== false,
+      preferForVoiceprintMigration: Boolean(patMesh.preferForVoiceprintMigration ?? curMesh.preferForVoiceprintMigration ?? defMesh.preferForVoiceprintMigration),
+      workerMode: ['auto', 'loopback_service', 'custom_command', 'openai_asr_api', 'local_python_asr'].includes(
+        String(patMesh.workerMode ?? curMesh.workerMode ?? defMesh.workerMode).trim().toLowerCase(),
+      )
+        ? String(patMesh.workerMode ?? curMesh.workerMode ?? defMesh.workerMode).trim().toLowerCase()
+        : defMesh.workerMode,
+      workerEndpointUrl: String(patMesh.workerEndpointUrl ?? curMesh.workerEndpointUrl ?? '').trim().replace(/\/+$/, '').slice(0, 256),
+      workerEnvFile: String(patMesh.workerEnvFile ?? curMesh.workerEnvFile ?? '').trim().slice(0, 256),
+      workerCommand: String(patMesh.workerCommand ?? curMesh.workerCommand ?? '').trim().slice(0, 512),
+      asrMode: ['firered', 'vibevoice', 'ensemble', 'whisper'].includes(String(patMesh.asrMode ?? curMesh.asrMode ?? defMesh.asrMode).trim().toLowerCase())
+        ? String(patMesh.asrMode ?? curMesh.asrMode ?? defMesh.asrMode).trim().toLowerCase()
+        : defMesh.asrMode,
+      enableEnhance: (patMesh.enableEnhance ?? curMesh.enableEnhance ?? defMesh.enableEnhance) !== false,
+      enableSeparate: (patMesh.enableSeparate ?? curMesh.enableSeparate ?? defMesh.enableSeparate) !== false,
+      enableAlign: (patMesh.enableAlign ?? curMesh.enableAlign ?? defMesh.enableAlign) !== false,
+      enableRefineLlm: (patMesh.enableRefineLlm ?? curMesh.enableRefineLlm ?? defMesh.enableRefineLlm) !== false,
+      timeoutMs: Math.max(10_000, Math.min(3_600_000, Number(patMesh.timeoutMs ?? curMesh.timeoutMs) || defMesh.timeoutMs)),
+      maxTasksPerJob: Math.max(1, Math.min(32, Math.round(Number(patMesh.maxTasksPerJob ?? curMesh.maxTasksPerJob) || defMesh.maxTasksPerJob))),
+      windowSec: Math.max(120, Math.min(3600, Math.round(Number(patMesh.windowSec ?? curMesh.windowSec) || defMesh.windowSec))),
+      requirements: mergedMeshReq,
+    }
+
+    const sanitizeRouteList = (raw, fallback) => {
+      const list = Array.isArray(raw) ? raw : fallback
+      return [...new Set(list.map((s) => String(s ?? '').trim()).filter(Boolean))].slice(0, 8)
+    }
+    const mergedSpeechRoutes = {
+      stream_asr: sanitizeRouteList(patSpeech.routes?.stream_asr ?? curSpeech.routes?.stream_asr, defSpeech.routes.stream_asr),
+      batch_transcribe: sanitizeRouteList(patSpeech.routes?.batch_transcribe ?? curSpeech.routes?.batch_transcribe, defSpeech.routes.batch_transcribe),
+      deep_refine: sanitizeRouteList(patSpeech.routes?.deep_refine ?? curSpeech.routes?.deep_refine, defSpeech.routes.deep_refine),
+      voiceprint_embed: sanitizeRouteList(patSpeech.routes?.voiceprint_embed ?? curSpeech.routes?.voiceprint_embed, defSpeech.routes.voiceprint_embed),
+    }
+    const mergedSpeech = {
+      ...defSpeech,
+      ...curSpeech,
+      ...patSpeech,
+      remoteServiceLabel: String(patSpeech.remoteServiceLabel ?? curSpeech.remoteServiceLabel ?? mergedRemote.displayName ?? '').trim().slice(0, 64),
+      routes: mergedSpeechRoutes,
+      computeMesh: mergedMesh,
+    }
 
     return {
       ...def,
@@ -1578,6 +1687,7 @@ export function createMemoryStore({ filePath = ':memory:', logger = console, now
         ...(pat.segmentation ?? {}),
       },
       remoteAsr: mergedRemote,
+      speech: mergedSpeech,
     }
   }
 

@@ -1076,7 +1076,7 @@ test('Workbench 听觉设置 UI（DSTN 零重登 + 后台专用通道）：不�
     assert.equal(txt1.includes('Bearer Token'), false, 'DSTN 模式下绝不能展示 Bearer Token')
     assert.equal(txt1.includes('HMAC Secret'), false, 'DSTN 模式下绝不能展示 HMAC Secret')
     assert.equal(txt1.includes('发验证码'), false, 'DSTN 模式下绝不能让用户重新邮箱登录')
-    assert.equal(txt1.includes('H20 隧道网关地址'), false, 'DSTN 模式下绝不能展示隧道网关输入框')
+    assert.equal(txt1.includes('远端语音隧道网关地址'), false, 'DSTN 模式下绝不能展示隧道网关输入框')
     assert.equal(txt1.includes('DSTN 平台地址'), false, 'DSTN 模式下绝不能展示冗余的平台地址输入框')
 
     // 3. 粘贴 H20 私有配对码并点击「匹配并接入」 -> 走 DSH 已登录态完成 pair + connect + 保存设置，绝不调用 mcp/default { enabled: true }！
@@ -1158,7 +1158,7 @@ test('Workbench 听觉设置 UI（DSTN 零重登 + 后台专用通道）：不�
     transportSel2.dispatch('change')
     await new Promise((r) => setTimeout(r, 50))
     const txtDirect = panelText()
-    assert.equal(txtDirect.includes('H20 隧道网关地址'), true)
+    assert.equal(txtDirect.includes('远端语音隧道网关地址'), true)
     assert.equal(txtDirect.includes('Bearer Token'), true)
     assert.equal(txtDirect.includes('HMAC Secret'), true)
     assert.equal(txtDirect.includes('匹配并接入'), false)
@@ -2088,7 +2088,7 @@ test('桌面宠物兜底通知：H20 未接入时推送可点击宠物提示并�
     assert.equal(pushedNotices.length, 1, '相同 H20 未接入告警应去重，仅向宠物推送一次')
     assert.equal(pushedNotices[0].id, 'workbench:remote-asr:action-required')
     assert.equal(pushedNotices[0].sessionId, 'workbench:settings:voice')
-    assert.equal(pushedNotices[0].title.includes('H20 语音未接入'), true)
+    assert.equal(pushedNotices[0].title.includes('远端语音服务未接入'), true)
 
     // 3. 模拟点击宠物通知：bridge 先发 navigate({ page: 'sources', openSettingsTab: 'voice' })，挂载工作台后自动打开听觉设置弹窗
     const origFetch = globalThis.fetch
@@ -2132,6 +2132,188 @@ test('桌面宠物兜底通知：H20 未接入时推送可点击宠物提示并�
     assert.equal(clearedNotices.length, 1, '关闭 H20 后应自动清除宠物通知气泡')
     assert.equal(clearedNotices[0].id, 'workbench:remote-asr:action-required')
   } finally {
+    await new Promise((resolve) => wbServer.close(resolve))
+    await core.stop()
+    store.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('听觉设置：离线供给方明确标注离线、过滤非语音 MCP（如 knowledge-base-mcp）、同名服务重启上线优先选在线实例', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-asr-offline-ui-'))
+  const store = createMemoryStore(join(dir, 'workbench.sqlite'))
+  store.updateSettings({
+    onboardingCompleted: true,
+    audioSources: {
+      remoteAsr: {
+        enabled: true,
+        mode: 'auto',
+        transport: 'dsh_host_mcp',
+        dstnIntegrationId: 'int-h20-old-offline',
+        dstnSupplyId: 's-h20-old',
+        dstnServiceId: 'h20-ear-asr',
+      },
+    },
+  })
+
+  let scenario = 'offline_only'
+  const calledTargets = []
+  const fakeDeepshareMcp = {
+    version: 1,
+    status: async () => ({ ready: true, loggedIn: true }),
+    listServices: async () => {
+      if (scenario === 'offline_only') {
+        return {
+          services: [
+            {
+              id: 'h20-ear-asr',
+              supplyId: 's-h20-old',
+              integrationId: 'int-h20-old-offline',
+              name: 'H20 私有听觉中枢 (快慢双轨 ASR)',
+              online: false,
+              unavailable: true,
+              error: '供给方当前离线。',
+              defaultEnabled: false,
+              tools: [{ name: 'ear_health' }],
+            },
+            {
+              id: 'knowledge-base-mcp',
+              supplyId: 's-kb-mcp',
+              integrationId: 'int-kb-mcp',
+              name: 'knowledge-base-mcp',
+              online: true,
+              defaultEnabled: false,
+              tools: [{ name: 'memory_query' }],
+            },
+          ],
+        }
+      }
+      return {
+        services: [
+          {
+            id: 'h20-ear-asr',
+            supplyId: 's-h20-old',
+            integrationId: 'int-h20-old-offline',
+            name: 'H20 私有听觉中枢 (旧离线)',
+            online: false,
+            unavailable: true,
+            defaultEnabled: false,
+            tools: [{ name: 'ear_health' }],
+          },
+          {
+            id: 'h20-ear-asr',
+            supplyId: 's-h20-new-online',
+            integrationId: 'int-h20-new-online',
+            name: 'H20 私有听觉中枢 (新在线)',
+            online: true,
+            defaultEnabled: false,
+            tools: [{ name: 'ear_health' }],
+          },
+          {
+            id: 'knowledge-base-mcp',
+            supplyId: 's-kb-mcp',
+            integrationId: 'int-kb-mcp',
+            name: 'knowledge-base-mcp',
+            online: true,
+            defaultEnabled: false,
+            tools: [{ name: 'memory_query' }],
+          },
+        ],
+      }
+    },
+    callTool: async ({ integrationId, supplyId, serviceId, name }) => {
+      calledTargets.push({ integrationId, supplyId, serviceId, name })
+      if (supplyId === 's-h20-old') {
+        throw new Error('供给方当前没有在线连接；这次调用没有被转发，可稍后重试。')
+      }
+      if (name === 'ear_health') {
+        return { structuredContent: { ok: true, fastReady: true, slowReady: true, refineReady: true, gpuMemUsedGb: 58, gpuMemTotalGb: 96 } }
+      }
+      return { structuredContent: { ok: true } }
+    },
+  }
+
+  const hostCtx = {
+    get(key) {
+      if (key === 'deepshareMcp') return fakeDeepshareMcp
+      return undefined
+    },
+  }
+  const localAsr = createLocalAsrRunner({
+    ctx: hostCtx,
+    store,
+    pythonPath: process.execPath,
+    remoteSecretPath: join(dir, 'none.json'),
+    remoteIgnoreEnv: true,
+    logger: silentLogger,
+  })
+  const capture = createCapture({ store, localAsr, archiveDir: join(dir, 'rec'), enableNativeMacAudio: false, defaultA1ConfigPath: '', logger: silentLogger })
+  const core = createWorkbenchCore({ store, capture, archiveDir: join(dir, 'rec'), remoteAsrSecretPath: join(dir, 'none.json'), logger: silentLogger })
+  const wbServer = createServer(createWorkbenchHandler(() => core, { archiveDir: join(dir, 'rec'), logger: silentLogger }))
+  await new Promise((resolve) => wbServer.listen(0, '127.0.0.1', resolve))
+
+  const origFetch = globalThis.fetch
+  const dom = installMiniDom()
+  let disposeView = null
+  try {
+    globalThis.fetch = (url, init) => {
+      const target = String(url).startsWith('http') ? url : `http://127.0.0.1:${wbServer.address().port}${url}`
+      return origFetch(target, init)
+    }
+
+    // 1. 仅存在离线 h20-ear-asr + 在线 knowledge-base-mcp 时：后端探活失败且 UI 明确提示离线，绝不把 knowledge-base-mcp 塞进语音服务下拉框
+    const firstHealth = await localAsr.probeRemoteHealth({ force: true })
+    assert.equal(firstHealth.ok, false)
+
+    const container = document.createElement('div')
+    disposeView = mountWorkbench(container, { deepshareRpc: null })
+    await new Promise((r) => setTimeout(r, 180))
+
+    const sourcesBtn = container.walk((n) => n.tagName === 'BUTTON' && n.getAttribute('aria-label') === '来源与同步')[0]
+    sourcesBtn.click()
+    await new Promise((r) => setTimeout(r, 120))
+    const settingsBtn = container.walk((n) => n.tagName === 'BUTTON' && n.textContent === '听觉设置')[0]
+    settingsBtn.click()
+    await new Promise((r) => setTimeout(r, 200))
+
+    const collectText = (root) => root
+      .walk((n) => n.childNodes.some((c) => c instanceof MiniText))
+      .map((n) => n.childNodes.filter((c) => c instanceof MiniText).map((c) => c.textContent).join(''))
+      .join(' ')
+    const panel = () => container.walk((n) => n.dataset?.remoteAsrSettings === 'true')[0]
+      || document.body.walk((n) => n.dataset?.remoteAsrSettings === 'true')[0]
+    const txtOffline = collectText(panel())
+
+    assert.equal(txtOffline.includes('已配对但供给方当前离线'), true, '离线时必须明确提示供给方离线')
+    assert.equal(txtOffline.includes('已通过小助理后台专用通道接入'), false, '离线时绝不能误导性展示“已通过小助理后台专用通道接入”')
+    assert.equal(txtOffline.includes('切换已发现的语音服务'), false, '过滤非语音 MCP（knowledge-base-mcp）后仅剩 1 个语音服务，不应弹出切换下拉框')
+    assert.equal(txtOffline.includes('knowledge-base-mcp'), false, '非语音服务 knowledge-base-mcp 不得混入听觉设置')
+
+    // 点击「测试远端连接」时应展示友好离线提示，不抛原生异常前缀
+    const probeBtn = panel().walk((n) => n.dataset?.remoteAsrProbeBtn === 'true')[0]
+    probeBtn.click()
+    await new Promise((r) => setTimeout(r, 200))
+    const probeTextOffline = collectText(panel())
+    assert.equal(probeTextOffline.includes('远端供给方当前离线'), true)
+    assert.equal(probeTextOffline.includes('探测失败：'), false)
+
+    // 2. 新在线实例上线后：后端重试自动切换到在线实例并恢复健康，前端点击「刷新匹配」自动选中在线实例且下拉仅含 2 个语音服务（不含 knowledge-base-mcp）
+    scenario = 'new_online_available'
+    const recoveredHealth = await localAsr.probeRemoteHealth({ force: true })
+    assert.equal(recoveredHealth.ok, true, '旧 integration 离线时应自动刷新并切到同 serviceId 的在线实例')
+    assert.equal(calledTargets.some((c) => c.supplyId === 's-h20-new-online'), true)
+
+    const refreshBtn = panel().walk((n) => n.tagName === 'BUTTON' && n.textContent === '刷新匹配')[0]
+    refreshBtn.click()
+    await new Promise((r) => setTimeout(r, 220))
+    const txtOnline = collectText(panel())
+    assert.equal(txtOnline.includes('已通过小助理后台专用通道接入：H20 私有听觉中枢 (新在线)'), true, '刷新匹配应自动切到在线实例并恢复已接入文案')
+    assert.equal(txtOnline.includes('切换已发现的语音服务'), true, '存在 2 个语音服务实例时应展示切换下拉框')
+    assert.equal(txtOnline.includes('knowledge-base-mcp'), false, '多语音实例下拉框中依然不能混入 knowledge-base-mcp')
+  } finally {
+    disposeView?.()
+    globalThis.fetch = origFetch
+    dom.restore()
     await new Promise((resolve) => wbServer.close(resolve))
     await core.stop()
     store.close()

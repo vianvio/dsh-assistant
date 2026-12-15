@@ -1,6 +1,6 @@
 {
   "name": "dsh-assistant",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "description": "DSH 小助理：多源信息工作台、绑定主会话、录音与会话增量整理，以及原生桌面宠物",
   "keywords": [
     "dsh",
