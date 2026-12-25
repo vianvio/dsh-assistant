@@ -38,13 +38,22 @@ export const SETTINGS_DISPLAY_NAME = 'DSH小助手'
  *   boolean —— 默认为 true 时用 `!== false`（缺省即开），默认为 false 时用 `=== true`
  *   number  —— 夹到 [min,max]，按 step 的小数位四舍五入；非有限值回默认
  *   enum    —— 不在 values 里就回默认
+ *   string  —— 去除首尾空白并按 maxLength 截断；非字符串回默认（allowEmpty=false 时空串也回默认）
  */
 export const SETTINGS_FIELDS = Object.freeze({
-  // native: true 的字段会被下发给原生端（config 消息）。enabled / includeSubagents
-  // 是宿主内部行为，原生端不认它们。
+  // native: true 的字段会被下发给原生端（config 消息）。enabled / includeSubagents / skin / skinPath
+  // 是宿主侧管理字段（skin 变更由宿主解析路径后通过专用 skin/skins 协议消息热推给原生端）。
   enabled: {
     kind: 'boolean', default: true, label: '启用',
     description: '启用桌面宠物（关闭后立即收起桌面窗口）',
+  },
+  skin: {
+    kind: 'string', default: 'builtin', allowEmpty: false, maxLength: 64, label: '宠物形象',
+    description: '当前启用的宠物形象包 ID（默认 builtin 为内置形象，自定义形象存于 $DSH_HOME/dsh-assistant/skins/）',
+  },
+  skinPath: {
+    kind: 'string', default: '', allowEmpty: true, maxLength: 512, label: '外部形象目录',
+    description: '可选：本机自定义形象包目录路径（留空则按形象 ID 加载；低于 DSH_ASSISTANT_ASSET_ROOT 优先级）',
   },
   scale: {
     native: true,
@@ -136,6 +145,12 @@ export function normalizeField(name, value) {
     }
     case 'enum':
       return field.values.includes(value) ? value : field.default
+    case 'string': {
+      if (typeof value !== 'string') return field.default
+      const trimmed = value.trim()
+      if (!trimmed) return field.allowEmpty ? '' : field.default
+      return field.maxLength ? trimmed.slice(0, field.maxLength) : trimmed
+    }
     default:
       return value
   }
@@ -157,6 +172,7 @@ export function fieldMetadata() {
       entry.step = field.step
     }
     if (field.kind === 'enum') entry.values = [...field.values]
+    if (field.kind === 'string' && field.maxLength) entry.maxLength = field.maxLength
     return [name, entry]
   }))
 }
@@ -252,6 +268,8 @@ fallbackSchema.toJSON = () => ({
     } else if (field.kind === 'enum') {
       entry.type = 'string'
       entry.enum = [...field.values]
+    } else if (field.kind === 'string') {
+      entry.type = 'string'
     } else {
       entry.type = 'boolean'
     }
@@ -282,6 +300,8 @@ export const PetConfig = Schema
       if (field.role) node = node.role(field.role)
     } else if (field.kind === 'enum') {
       node = Schema.union(field.values.map((value) => Schema.const(value).description(value)))
+    } else if (field.kind === 'string') {
+      node = Schema.string()
     } else {
       node = Schema.boolean()
     }

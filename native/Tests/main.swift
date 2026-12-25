@@ -1,4 +1,7 @@
+import CoreGraphics
 import Foundation
+import ImageIO
+import UniformTypeIdentifiers
 
 /// 动画内核的可执行检查（不依赖 XCTest，直接 `swiftc` 编译运行）。
 ///
@@ -440,6 +443,11 @@ do {
         for _ in 0..<periods { _ = made.advance(elapsedMs: 10_000) }
         return made.takeAutoInteraction()
     }
+    func rollPayload(_ values: [Double], periods: Int = 1, state: PetState = .idle) -> PetAnimation.AutoInteraction? {
+        let made = pet(values, state: state)
+        for _ in 0..<periods { _ = made.advance(elapsedMs: 10_000) }
+        return made.takeAutoInteractionPayload()
+    }
 
     check(roll([0.0, 0.0], periods: 0) == nil, "没推进时间就不该有自动互动")
 
@@ -447,9 +455,16 @@ do {
     _ = early.advance(elapsedMs: 9_999)
     check(early.takeAutoInteraction() == nil, "停留不满 10 秒不掷骰子", detail: "dwell=\(early.dwellMs)")
 
-    check(roll([0.29, 0.0]) == "feed", "满 10 秒且骰子命中（0.29 < 0.3）→ 触发投喂")
-    check(roll([0.29, 0.5]) == "praise", "同一个骰子也能抽到夸夸它")
-    check(roll([0.29, 0.99]) == "pat", "也能抽到摸摸头")
+    let hitA = rollPayload([0.29, 0.0])
+    let hitB = rollPayload([0.29, 0.5])
+    let hitC = rollPayload([0.29, 0.99])
+    let validAutoActions = Set(["feed", "praise", "pat", "poke", "auto"])
+    check(hitA != nil && hitA?.clip != nil && validAutoActions.contains(hitA!.action),
+          "满 10 秒且骰子命中（0.29 < 0.3）→ 从全量启用洗牌袋抽到有效动画", detail: "\(String(describing: hitA))")
+    check(hitB != nil && hitB?.clip != nil && hitB?.clip != hitA?.clip,
+          "不同随机值能抽到不同动画片段", detail: "A=\(String(describing: hitA)) B=\(String(describing: hitB))")
+    check(hitC != nil && hitC?.clip != nil && hitC?.clip != hitA?.clip,
+          "随机值落在末尾区间也能抽到其他片段", detail: "C=\(String(describing: hitC))")
     check(roll([0.3, 0.0]) == nil, "刚好 0.3 不算命中（阈值是严格小于）")
     check(roll([0.9], periods: 3) == nil, "连续三个周期都没中就是安静待着")
 
@@ -498,8 +513,8 @@ do {
     off.autoInteractMs = 0
     for _ in 0..<10 { _ = off.advance(elapsedMs: 10_000) }
     check(off.takeAutoInteraction() == nil, "autoInteractMs = 0 时彻底关闭")
-    check(PetAnimation.autoInteractActions == ["feed", "praise", "pat"],
-          "可自动触发的动作就是宿主 INTERACTIONS 里的那三个")
+    check(PetAnimation.autoInteractActions == ["feed", "praise", "pat", "poke"],
+          "可自动触发的互动动作完整包含宿主 INTERACTIONS 的四个动作（含 poke）")
 }
 
 // 12) tick 排程：内核报出「下一次真的会变的时刻」—— 省电就靠这个
@@ -632,6 +647,530 @@ do {
         check(patch.scale == 0.9 && patch.bubbleTheme == "dark", "config 白名单：合法字段被收下")
         check(!patch.isEmpty, "config 白名单：补丁非空")
     }
+}
+
+// 11) 小助理多对话快照：解析、单/多会话二级菜单判定、标签展示与 Headless 协议接纳
+do {
+    let empty = PetAssistantSessionsSnapshot.parse(["kind": "sessions"])
+    check(empty.sessions.isEmpty && !empty.usesSubmenu, "空小助理会话快照不展开二级菜单")
+    check(empty.activeSession == nil && empty.recentSession == nil, "空快照无活跃/最近会话")
+
+    let single = PetAssistantSessionsSnapshot.parse([
+        "kind": "sessions",
+        "activeSessionId": "s1",
+        "recentSessionId": "s1",
+        "sessions": [
+            ["sessionId": "s1", "title": "小助理", "status": "idle", "busy": false, "blank": false, "active": true, "recent": true],
+        ],
+    ])
+    check(single.sessions.count == 1 && !single.usesSubmenu, "单小助理对话保持一级菜单项")
+    check(single.activeSession?.sessionId == "s1", "单会话正确解析 activeSession")
+    check(single.sessions[0].menuLabel == "小助理（最近）", "菜单标签附带最近标识", detail: single.sessions[0].menuLabel)
+
+    let multi = PetAssistantSessionsSnapshot.parse([
+        "kind": "sessions",
+        "activeSessionId": "s1",
+        "recentSessionId": "s2",
+        "sessions": [
+            ["sessionId": "s1", "title": "小助理", "status": "working", "busy": true, "blank": false, "active": true, "recent": false],
+            ["sessionId": "s2", "title": "小助理 2", "status": "waiting", "busy": true, "blank": false, "active": false, "recent": true],
+            ["sessionId": "s2", "title": "重复应被去重", "status": "idle", "busy": false, "blank": false, "active": false, "recent": false],
+        ],
+    ])
+    check(multi.sessions.count == 2 && multi.usesSubmenu, "多小助理对话自动去重并切换二级菜单")
+    check(multi.activeSession?.sessionId == "s1", "多会话正确解析 activeSession")
+    check(multi.recentSession?.sessionId == "s2", "多会话正确解析 recentSession（最近发送消息的会话）")
+    check(multi.sessions[0].menuLabel == "小助理（忙碌）", "忙碌状态标签正确", detail: multi.sessions[0].menuLabel)
+    check(multi.sessions[1].menuLabel == "小助理 2（等你确认 · 最近）", "等你确认+最近组合标签正确", detail: multi.sessions[1].menuLabel)
+
+    final class MemoryChannel: PetOutbound {
+        var sent: [[String: Any]] = []
+        func send(_ payload: [String: Any]) { sent.append(payload) }
+    }
+    let ch = MemoryChannel()
+    let tmpLayout = PetLayoutStore(url: URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("pet-headless-sessions-\(UUID().uuidString).json"))
+    let headless = PetHeadless(manifest: manifest, layout: tmpLayout, channel: ch)
+    let keptAlive = headless.apply([
+        "v": 1,
+        "kind": "sessions",
+        "activeSessionId": "s1",
+        "recentSessionId": "s2",
+        "sessions": [
+            ["sessionId": "s1", "title": "小助理", "status": "working", "busy": true, "blank": false, "active": true, "recent": false],
+            ["sessionId": "s2", "title": "小助理 2", "status": "idle", "busy": false, "blank": false, "active": false, "recent": true],
+        ],
+    ])
+    check(keptAlive, "PetHeadless 接收 sessions 消息后继续运行")
+    check(ch.sent.isEmpty, "PetHeadless 接收 sessions 不得回 error")
+    check((headless.snapshot["assistantSessions"] as? Int) == 2, "PetHeadless 快照反映已同步会话数")
+}
+
+// 12) Manifest v5 序列帧、自动测算尺寸与 top、extends 继承、无 JSON 目录扫描与路径防越界
+func writeTestPNG(to url: URL, width: Int, height: Int, topTransparentRows: Int = 0) throws {
+    try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+    let space = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+    var pixels = [UInt8](repeating: 0, count: width * height * 4)
+    for y in topTransparentRows..<height {
+        for x in 0..<width {
+            let idx = (y * width + x) * 4
+            pixels[idx] = 240
+            pixels[idx + 1] = 120
+            pixels[idx + 2] = 60
+            pixels[idx + 3] = 255
+        }
+    }
+    guard let ctx = CGContext(
+        data: &pixels,
+        width: width,
+        height: height,
+        bitsPerComponent: 8,
+        bytesPerRow: width * 4,
+        space: space,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ), let img = ctx.makeImage(),
+       let dest = CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil) else {
+        throw PetManifestError.malformed("failed to create test PNG")
+    }
+    CGImageDestinationAddImage(dest, img, nil)
+    guard CGImageDestinationFinalize(dest) else {
+        throw PetManifestError.malformed("failed to finalize test PNG")
+    }
+}
+
+do {
+    let tmpBase = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("dsh-skin-v5-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: tmpBase) }
+
+    // 准备一个轻量内置 base 形象包用于测试 extends: "builtin"
+    let baseDir = tmpBase.appendingPathComponent("base")
+    try writeTestPNG(to: baseDir.appendingPathComponent("working/work_001.png"), width: 80, height: 100)
+    try writeTestPNG(to: baseDir.appendingPathComponent("idle/base_idle.png"), width: 80, height: 100)
+    let baseJSON: [String: Any] = [
+        "formatVersion": 4,
+        "canvas": ["width": 120, "height": 100],
+        "bubbleBand": 84,
+        "clips": [
+            "base-idle": ["file": "idle/base_idle.png", "width": 80, "height": 100, "top": 0],
+            "base-work": ["file": "working/work_001.png", "width": 80, "height": 100, "top": 0],
+        ],
+        "states": [
+            "IDLE": ["base-idle"],
+            "WORKING": ["base-work"],
+        ],
+        "actions": [
+            "pat": ["base-idle"],
+        ],
+    ]
+    let baseURL = baseDir.appendingPathComponent("pet-manifest.json")
+    try JSONSerialization.data(withJSONObject: baseJSON).write(to: baseURL)
+
+    // 自定义 v5 形象：省略 width/height/top（测试自动测算）、带 pingpong/weight/scale/pixel/extends
+    let skinDir = tmpBase.appendingPathComponent("pixel-cat")
+    try writeTestPNG(to: skinDir.appendingPathComponent("clips/cat_001.png"), width: 64, height: 80, topTransparentRows: 12)
+    try writeTestPNG(to: skinDir.appendingPathComponent("clips/cat_002.png"), width: 64, height: 80, topTransparentRows: 12)
+    try writeTestPNG(to: skinDir.appendingPathComponent("clips/cat_003.png"), width: 64, height: 80, topTransparentRows: 12)
+    try writeTestPNG(to: skinDir.appendingPathComponent("clips/rare.png"), width: 48, height: 60, topTransparentRows: 0)
+
+    let skinJSON: [String: Any] = [
+        "formatVersion": 5,
+        "id": "pixel-cat",
+        "name": "像素小猫",
+        "selfName": "小橘",
+        "extends": "builtin",
+        "renderMode": "pixel",
+        "defaultScale": 1.25,
+        "clickZones": ["headRatio": 0.4, "tailRatio": 0.8],
+        "clips": [
+            "cat-pingpong": [
+                "frames": ["clips/cat_001.png", "clips/cat_002.png", "clips/cat_003.png"],
+                "fps": 20,
+                "loopMode": "pingpong",
+                "weight": 9,
+                "scale": 1.5,
+            ],
+            "cat-rare": [
+                "file": "clips/rare.png",
+                "weight": 1,
+            ],
+            "cat-disabled": [
+                "file": "clips/rare.png",
+                "enabled": false,
+            ],
+            "cat-traversal": [
+                "file": "../base/idle/base_idle.png",
+            ],
+        ],
+        "states": [
+            "IDLE": ["cat-pingpong", "cat-rare", "cat-disabled"],
+        ],
+    ]
+    let skinURL = skinDir.appendingPathComponent("pet-skin.json")
+    try JSONSerialization.data(withJSONObject: skinJSON).write(to: skinURL)
+
+    let (skinManifest, skinRoot) = try PetManifest.load(from: skinURL, fallbackManifestURL: baseURL)
+    check(skinManifest.formatVersion == 5, "v5 pet-skin.json 版本解析正确")
+    check(skinManifest.renderMode == .pixel, "pixel 渲染风格解析正确")
+    check(skinManifest.selfName == "小橘", "自定义称呼 selfName 解析正确")
+    check(skinManifest.defaultScale == 1.25, "defaultScale 解析正确")
+    check(skinManifest.clickZones.headRatio == 0.4 && skinManifest.clickZones.tailRatio == 0.8, "clickZones 自定义比例解析正确")
+    check(skinManifest.clip("cat-traversal") == nil, "越界路径（..）clip 必须被拒绝丢弃")
+
+    let ppClip = skinManifest.clip("cat-pingpong")
+    check(ppClip?.width == 64 && ppClip?.height == 80, "缺省宽高自动从首帧像素测算", detail: "\(ppClip?.width ?? 0)x\(ppClip?.height ?? 0)")
+    check(ppClip?.top == 12, "缺省 top 自动从首帧透明通道测算", detail: "top=\(ppClip?.top ?? -1)")
+    check(ppClip?.frameMs == 50, "fps=20 自动换算为 frameMs=50", detail: "frameMs=\(ppClip?.frameMs ?? -1)")
+    check(ppClip?.loopMode == .pingpong, "loopMode=pingpong 解析正确")
+    check(ppClip?.effectiveWidth == 96 && ppClip?.effectiveHeight == 120, "单动画独立 scale 生效")
+
+    // extends 继承：子形象未声明 WORKING 与 pat，自动继承 base 且保留各自 root
+    check(skinManifest.variants(forState: .working) == ["base-work"], "extends 继承基础形象未覆盖的 WORKING 状态")
+    check(skinManifest.clip("base-work")?.root.standardizedFileURL.path == baseDir.standardizedFileURL.path, "继承 clip 保留基础形象目录 root（零拷贝）")
+    check(skinManifest.clip("cat-pingpong")?.root.standardizedFileURL.path == skinRoot.standardizedFileURL.path, "自有 clip 保留子形象目录 root")
+
+    // enabled: false 不进入随机池，但可显式试播
+    let idleVariants = skinManifest.variants(forState: .idle)
+    check(!idleVariants.contains("cat-disabled") && idleVariants.count == 2, "enabled=false 的片段不进入状态随机池")
+
+    // pingpong 往返播放与预读
+    let ppAnim = PetAnimation(manifest: skinManifest, random: { 0.0 })
+    ppAnim.applyOverlay(clip: "cat-pingpong", message: "往返测试", ttlMs: 10_000)
+    var seq: [String] = [ppAnim.currentFrame?.file ?? ""]
+    for _ in 0..<5 {
+        _ = ppAnim.advance(elapsedMs: 50)
+        seq.append(ppAnim.currentFrame?.file ?? "")
+    }
+    check(
+        seq == ["clips/cat_001.png", "clips/cat_002.png", "clips/cat_003.png", "clips/cat_002.png", "clips/cat_001.png", "clips/cat_002.png"],
+        "pingpong 往返循环按 0→1→2→1→0→1 推进",
+        detail: seq.joined(separator: ",")
+    )
+
+    // 显式试播允许播放 enabled=false 的 clip
+    ppAnim.applyOverlay(clip: "cat-disabled", message: "试播禁用片段", ttlMs: 1000)
+    check(ppAnim.clipName == "cat-disabled", "显式 clip 试播允许播放已禁用片段")
+
+    // 权重随机抽取：weight 9 vs 1
+    let weightManifestDir = tmpBase.appendingPathComponent("weight-test")
+    try writeTestPNG(to: weightManifestDir.appendingPathComponent("a.png"), width: 32, height: 32)
+    try writeTestPNG(to: weightManifestDir.appendingPathComponent("b.png"), width: 32, height: 32)
+    let weightJSON: [String: Any] = [
+        "formatVersion": 5,
+        "clips": [
+            "heavy": ["file": "a.png", "weight": 9],
+            "light": ["file": "b.png", "weight": 1],
+        ],
+        "states": ["IDLE": ["heavy", "light"]],
+        "actions": ["pat": ["heavy", "light"]],
+    ]
+    let weightURL = weightManifestDir.appendingPathComponent("pet-skin.json")
+    try JSONSerialization.data(withJSONObject: weightJSON).write(to: weightURL)
+    let (wManifest, _) = try PetManifest.load(from: weightURL)
+    let pickHeavy = PetAnimation(manifest: wManifest, random: { 0.85 })
+    pickHeavy.applyOverlay(action: "pat", message: nil, ttlMs: 1000)
+    check(pickHeavy.clipName == "heavy", "权重抽取：0.85 命中 9/10 权重片段")
+    let pickLight = PetAnimation(manifest: wManifest, random: { 0.95 })
+    pickLight.applyOverlay(action: "pat", message: nil, ttlMs: 1000)
+    check(pickLight.clipName == "light", "权重抽取：0.95 命中 1/10 权重片段")
+
+    // 无动作绑定时自动回落到 IDLE（不丢互动）
+    let fallbackAction = PetAnimation(manifest: wManifest, random: { 0.0 })
+    fallbackAction.applyOverlay(action: "feed", message: "投喂", ttlMs: 1000)
+    check(fallbackAction.bubbleMessage == "投喂" && !fallbackAction.clipName.isEmpty, "缺省互动动作自动回落 IDLE 播放气泡")
+
+    // replaceManifest 热切换：保留当前状态、文案与未读通知
+    let hotAnim = PetAnimation(manifest: manifest)
+    hotAnim.applyState(.working, message: "编译中", detail: "proj · 执行")
+    hotAnim.applyNotice(id: "n-keep", project: "proj", state: .success, title: "完成", detail: "ok")
+    hotAnim.replaceManifest(skinManifest)
+    check(hotAnim.state == .working && hotAnim.stateMessage == "编译中", "replaceManifest 保留当前状态与气泡文案")
+    check(hotAnim.notices.count == 1 && hotAnim.notices[0].id == "n-keep", "replaceManifest 保留未读完成通知")
+    check(hotAnim.clipName == "base-work", "replaceManifest 自动切换到新形象对应状态素材")
+
+    // FrameStore 跨 root 解码、purge 清缓存与符号链接逃逸拦截
+    let store = FrameStore(root: skinRoot, baseSize: 120)
+    check(store.cgImage(for: "clips/cat_001.png", in: skinRoot) != nil, "FrameStore 正常解码自有序列帧")
+    check(store.cgImage(for: "working/work_001.png", in: baseDir) != nil, "FrameStore 正常解码 extends 继承的基础帧")
+    let outsideFile = tmpBase.appendingPathComponent("secret.png")
+    try writeTestPNG(to: outsideFile, width: 16, height: 16)
+    let escapeLink = skinDir.appendingPathComponent("clips/escape.png")
+    try FileManager.default.createSymbolicLink(at: escapeLink, withDestinationURL: outsideFile)
+    check(store.cgImage(for: "clips/escape.png", in: skinRoot) == nil, "FrameStore 拦截指向目录外的符号链接逃逸")
+    check(store.cgImage(for: "../secret.png", in: skinRoot) == nil, "FrameStore 拦截 .. 路径穿越")
+    store.purge()
+    check(store.cgImage(for: "clips/cat_001.png", in: skinRoot) != nil, "FrameStore purge() 清空后可重新懒加载解码")
+
+    // 零配置无 JSON 目录约定自动扫描
+    let scanDir = tmpBase.appendingPathComponent("auto-scan-skin")
+    try writeTestPNG(to: scanDir.appendingPathComponent("idle/cat_001.png"), width: 40, height: 50)
+    try writeTestPNG(to: scanDir.appendingPathComponent("idle/cat_002.png"), width: 40, height: 50)
+    try writeTestPNG(to: scanDir.appendingPathComponent("pat/happy.png"), width: 40, height: 50)
+    let (scanned, _) = try PetManifest.load(from: scanDir)
+    check(scanned.variants(forState: .idle).count == 1, "无 JSON 目录扫描将同前缀图片聚合成一段 IDLE 序列帧")
+    let scannedIdleClip = scanned.clip(scanned.variants(forState: .idle)[0])
+    check(scannedIdleClip?.frames.count == 2, "自动扫描聚合成 2 帧序列", detail: "frames=\(scannedIdleClip?.frames.count ?? 0)")
+    check(scanned.variants(forAction: "pat").count == 1, "自动扫描识别 pat 子目录静图")
+
+    // PetHeadless 接收 skins / skin 热切换及损坏路径回退
+    final class SkinMemoryChannel: PetOutbound {
+        var sent: [[String: Any]] = []
+        func send(_ payload: [String: Any]) { sent.append(payload) }
+    }
+    let ch = SkinMemoryChannel()
+    let tmpLayout = PetLayoutStore(url: tmpBase.appendingPathComponent("headless-layout.json"))
+    let (baseLoaded, _) = try PetManifest.load(from: baseURL)
+    let headless = PetHeadless(manifest: baseLoaded, layout: tmpLayout, channel: ch, builtinManifestURL: baseURL)
+    _ = headless.apply(["v": 1, "kind": "state", "state": "WORKING", "message": "干活"])
+    _ = headless.apply([
+        "v": 1, "kind": "skins", "active": "pixel-cat",
+        "skins": [
+            ["id": "builtin", "name": "内置", "builtin": true],
+            ["id": "pixel-cat", "name": "像素小猫", "builtin": false],
+        ],
+    ])
+    _ = headless.apply([
+        "v": 1, "kind": "skin", "id": "pixel-cat",
+        "manifestPath": skinURL.path,
+        "fallbackManifestPath": baseURL.path,
+    ])
+    check((headless.snapshot["skin"] as? String) == "pixel-cat", "PetHeadless 热切换 skin 生效")
+    check((headless.snapshot["renderMode"] as? String) == "pixel", "PetHeadless 同步新形象 renderMode")
+    check((headless.snapshot["state"] as? String) == "WORKING", "PetHeadless 热切换保留当前状态")
+    check((headless.snapshot["skinsCount"] as? Int) == 2, "PetHeadless 同步 skins 列表数量")
+    // 传入不存在路径 → 自动回退内置且不报协议 error
+    _ = headless.apply([
+        "v": 1, "kind": "skin", "id": "broken-skin",
+        "manifestPath": tmpBase.appendingPathComponent("missing/pet-skin.json").path,
+        "fallbackManifestPath": baseURL.path,
+    ])
+    check((headless.snapshot["skin"] as? String) == "builtin", "PetHeadless 损坏形象路径自动回退 builtin")
+    check(ch.sent.isEmpty, "PetHeadless 处理 skin/skins 及其回退不得输出 error")
+}
+
+// 13) 加权无放回洗牌袋、全量 88/88 覆盖、禁用排除、多状态定时轮换、旧包 DISCONNECTED 兼容与 Headless 自动浮层
+do {
+    // 13a) 真实内置素材包：6 状态无 DISCONNECTED、88/88 动画全量启用、连续 88 次 autoInteract 100% 无遗漏覆盖
+    let packURL: URL = {
+        if let fixturePath = ProcessInfo.processInfo.environment["DSH_ASSISTANT_CONFIG_FIXTURE"] {
+            return URL(fileURLWithPath: fixturePath)
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .appendingPathComponent("assets/pack/pet-manifest.json")
+        }
+        return URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent("assets/pack/pet-manifest.json")
+    }()
+    let (builtinManifest, _) = try PetManifest.load(from: packURL)
+    check(builtinManifest.declaredStates.count == 6 && !builtinManifest.declaredStates.contains("DISCONNECTED"),
+          "真实内置素材包收敛为 6 状态且无 DISCONNECTED", detail: builtinManifest.declaredStates.joined(separator: ","))
+    check(builtinManifest.enabledClipNames.count == 88,
+          "真实内置素材包 88/88 动画均处于启用态", detail: "\(builtinManifest.enabledClipNames.count)")
+
+    let formerDisconnectedIdle = ["afk-motion", "daily-fishing-motion", "daily-pajama-motion", "daily-shower-motion", "night-motion", "sleep-motion"]
+    let formerDisconnectedWaiting = ["work-sleep-motion", "weather-snow-motion"]
+    for id in formerDisconnectedIdle {
+        check(builtinManifest.variants(forState: .idle).contains(id), "原 DISCONNECTED 动画 \(id) 已并入 IDLE")
+    }
+    for id in formerDisconnectedWaiting {
+        check(builtinManifest.variants(forState: .waiting).contains(id), "原 DISCONNECTED 动画 \(id) 已并入 WAITING")
+    }
+    check(builtinManifest.variants(forState: .success).contains("festival-mid-autumn-motion"),
+          "festival-mid-autumn-motion 已并入 SUCCESS")
+    check(builtinManifest.variants(forAction: "feed").contains("festival-mid-autumn-motion"),
+          "festival-mid-autumn-motion 保留在 actions.feed")
+
+    // 确定性伪随机序列：验证全量洗牌袋连续 88 次 100% 覆盖全部启用动画（无重复无遗漏）
+    final class DeterministicLCG {
+        private var state: UInt64 = 0x1234_5678_9ABC_DEF0
+        func next() -> Double {
+            state = state &* 6364136223846793005 &+ 1442695040888963407
+            return Double((state >> 33) & 0x7FFF_FFFF) / Double(0x8000_0000)
+        }
+    }
+    let rng = DeterministicLCG()
+    let fullAuto = PetAnimation(manifest: builtinManifest, random: rng.next)
+    fullAuto.autoInteractChance = 1.0
+    fullAuto.idleRotateMs = 0
+    fullAuto.applyState(.idle, message: "待机中", detail: nil)
+
+    var firstCycleClips: [String] = []
+    var seenActions = Set<String>()
+    for _ in 0..<builtinManifest.enabledClipNames.count {
+        _ = fullAuto.advance(elapsedMs: fullAuto.autoInteractMs)
+        if let payload = fullAuto.takeAutoInteractionPayload(), let clip = payload.clip {
+            firstCycleClips.append(clip)
+            seenActions.insert(payload.action)
+        }
+    }
+    check(firstCycleClips.count == 88 && Set(firstCycleClips).count == 88,
+          "autoInteract 连续触发 88 次 100% 覆盖全部 88 组内置动画（无遗漏无重复）",
+          detail: "count=\(firstCycleClips.count) unique=\(Set(firstCycleClips).count)")
+    check(seenActions.isSuperset(of: ["pat", "poke", "feed", "praise", "auto"]),
+          "autoInteract 同时覆盖 4 互动（含 poke）与纯状态动画（action=auto）",
+          detail: seenActions.sorted().joined(separator: ","))
+    let allPokeCovered = builtinManifest.variants(forAction: "poke").allSatisfy { Set(firstCycleClips).contains($0) }
+    check(allPokeCovered, "全部 poke 动画均被 autoInteract 覆盖")
+    let allFormerCovered = (formerDisconnectedIdle + formerDisconnectedWaiting + ["festival-mid-autumn-motion"])
+        .allSatisfy { Set(firstCycleClips).contains($0) }
+    check(allFormerCovered, "原 DISCONNECTED 的 9 组动画全部被 autoInteract 覆盖")
+
+    // 第二轮同样 88/88 覆盖，且跨轮边界不紧接着重复上一轮最后一个片段
+    var secondCycleClips: [String] = []
+    for _ in 0..<builtinManifest.enabledClipNames.count {
+        _ = fullAuto.advance(elapsedMs: fullAuto.autoInteractMs)
+        if let payload = fullAuto.takeAutoInteractionPayload(), let clip = payload.clip {
+            secondCycleClips.append(clip)
+        }
+    }
+    check(Set(secondCycleClips).count == 88, "第二轮重洗同样 100% 覆盖全部 88 组动画")
+    check(secondCycleClips.first != firstCycleClips.last, "洗牌袋跨轮重洗时避开上一轮末尾片段",
+          detail: "prevLast=\(firstCycleClips.last ?? "-") nextFirst=\(secondCycleClips.first ?? "-")")
+
+    // 13b) 禁用某动画（enabled: false）后绝不进入 autoInteract、状态轮换与动作洗牌袋
+    let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("dsh-bag-check-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+    try writeTestPNG(to: tmpDir.appendingPathComponent("a.png"), width: 40, height: 40)
+    try writeTestPNG(to: tmpDir.appendingPathComponent("b.png"), width: 40, height: 40)
+    try writeTestPNG(to: tmpDir.appendingPathComponent("c.png"), width: 40, height: 40)
+    try writeTestPNG(to: tmpDir.appendingPathComponent("off.png"), width: 40, height: 40)
+    let bagJSON: [String: Any] = [
+        "formatVersion": 5,
+        "clips": [
+            "c-a": ["file": "a.png", "weight": 3],
+            "c-b": ["file": "b.png", "weight": 1],
+            "c-c": ["file": "c.png", "weight": 2],
+            "c-off": ["file": "off.png", "enabled": false],
+        ],
+        "states": [
+            "IDLE": ["c-a", "c-b", "c-off"],
+            "WORKING": ["c-a", "c-b", "c-c", "c-off"],
+            "THINKING": ["c-a", "c-b"],
+            "WAITING": ["c-b", "c-c"],
+        ],
+        "actions": [
+            "poke": ["c-c", "c-off"],
+        ],
+    ]
+    let bagURL = tmpDir.appendingPathComponent("pet-skin.json")
+    try JSONSerialization.data(withJSONObject: bagJSON).write(to: bagURL)
+    let (bagManifest, _) = try PetManifest.load(from: bagURL)
+
+    let disabledGuard = PetAnimation(manifest: bagManifest, random: rng.next)
+    disabledGuard.autoInteractChance = 1.0
+    disabledGuard.idleRotateMs = 0
+    disabledGuard.applyState(.idle, message: "待机", detail: nil)
+    var seenInAuto: [String] = []
+    for _ in 0..<3 {
+        _ = disabledGuard.advance(elapsedMs: disabledGuard.autoInteractMs)
+        if let p = disabledGuard.takeAutoInteractionPayload(), let c = p.clip { seenInAuto.append(c) }
+    }
+    check(Set(seenInAuto) == Set(["c-a", "c-b", "c-c"]),
+          "enabled=false 的片段绝不进入 autoInteract 洗牌袋，其余 3 组 100% 覆盖",
+          detail: seenInAuto.joined(separator: ","))
+    var seenPoke = Set<String>()
+    for _ in 0..<6 {
+        disabledGuard.applyOverlay(action: "poke", message: "戳", ttlMs: 100)
+        seenPoke.insert(disabledGuard.clipName)
+        _ = disabledGuard.advance(elapsedMs: 120)
+    }
+    check(seenPoke == Set(["c-c"]), "enabled=false 的片段绝不进入动作随机池", detail: seenPoke.sorted().joined(separator: ","))
+
+    // 13c) 多状态定时轮换（THINKING / WORKING / WAITING）：停留超间隔自动轮换，不因同状态刷文案重置，不打断浮层/脉冲
+    for state in [PetState.thinking, PetState.working, PetState.waiting] {
+        let rotator = PetAnimation(manifest: bagManifest, random: rng.next)
+        rotator.autoInteractMs = 0
+        rotator.idleRotateMs = 1_000
+        rotator.applyState(state, message: state.label, detail: "step 1")
+        let expectedCount = bagManifest.variants(forState: state).count
+        var visited = Set([rotator.clipName])
+        // 中途同状态刷新文案不应清零轮换计时
+        _ = rotator.advance(elapsedMs: 600)
+        rotator.applyState(state, message: state.label, detail: "step 2")
+        let changedOnRemainder = rotator.advance(elapsedMs: 400)
+        check(changedOnRemainder, "\(state.rawValue) 同状态更新文案不重置轮换计时，满间隔即换图")
+        visited.insert(rotator.clipName)
+        for _ in 0..<(expectedCount - 1) {
+            _ = rotator.advance(elapsedMs: 1_000)
+            visited.insert(rotator.clipName)
+        }
+        check(visited.count == expectedCount,
+              "\(state.rawValue) 定时轮换覆盖该状态全部 \(expectedCount) 组启用动画",
+              detail: visited.sorted().joined(separator: ","))
+
+        // 浮层或脉冲活跃期间不轮换打断
+        rotator.applyOverlay(clip: "c-c", message: "正在互动", ttlMs: 2_500)
+        _ = rotator.advance(elapsedMs: 1_500)
+        check(rotator.clipName == "c-c" && rotator.bubbleMessage == "正在互动",
+              "\(state.rawValue) 浮层播放期间不被定时轮换打断")
+    }
+
+    // 13d) replaceManifest 重置洗牌袋，切换到新清单后同样 100% 覆盖新清单启用动画
+    let swapped = PetAnimation(manifest: builtinManifest, random: rng.next)
+    swapped.autoInteractChance = 1.0
+    swapped.idleRotateMs = 0
+    _ = swapped.advance(elapsedMs: swapped.autoInteractMs)
+    _ = swapped.takeAutoInteractionPayload()
+    swapped.replaceManifest(bagManifest)
+    var postSwapSeen = Set<String>()
+    for _ in 0..<3 {
+        _ = swapped.advance(elapsedMs: swapped.autoInteractMs)
+        if let p = swapped.takeAutoInteractionPayload(), let c = p.clip { postSwapSeen.insert(c) }
+    }
+    check(postSwapSeen == Set(["c-a", "c-b", "c-c"]),
+          "replaceManifest 清空旧洗牌袋并 100% 覆盖新形象启用动画",
+          detail: postSwapSeen.sorted().joined(separator: ","))
+
+    // 13e) Swift PetManifest 兼容旧版外部包 DISCONNECTED 键与 disconnected/ 子目录（自动并入 IDLE）
+    let legacyJSONDir = tmpDir.appendingPathComponent("legacy-json")
+    try writeTestPNG(to: legacyJSONDir.appendingPathComponent("disconnected/nap.png"), width: 40, height: 40)
+    try writeTestPNG(to: legacyJSONDir.appendingPathComponent("idle/stand.png"), width: 40, height: 40)
+    let legacyJSON: [String: Any] = [
+        "formatVersion": 5,
+        "clips": [
+            "stand": ["file": "idle/stand.png"],
+            "nap": ["file": "disconnected/nap.png"],
+        ],
+        "states": [
+            "IDLE": ["stand"],
+            "DISCONNECTED": ["nap"],
+        ],
+    ]
+    let legacyURL = legacyJSONDir.appendingPathComponent("pet-skin.json")
+    try JSONSerialization.data(withJSONObject: legacyJSON).write(to: legacyURL)
+    let (legacyManifest, _) = try PetManifest.load(from: legacyURL)
+    check(!legacyManifest.declaredStates.contains("DISCONNECTED"), "旧版 JSON 的 DISCONNECTED 键不再独立暴露")
+    check(Set(legacyManifest.variants(forState: .idle)) == Set(["stand", "nap"]),
+          "旧版 JSON 的 DISCONNECTED 动画自动并入 IDLE",
+          detail: legacyManifest.variants(forState: .idle).joined(separator: ","))
+
+    let legacyScanDir = tmpDir.appendingPathComponent("legacy-scan")
+    try writeTestPNG(to: legacyScanDir.appendingPathComponent("disconnected/sleep_001.png"), width: 40, height: 40)
+    try writeTestPNG(to: legacyScanDir.appendingPathComponent("disconnected/sleep_002.png"), width: 40, height: 40)
+    let (legacyScanned, _) = try PetManifest.load(from: legacyScanDir)
+    check(!legacyScanned.declaredStates.contains("DISCONNECTED"), "旧版无 JSON 扫描不产生 DISCONNECTED 键")
+    check(legacyScanned.variants(forState: .idle).count == 1,
+          "旧版无 JSON 目录的 disconnected/ 序列帧自动并入 IDLE",
+          detail: legacyScanned.variants(forState: .idle).joined(separator: ","))
+
+    // 13f) PetHeadless 兼容纯 clip 自动浮层（保留状态气泡文案）、带 action+clip 浮层与旧版无 clip 浮层
+    final class AutoHeadlessChannel: PetOutbound {
+        var sent: [[String: Any]] = []
+        func send(_ payload: [String: Any]) { sent.append(payload) }
+    }
+    let autoCh = AutoHeadlessChannel()
+    let autoLayout = PetLayoutStore(url: tmpDir.appendingPathComponent("auto-headless-layout.json"))
+    let autoHeadless = PetHeadless(manifest: bagManifest, layout: autoLayout, channel: autoCh)
+    _ = autoHeadless.apply(["v": 1, "kind": "state", "state": "WORKING", "message": "正在跑测试"])
+    _ = autoHeadless.apply(["v": 1, "kind": "overlay", "clip": "c-c", "ttlMs": 4000])
+    check((autoHeadless.snapshot["clip"] as? String) == "c-c", "PetHeadless 支持纯 clip 自动浮层精确播片段")
+    check((autoHeadless.snapshot["bubble"] as? String) == "正在跑测试", "纯 clip 自动浮层不覆盖当前任务状态文案")
+    _ = autoHeadless.apply(["v": 1, "kind": "overlay", "action": "poke", "clip": "c-c", "message": "戳什么戳", "ttlMs": 4000])
+    check((autoHeadless.snapshot["clip"] as? String) == "c-c" && (autoHeadless.snapshot["bubble"] as? String) == "戳什么戳",
+          "PetHeadless 支持 action+clip 互动浮层")
+    _ = autoHeadless.apply(["v": 1, "kind": "overlay", "action": "poke", "message": "旧协议无 clip", "ttlMs": 4000])
+    check((autoHeadless.snapshot["clip"] as? String) == "c-c" && (autoHeadless.snapshot["bubble"] as? String) == "旧协议无 clip",
+          "PetHeadless 向后兼容无 clip 的互动浮层")
+    check(autoCh.sent.isEmpty, "PetHeadless 处理各类自动浮层不得报协议 error")
 }
 
 print("")

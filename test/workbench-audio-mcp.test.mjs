@@ -19,6 +19,7 @@ import { createWorkbenchHandler, WORKBENCH_ENDPOINT } from '../src/workbench-end
 import { registerWorkbenchTools } from '../src/workbench-tools.js'
 import { createDshHostMcpTransport, createMcpStreamableHttpTransport } from '../src/workbench-dstn-mcp.js'
 import { mountWorkbench } from '../src/workbench-view.js'
+import { waitFor } from './helpers/pet-harness.mjs'
 
 const silentLogger = { info: () => {}, warn: () => {}, debug: () => {}, error: () => {} }
 
@@ -731,12 +732,18 @@ test('DSH 宿主零重登 DSTN MCP（dsh_host_mcp）：自动匹配 DeepShare �
         dstnServiceId: 'h20-ear-asr',
         slowRefinePollIntervalMs: 30,
       },
+      speech: {
+        routes: {
+          stream_asr: ['direct_h20', 'dstn_mcp', 'local_edge'],
+        },
+      },
     },
   })
 
+  let localAsr = null
   try {
     // 零密钥文件、零 Bearer Token、零 HMAC Secret、零 DSTN Token，直接复用 DSH 已登录会话！
-    const localAsr = createLocalAsrRunner({
+    localAsr = createLocalAsrRunner({
       ctx: fakeCtx,
       store,
       remoteSecretPath: missingSecretPath,
@@ -796,8 +803,8 @@ test('DSH 宿主零重登 DSTN MCP（dsh_host_mcp）：自动匹配 DeepShare �
     assert.equal(st.hasHmacSecret, false)
     assert.equal(st.hasDstnToken, false)
     assert.equal(st.dshHostMcp.matchedToolCount, 17)
-    await localAsr.stop()
   } finally {
+    await localAsr?.stop?.().catch(() => {})
     store.close()
     rmSync(dir, { recursive: true, force: true })
   }
@@ -2025,6 +2032,7 @@ test('桌面宠物兜底通知：H20 未接入时推送可点击宠物提示并�
   store.updateSettings({
     onboardingCompleted: true,
     audioSources: {
+      speech: { computeMesh: { enabled: true } },
       remoteAsr: {
         enabled: true,
         mode: 'auto',
@@ -2095,7 +2103,9 @@ test('桌面宠物兜底通知：H20 未接入时推送可点击宠物提示并�
     const dom = installMiniDom()
     let disposeView = null
     try {
+      const poolResponse = Promise.withResolvers()
       globalThis.fetch = (url, init) => {
+        if (String(url).endsWith('/audio/speech/mesh/pool')) return poolResponse.promise
         const target = String(url).startsWith('http') ? url : `http://127.0.0.1:${wbServer.address().port}${url}`
         return origFetch(target, init)
       }
@@ -2116,11 +2126,19 @@ test('桌面宠物兜底通知：H20 未接入时推送可点击宠物提示并�
       }
       const container = document.createElement('div')
       disposeView = mountWorkbench(container, { bridge: fakeBridge, deepshareRpc: null })
-      await new Promise((r) => setTimeout(r, 220))
-
-      const settingsModalBanner = container.walk((n) => n.dataset?.remoteAsrAlertBanner === 'settings')[0]
+      const settingsModalBanner = () => container.walk((n) => n.dataset?.remoteAsrAlertBanner === 'settings')[0]
         || document.body.walk((n) => n.dataset?.remoteAsrAlertBanner === 'settings')[0]
-      assert.ok(settingsModalBanner, '点击宠物通知切入工作台后应自动弹出「听觉设置」并展示 H20 接入提示')
+      assert.ok(await waitFor(settingsModalBanner), '点击宠物通知切入工作台后应自动弹出「听觉设置」并展示 H20 接入提示')
+
+      // 模拟刚打开就切走，算力池响应在卸载后才到达。
+      const slot = container.walk((n) => n.dataset?.speechMeshPoolSlot === 'true')[0]
+      assert.match(slot.textContent, /正在探测/)
+      const summary = slot.firstChild
+      disposeView()
+      disposeView = null
+      poolResponse.resolve(Response.json({ hostSupported: true, eligibleNodes: [] }))
+      await new Promise(setImmediate)
+      assert.ok(slot.firstChild === summary, '工作台卸载后不应再更新旧设置页')
     } finally {
       disposeView?.()
       globalThis.fetch = origFetch

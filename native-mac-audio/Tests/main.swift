@@ -450,6 +450,61 @@ do {
     check(closedShort && !gate.isStreamOpen, "tiny isolated burst closes promptly at shortBurstIdleCloseMs")
 }
 
+// 7. System Audio Music/Media Process Filter & Protocol Decoding
+do {
+    let defaults = MacSystemAudioProcessFilter.defaultExcludedBundleIds
+    check(
+        MacSystemAudioProcessFilter.shouldExcludeProcess(bundleId: "com.apple.Music", appName: "Music", enabled: true, blacklist: defaults),
+        "default filter excludes Apple Music"
+    )
+    check(
+        MacSystemAudioProcessFilter.shouldExcludeProcess(bundleId: "com.spotify.client", appName: "Spotify", enabled: true, blacklist: defaults),
+        "default filter excludes Spotify"
+    )
+    check(
+        MacSystemAudioProcessFilter.shouldExcludeProcess(bundleId: "com.spotify.client.helper", appName: "Spotify Helper", enabled: true, blacklist: defaults),
+        "default filter excludes Spotify helper subprocess"
+    )
+    check(
+        MacSystemAudioProcessFilter.shouldExcludeProcess(bundleId: "com.netease.163music", appName: "NeteaseMusic", enabled: true, blacklist: defaults),
+        "default filter excludes NeteaseMusic"
+    )
+    check(
+        MacSystemAudioProcessFilter.shouldExcludeProcess(bundleId: "com.tencent.QQMusicMac", appName: "QQMusic", enabled: true, blacklist: defaults),
+        "default filter excludes QQMusic"
+    )
+    check(
+        MacSystemAudioProcessFilter.shouldExcludeProcess(bundleId: "com.kugou.KugouMusic", appName: "KuGou", enabled: true, blacklist: defaults),
+        "default filter excludes KuGou"
+    )
+    check(
+        !MacSystemAudioProcessFilter.shouldExcludeProcess(bundleId: "com.google.Chrome", appName: "Google Chrome", enabled: true, blacklist: defaults),
+        "default filter preserves browser audio (Chrome)"
+    )
+    check(
+        !MacSystemAudioProcessFilter.shouldExcludeProcess(bundleId: "com.apple.Safari", appName: "Safari", enabled: true, blacklist: defaults),
+        "default filter preserves browser audio (Safari)"
+    )
+    check(
+        !MacSystemAudioProcessFilter.shouldExcludeProcess(bundleId: "com.electron.lark", appName: "Feishu", enabled: true, blacklist: defaults),
+        "default filter preserves meeting app (Feishu/Lark)"
+    )
+    check(
+        !MacSystemAudioProcessFilter.shouldExcludeProcess(bundleId: "us.zoom.xos", appName: "zoom.us", enabled: true, blacklist: defaults),
+        "default filter preserves meeting app (Zoom)"
+    )
+    check(
+        !MacSystemAudioProcessFilter.shouldExcludeProcess(bundleId: "com.apple.Music", appName: "Music", enabled: false, blacklist: defaults),
+        "disabling filter allows Apple Music"
+    )
+    check(
+        MacSystemAudioProcessFilter.shouldExcludeProcess(bundleId: nil, appName: "MyCustomPlayer", enabled: true, blacklist: ["MyCustomPlayer"]),
+        "custom process name blacklist matches appName"
+    )
+    let cmd = MacAudioProtocol.decodeCommand(from: #"{"v":1,"kind":"set_system_audio_filter","requestId":"f-1","excludeMusicApps":true,"excludedBundleIds":["com.apple.Music","com.spotify.client"]}"#)
+    check(cmd?.kind == "set_system_audio_filter" && cmd?.excludeMusicApps == true && cmd?.excludedBundleIds?.count == 2, "set_system_audio_filter command decodes cleanly")
+}
+
 print("[mac-audio-swift-tests] passed=\(passed) failed=\(failed)")
 if failed > 0 {
     exit(1)

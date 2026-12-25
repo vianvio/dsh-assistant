@@ -574,47 +574,55 @@ export function createRsiEngine({
   }
 
   /**
-   * 只读扫描专属小助理会话在过去窗口内的新增消息（绝不写入业务 L2 mem_*）。
+   * 只读扫描所有专属小助理会话在过去窗口内的新增消息（绝不写入业务 L2 mem_*）。
    */
   async function readAssistantChatDelta(windowStart, windowEnd) {
-    const bind = store.binding()
     const q = service('sessionQuery')
-    if (!bind?.sessionId || !q || typeof q.readSession !== 'function') {
+    const listed = store.listAssistantSessions?.() ?? []
+    const sessionIds = [...new Set([
+      ...(store.binding?.()?.sessionId ? [String(store.binding().sessionId)] : []),
+      ...listed.map((item) => String(item?.sessionId ?? '').trim()).filter(Boolean),
+    ])]
+    if (!sessionIds.length || !q || typeof q.readSession !== 'function') {
       return { snippets: [], heuristicFrictionCount: 0 }
     }
     const startMs = Date.parse(windowStart)
     const endMs = Date.parse(windowEnd)
-    try {
-      const snap = await q.readSession(bind.sessionId)
-      const events = Array.isArray(snap?.events) ? snap.events : []
-      const snippets = []
-      let heuristicFrictionCount = 0
-      let totalChars = 0
-      for (const ev of events) {
-        const ts = Number(ev?.time)
-        if (Number.isFinite(ts) && (ts < startMs || ts > endMs)) continue
-        if (ev?.type !== 'user/message' && ev?.type !== 'assistant/message') continue
-        const text = extractTextFromSessionEvent(ev)
-        if (!text || text.startsWith('<system-reminder>') || text.startsWith('Time sampled')) continue
-        const role = ev.type === 'user/message' ? 'user' : 'assistant'
-        const clipped = text.slice(0, 420)
-        const isFriction = role === 'user' && CHAT_FRICTION_PATTERNS.some((re) => re.test(clipped))
-        if (isFriction) heuristicFrictionCount += 1
-        if (totalChars + clipped.length <= 5500) {
-          snippets.push({
-            refId: `chat:seq:${ev.seq ?? snippets.length}`,
-            role,
-            text: clipped,
-            likelyFriction: isFriction,
-          })
-          totalChars += clipped.length
+    const snippets = []
+    let heuristicFrictionCount = 0
+    let totalChars = 0
+    for (const sid of sessionIds) {
+      if (totalChars >= 5500) break
+      try {
+        const snap = await q.readSession(sid)
+        const events = Array.isArray(snap?.events) ? snap.events : []
+        for (const ev of events) {
+          const ts = Number(ev?.time)
+          if (Number.isFinite(ts) && (ts < startMs || ts > endMs)) continue
+          if (ev?.type !== 'user/message' && ev?.type !== 'assistant/message') continue
+          const text = extractTextFromSessionEvent(ev)
+          if (!text || text.startsWith('<system-reminder>') || text.startsWith('Time sampled')) continue
+          const role = ev.type === 'user/message' ? 'user' : 'assistant'
+          const clipped = text.slice(0, 420)
+          const isFriction = role === 'user' && CHAT_FRICTION_PATTERNS.some((re) => re.test(clipped))
+          if (isFriction) heuristicFrictionCount += 1
+          if (totalChars + clipped.length <= 5500) {
+            snippets.push({
+              refId: sessionIds.length > 1
+                ? `chat:${sid.slice(0, 8)}:seq:${ev.seq ?? snippets.length}`
+                : `chat:seq:${ev.seq ?? snippets.length}`,
+              role,
+              text: clipped,
+              likelyFriction: isFriction,
+            })
+            totalChars += clipped.length
+          }
         }
+      } catch (err) {
+        logger?.debug?.(`dsh-assistant: 只读扫描小助理专属会话(${sid})元反馈跳过: ${err?.message ?? err}`)
       }
-      return { snippets, heuristicFrictionCount }
-    } catch (err) {
-      logger?.debug?.(`dsh-assistant: 只读扫描小助理专属会话元反馈跳过: ${err?.message ?? err}`)
-      return { snippets: [], heuristicFrictionCount: 0 }
     }
+    return { snippets, heuristicFrictionCount }
   }
 
   /**

@@ -1,4 +1,5 @@
 import Foundation
+import AppKit
 import CoreAudio
 
 public struct MacSystemAudioStatus: Sendable {
@@ -6,27 +7,47 @@ public struct MacSystemAudioStatus: Sendable {
     public let active: Bool
     public let detail: String?
     public let fallbackReason: String?
+    public let excludeMusicApps: Bool
+    public let excludedApps: [String]
+    public let excludedProcessCount: Int
 
-    public init(supported: Bool, active: Bool, detail: String? = nil, fallbackReason: String? = nil) {
+    public init(
+        supported: Bool,
+        active: Bool,
+        detail: String? = nil,
+        fallbackReason: String? = nil,
+        excludeMusicApps: Bool = true,
+        excludedApps: [String] = [],
+        excludedProcessCount: Int = 0
+    ) {
         self.supported = supported
         self.active = active
         self.detail = detail
         self.fallbackReason = fallbackReason
+        self.excludeMusicApps = excludeMusicApps
+        self.excludedApps = excludedApps
+        self.excludedProcessCount = excludedProcessCount
     }
 }
 
 /// macOS 14.2+ Core Audio Process Tap system-audio loopback capturer.
-/// Captures all system output audio (excluding our own PID), resamples to 16kHz mono Float32,
-/// and feeds `ringBuffer`. On macOS < 14.2 or missing System Audio Recording TCC permission,
-/// degrades gracefully and non-blockingly so Built-in Mic capture always proceeds.
+/// Captures all system output audio (excluding our own PID and configured music-player processes),
+/// resamples to 16kHz mono Float32, and feeds `ringBuffer`. Dynamically watches CoreAudio process list
+/// so newly launched music players are excluded without interrupting meeting capture.
 public final class MacSystemAudioLoopback {
     public let ringBuffer: MacPcmRingBuffer
     public var logHandler: ((String) -> Void)?
+    public var onFilterStatusChanged: ((MacSystemAudioStatus) -> Void)?
 
     private let lock = NSLock()
+    private let refreshQueue = DispatchQueue(label: "io.github.dsh-assistant.mac-audio.tap-filter", qos: .utility)
     private var tapID: AudioObjectID = kAudioObjectUnknown
     private var aggregateID: AudioObjectID = kAudioObjectUnknown
     private var ioProcID: AudioDeviceIOProcID?
+    private var processListListenerBlock: AudioObjectPropertyListenerBlock?
+    private var excludeMusicAppsEnabled: Bool = true
+    private var excludedBlacklist: [String] = MacSystemAudioProcessFilter.defaultExcludedBundleIds
+    private var activeExcludedProcessObjectIDs: Set<AudioObjectID> = []
     private var currentStatus: MacSystemAudioStatus
 
     public init(ringBuffer: MacPcmRingBuffer = MacPcmRingBuffer(capacitySamples: 16000 * 4)) {
@@ -53,6 +74,46 @@ public final class MacSystemAudioLoopback {
         return currentStatus
     }
 
+    public func updateProcessFilter(enabled: Bool, blacklist: [String]?) -> MacSystemAudioStatus {
+        lock.lock()
+        let prevEnabled = excludeMusicAppsEnabled
+        let prevList = excludedBlacklist
+        excludeMusicAppsEnabled = enabled
+        if let list = blacklist {
+            excludedBlacklist = MacSystemAudioProcessFilter.normalizeBlacklist(list)
+        }
+        let changed = (prevEnabled != excludeMusicAppsEnabled) || (prevList != excludedBlacklist)
+        let isRunning = currentStatus.active
+        if !isRunning {
+            currentStatus = MacSystemAudioStatus(
+                supported: currentStatus.supported,
+                active: false,
+                detail: currentStatus.detail,
+                fallbackReason: currentStatus.fallbackReason,
+                excludeMusicApps: excludeMusicAppsEnabled,
+                excludedApps: [],
+                excludedProcessCount: 0
+            )
+            let snap = currentStatus
+            lock.unlock()
+            return snap
+        }
+        if !changed {
+            let snap = currentStatus
+            lock.unlock()
+            return snap
+        }
+        if #available(macOS 14.2, *) {
+            let refreshed = startProcessTapLocked()
+            lock.unlock()
+            return refreshed
+        } else {
+            let snap = currentStatus
+            lock.unlock()
+            return snap
+        }
+    }
+
     public func start() -> MacSystemAudioStatus {
         lock.lock()
         defer { lock.unlock() }
@@ -63,7 +124,8 @@ public final class MacSystemAudioLoopback {
                 supported: false,
                 active: false,
                 detail: "当前 macOS 版本低于 14.2，自动降级为纯内置麦克风收音",
-                fallbackReason: "macos_version_unsupported"
+                fallbackReason: "macos_version_unsupported",
+                excludeMusicApps: excludeMusicAppsEnabled
             )
             return currentStatus
         }
@@ -77,7 +139,71 @@ public final class MacSystemAudioLoopback {
         teardownLocked()
         ringBuffer.clear()
         if #available(macOS 14.2, *) {
-            currentStatus = MacSystemAudioStatus(supported: true, active: false, detail: nil, fallbackReason: nil)
+            currentStatus = MacSystemAudioStatus(
+                supported: true,
+                active: false,
+                detail: nil,
+                fallbackReason: nil,
+                excludeMusicApps: excludeMusicAppsEnabled,
+                excludedApps: [],
+                excludedProcessCount: 0
+            )
+        }
+    }
+
+    @available(macOS 14.2, *)
+    private func collectExcludedAudioProcessesLocked() -> (objectIDs: [AudioObjectID], matchedApps: [String]) {
+        var excludeList: [AudioObjectID] = []
+        var seenObjIDs = Set<AudioObjectID>()
+        if let selfObj = translatePIDToProcessObject(pid: ProcessInfo.processInfo.processIdentifier),
+           selfObj != kAudioObjectUnknown {
+            excludeList.append(selfObj)
+            seenObjIDs.insert(selfObj)
+        }
+        guard excludeMusicAppsEnabled, !excludedBlacklist.isEmpty else {
+            return (excludeList, [])
+        }
+        var matchedApps: [String] = []
+        var seenLabels = Set<String>()
+        for objID in enumerateAudioProcessObjects() {
+            if seenObjIDs.contains(objID) { continue }
+            let bid = queryProcessBundleID(processObjectID: objID)
+            let pid = queryProcessPID(processObjectID: objID)
+            let runningApp = pid.flatMap { NSRunningApplication(processIdentifier: $0) }
+            let resolvedBid = (bid?.isEmpty == false ? bid : runningApp?.bundleIdentifier)
+            let appName = runningApp?.localizedName
+            if MacSystemAudioProcessFilter.shouldExcludeProcess(
+                bundleId: resolvedBid,
+                appName: appName,
+                enabled: excludeMusicAppsEnabled,
+                blacklist: excludedBlacklist
+            ) {
+                excludeList.append(objID)
+                seenObjIDs.insert(objID)
+                let label = (resolvedBid?.isEmpty == false ? resolvedBid! : (appName ?? "pid:\(pid ?? 0)"))
+                if seenLabels.insert(label).inserted {
+                    matchedApps.append(label)
+                }
+            }
+        }
+        return (excludeList, matchedApps)
+    }
+
+    @available(macOS 14.2, *)
+    private func handleProcessListChanged() {
+        var updatedStatus: MacSystemAudioStatus?
+        lock.lock()
+        if currentStatus.active {
+            let (nextObjIDs, matchedApps) = collectExcludedAudioProcessesLocked()
+            let nextSet = Set(nextObjIDs)
+            if nextSet != activeExcludedProcessObjectIDs {
+                logHandler?("[mac-audio] Audio process list changed; refreshing Process Tap exclusions (excluded=\(matchedApps.joined(separator: ",")))")
+                updatedStatus = startProcessTapLocked()
+            }
+        }
+        lock.unlock()
+        if let st = updatedStatus {
+            onFilterStatusChanged?(st)
         }
     }
 
@@ -86,12 +212,9 @@ public final class MacSystemAudioLoopback {
         teardownLocked()
         ringBuffer.clear()
 
-        // Exclude our own PID from the global stereo tap to prevent any self-feedback
-        var excludeList: [AudioObjectID] = []
-        if let selfObj = translatePIDToProcessObject(pid: ProcessInfo.processInfo.processIdentifier),
-           selfObj != kAudioObjectUnknown {
-            excludeList.append(selfObj)
-        }
+        // Exclude our own PID + matched music player processes from the global stereo tap
+        let (excludeList, matchedApps) = collectExcludedAudioProcessesLocked()
+        activeExcludedProcessObjectIDs = Set(excludeList)
 
         let tapDesc = CATapDescription(stereoGlobalTapButExcludeProcesses: excludeList)
         tapDesc.name = "DSHAssistantSystemTap"
@@ -233,17 +356,61 @@ public final class MacSystemAudioLoopback {
             return currentStatus
         }
 
-        logHandler?("[mac-audio] Process Tap active (sr=\(Int(tapSampleRate))Hz ch=\(tapChannels))")
+        installProcessListListenerLocked()
+        let filterSummary = matchedApps.isEmpty ? "" : "（已排除音乐应用：\(matchedApps.joined(separator: ", "))）"
+        logHandler?("[mac-audio] Process Tap active (sr=\(Int(tapSampleRate))Hz ch=\(tapChannels) excludedApps=\(matchedApps.count))")
         currentStatus = MacSystemAudioStatus(
             supported: true,
             active: true,
-            detail: "系统音频回环运行中",
-            fallbackReason: nil
+            detail: "系统音频回环运行中\(filterSummary)",
+            fallbackReason: nil,
+            excludeMusicApps: excludeMusicAppsEnabled,
+            excludedApps: matchedApps,
+            excludedProcessCount: matchedApps.count
         )
         return currentStatus
     }
 
+    @available(macOS 14.2, *)
+    private func installProcessListListenerLocked() {
+        guard processListListenerBlock == nil else { return }
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyProcessObjectList,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            self?.handleProcessListChanged()
+        }
+        let status = AudioObjectAddPropertyListenerBlock(
+            AudioObjectID(kAudioObjectSystemObject),
+            &addr,
+            refreshQueue,
+            block
+        )
+        if status == noErr {
+            processListListenerBlock = block
+        }
+    }
+
     private func teardownLocked() {
+        if #available(macOS 14.2, *) {
+            if let block = processListListenerBlock {
+                var addr = AudioObjectPropertyAddress(
+                    mSelector: kAudioHardwarePropertyProcessObjectList,
+                    mScope: kAudioObjectPropertyScopeGlobal,
+                    mElement: kAudioObjectPropertyElementMain
+                )
+                _ = AudioObjectRemovePropertyListenerBlock(
+                    AudioObjectID(kAudioObjectSystemObject),
+                    &addr,
+                    refreshQueue,
+                    block
+                )
+                processListListenerBlock = nil
+            }
+        }
+        activeExcludedProcessObjectIDs.removeAll()
         if let procID = ioProcID, aggregateID != kAudioObjectUnknown {
             _ = AudioDeviceStop(aggregateID, procID)
             _ = AudioDeviceDestroyIOProcID(aggregateID, procID)
@@ -259,6 +426,57 @@ public final class MacSystemAudioLoopback {
                 tapID = kAudioObjectUnknown
             }
         }
+    }
+
+    @available(macOS 14.2, *)
+    private func enumerateAudioProcessObjects() -> [AudioObjectID] {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyProcessObjectList,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size) == noErr,
+              size >= MemoryLayout<AudioObjectID>.size else {
+            return []
+        }
+        let count = Int(size) / MemoryLayout<AudioObjectID>.size
+        var ids = [AudioObjectID](repeating: kAudioObjectUnknown, count: count)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &ids) == noErr else {
+            return []
+        }
+        return ids.filter { $0 != kAudioObjectUnknown }
+    }
+
+    @available(macOS 14.2, *)
+    private func queryProcessBundleID(processObjectID: AudioObjectID) -> String? {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioProcessPropertyBundleID,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var cfStr: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        guard AudioObjectGetPropertyData(processObjectID, &addr, 0, nil, &size, &cfStr) == noErr,
+              let unwrapped = cfStr?.takeRetainedValue() else {
+            return nil
+        }
+        return unwrapped as String
+    }
+
+    @available(macOS 14.2, *)
+    private func queryProcessPID(processObjectID: AudioObjectID) -> pid_t? {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioProcessPropertyPID,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var pidVal: pid_t = 0
+        var size = UInt32(MemoryLayout<pid_t>.size)
+        guard AudioObjectGetPropertyData(processObjectID, &addr, 0, nil, &size, &pidVal) == noErr, pidVal > 0 else {
+            return nil
+        }
+        return pidVal
     }
 
     @available(macOS 14.2, *)

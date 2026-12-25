@@ -92,6 +92,29 @@ export function createWorkbenchHandler(getCore, { archiveDir, logger = console }
       }
       if (method === 'GET' && route === '/search') return json(res, 200, core.search(url.searchParams.get('q') ?? ''))
       if (method === 'GET' && route === '/understanding') return json(res, 200, core.understandingStatus())
+      if (method === 'GET' && route === '/memory/novamem/status') return json(res, 200, core.novaMemoryStatus())
+      if (method === 'POST' && route === '/memory/novamem/query') return json(res, 200, await core.queryNovaMemory(await body()))
+      if (method === 'GET' && route === '/memory/novamem/snapshot') {
+        const ns = url.searchParams.get('namespace') || null
+        const includeText = url.searchParams.get('text') !== '0'
+        return json(res, 200, core.novaMemorySnapshot(ns, { includeText }))
+      }
+      if (method === 'POST' && route === '/memory/novamem/drain') {
+        const opts = req.headers['content-type'] ? await body().catch(() => ({})) : {}
+        return json(res, 200, await core.drainNovaMemory(opts?.namespace || null, opts))
+      }
+      if (method === 'PATCH' && route === '/memory/novamem/config') {
+        return json(res, 200, core.configureNovaMemory(await body()))
+      }
+      if (method === 'GET' && route === '/memory/novamem/mcp/services') {
+        return json(res, 200, await core.listNovaMemoryMcpServices({ force: url.searchParams.get('force') === '1' }))
+      }
+      if (method === 'POST' && route === '/memory/novamem/mcp/connect') {
+        return json(res, 200, await core.connectNovaMemoryMcpService(await body()))
+      }
+      if (method === 'POST' && route === '/memory/novamem/mcp/pair') {
+        return json(res, 200, await core.pairNovaMemoryMcpService(await body()))
+      }
       if (method === 'POST' && (route === '/understanding/refresh' || route === '/synthesis/refresh')) return json(res, 202, await core.refreshUnderstanding(await body()))
       if (method === 'POST' && route === '/understanding/rebuild') return json(res, 202, await core.rebuildMemory(await body()))
       if (method === 'POST' && route === '/materials') return json(res, 201, core.createMaterial(await body()))
@@ -105,7 +128,21 @@ export function createWorkbenchHandler(getCore, { archiveDir, logger = console }
       if (method === 'GET' && route === '/models') return json(res, 200, await core.models())
       if (method === 'PUT' && route === '/binding') return json(res, 200, await core.binding(await body()))
       if (method === 'PATCH' && route === '/settings') return json(res, 200, await core.updateSettings(await body()))
+      if (method === 'POST' && route === '/assistant-workspace/repair') return json(res, 200, await core.repairAssistantWorkspace(await body().catch(() => ({}))))
       if (method === 'POST' && route === '/assistant-session/ensure') return json(res, 200, await core.ensureDedicatedSession(await body().catch(() => ({}))))
+      if (method === 'GET' && route === '/assistant-sessions') {
+        return json(res, 200, await core.listAssistantSessions({ refresh: url.searchParams.get('refresh') === '1' }))
+      }
+      if (method === 'POST' && (route === '/assistant-sessions' || route === '/assistant-session/create')) {
+        return json(res, 201, await core.createAssistantSession(await body().catch(() => ({}))))
+      }
+      if (method === 'POST' && route === '/assistant-session/select') {
+        const input = await body()
+        return json(res, 200, await core.selectAssistantSession(input?.sessionId))
+      }
+      if (method === 'POST' && route === '/assistant-session/quick-reply') {
+        return json(res, 200, await core.quickReplyAssistantSession(await body().catch(() => ({}))))
+      }
       if (method === 'POST' && route === '/references/register') return json(res, 201, core.registerReference(await body()))
       if (method === 'GET' && route === '/proposals') {
         return json(res, 200, {
@@ -264,6 +301,18 @@ export function createWorkbenchHandler(getCore, { archiveDir, logger = console }
         const opts = req.headers['content-type'] ? await body().catch(() => ({})) : {}
         return json(res, 200, await core.refreshDailyTodos(opts))
       }
+      if (method === 'POST' && route === '/todos/schedule/authorize') {
+        const opts = req.headers['content-type'] ? await body().catch(() => ({})) : {}
+        return json(res, 200, await core.authorizeSystemSchedule(opts))
+      }
+      if (method === 'POST' && route === '/todos/feishu/auth/start') {
+        const opts = req.headers['content-type'] ? await body().catch(() => ({})) : {}
+        return json(res, 200, await core.startFeishuLogin(opts))
+      }
+      if (method === 'POST' && route === '/todos/feishu/auth/complete') {
+        const opts = req.headers['content-type'] ? await body().catch(() => ({})) : {}
+        return json(res, 200, await core.completeFeishuLogin(opts))
+      }
       if (method === 'POST' && route === '/todos/callback') return json(res, 200, core.receiveDailyTodoCallback(await body(), { channel: 'webhook', actor: 'webhook' }))
       if (method === 'GET' && route === '/todo-templates') {
         return json(res, 200, core.listDailyTodoTemplates({
@@ -331,6 +380,7 @@ export function createWorkbenchHandler(getCore, { archiveDir, logger = console }
         return json(res, 200, core.resolveSandboxQuarantine(decode(m[1]), await body()))
       }
       if ((m = /^\/todos\/([^/]+)\/callback$/.exec(route)) && method === 'POST') return json(res, 200, core.receiveDailyTodoCallback(await body(), { todoId: decode(m[1]), channel: 'webhook', actor: 'webhook' }))
+      if ((m = /^\/todos\/([^/]+)\/feedback$/.exec(route)) && method === 'POST') return json(res, 200, core.submitDailyTodoFeedback(decode(m[1]), await body()))
       if ((m = /^\/todos\/([^/]+)\/promote-ticket$/.exec(route)) && method === 'POST') {
         const opts = req.headers['content-type'] ? await body().catch(() => ({})) : {}
         return json(res, 201, await core.promoteDailyTodoToTicket(decode(m[1]), opts))
@@ -436,6 +486,16 @@ export function createWorkbenchHandler(getCore, { archiveDir, logger = console }
         const request = core.store.getRequest(decode(m[1]))
         if (!request) throw workbenchError('NOT_FOUND', '请求不存在', 404)
         return json(res, 200, request)
+      }
+      if ((m = /^\/assistant-sessions\/([^/]+)\/select$/.exec(route)) && method === 'POST') {
+        return json(res, 200, await core.selectAssistantSession(decode(m[1])))
+      }
+      if ((m = /^\/assistant-sessions\/([^/]+)$/.exec(route)) && method === 'PATCH') {
+        const input = await body()
+        return json(res, 200, await core.renameAssistantSession(decode(m[1]), input?.title))
+      }
+      if ((m = /^\/assistant-sessions\/([^/]+)$/.exec(route)) && method === 'DELETE') {
+        return json(res, 200, await core.removeAssistantSession(decode(m[1]), { archive: url.searchParams.get('archive') === '1' }))
       }
       if ((m = /^\/items\/([^/]+)$/.exec(route)) && method === 'PATCH') return json(res, 200, core.updateItem(decode(m[1]), await body()))
       if ((m = /^\/evidence\/([^/]+)$/.exec(route)) && method === 'GET') {

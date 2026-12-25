@@ -4,7 +4,7 @@
 
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -1946,6 +1946,78 @@ test('Schema v12 -> v13 无损迁移：平滑补齐 llm_usage_ledger.outcome 列
       store.close()
     }
   } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('星河启智兼容：PROJECT_NOT_FOUND 判定为不可恢复错误，分析会话自动无损自愈 detached .agent/project.json 并重建重试', async () => {
+  assert.equal(isUnrecoverableSessionError({ code: 'PROJECT_NOT_FOUND', message: '项目已不存在或已解除绑定，请刷新列表。' }), true)
+  assert.equal(isUnrecoverableSessionError(new Error('项目已不存在或已解除绑定，请刷新列表。')), true)
+
+  const dir = makeTmpDir('dsh-analysis-sciverse-')
+  const analysisDir = join(dir, HIDDEN_ANALYSIS_DIR_NAME)
+  const store = createMemoryStore({ filePath: ':memory:', logger: silentLogger })
+  try {
+    // 预置失效的 detached project.json 在 .analysis-workspace 下
+    const metaDir = join(analysisDir, '.agent')
+    mkdirSync(metaDir, { recursive: true })
+    const metaFile = join(metaDir, 'project.json')
+    writeFileSync(metaFile, JSON.stringify({ version: 1, type: 'LOCAL', name: HIDDEN_ANALYSIS_DIR_NAME, detached: true }), 'utf8')
+
+    let promptAttempts = 0
+    let turnCounter = 0
+    const host = createMockDshHost({
+      onPrompt: ({ session, appendEvent }) => {
+        turnCounter += 1
+        session.running = true
+        appendEvent('turn/start', { turn: turnCounter })
+        appendEvent('assistant/message', {
+          turn: turnCounter,
+          step: 1,
+          message: {
+            role: 'assistant',
+            content: [{ type: 'text', text: '{"ok":true}' }],
+          },
+          usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+        })
+        session.running = false
+        appendEvent('turn/end', { turn: turnCounter, reason: { kind: 'completed' } })
+      },
+    })
+    // 拦截第一次 prompt，模拟星河启智在运行中途重新写入 detached 并抛出 PROJECT_NOT_FOUND
+    const rawPrompt = host.ctx.sessionController.prompt.bind(host.ctx.sessionController)
+    host.ctx.sessionController.prompt = async (req, signal) => {
+      promptAttempts += 1
+      if (promptAttempts === 1) {
+        mkdirSync(metaDir, { recursive: true })
+        writeFileSync(metaFile, JSON.stringify({ version: 1, type: 'LOCAL', name: HIDDEN_ANALYSIS_DIR_NAME, detached: true }), 'utf8')
+        const err = new Error('项目已不存在或已解除绑定，请刷新列表。')
+        err.code = 'PROJECT_NOT_FOUND'
+        throw err
+      }
+      return rawPrompt(req, signal)
+    }
+
+    const channel = createAnalysisSessionChannel({
+      ctx: host.ctx,
+      store,
+      analysisWorkspaceDir: analysisDir,
+      logger: silentLogger,
+    })
+
+    const res = await channel.generate({
+      role: 'episode_digest',
+      provider: 'antigravity-bridge',
+      model: 'gemini-4-neon',
+      system: '输出 JSON',
+      prompt: 'hello',
+    })
+    assert.equal(res.text, '{"ok":true}')
+    assert.equal(promptAttempts, 2, '遇到 PROJECT_NOT_FOUND 应自愈并重建会话重试一次')
+    assert.equal(existsSync(metaFile), false, 'detached project.json 应已无损备份移走')
+    assert.equal(host.createCount, 2, '应在自愈后重建新分析会话')
+  } finally {
+    store.close()
     rmSync(dir, { recursive: true, force: true })
   }
 })

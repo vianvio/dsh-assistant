@@ -4,7 +4,7 @@
  * 输入是归一化事件（events.js），输出是状态迁移 + 该说什么话。刻意做成显式的
  * 迁移表而不是一串 if：状态、触发条件、副作用都写在表里，加事件类型时不会漏。
  *
- * 七个耐久状态（与原生端 pet-manifest 的 states 一一对应）：
+ * 六个耐久状态（与原生端 pet-manifest 的 states 一一对应）：
  *
  *      ┌──────────── TURN_STARTED ────────────┐
  *      ▼                                      │
@@ -27,8 +27,6 @@
  *      │
  *      ├── TURN_SETTLED(completed) ──▶ SUCCESS ──(hold 2.2s)──▶ IDLE
  *      └── TURN_SETTLED(failed)    ──▶ ERROR   ──(hold 3.0s)──▶ IDLE
- *
- *   DISCONNECTED 由 helper 掉线时宿主直接置位（见 pet-process 的失败路径）。
  */
 
 import { PetState } from './protocol.js'
@@ -90,9 +88,6 @@ export const TRANSITIONS = Object.freeze({
   [PetState.ERROR]: {
     [Trigger.TURN_STARTED]: PetState.THINKING,
     [Trigger.TOOL_STARTED]: PetState.WORKING,
-  },
-  [PetState.DISCONNECTED]: {
-    [Trigger.TURN_STARTED]: PetState.THINKING,
   },
 })
 

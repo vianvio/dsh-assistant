@@ -40,6 +40,8 @@ func runHeadlessMode() -> Never {
     var captureMode: MacCaptureMode = .off
     var desiredMode: MacCaptureMode = .off
     var enableSystemAudio = true
+    var excludeMusicApps = true
+    var excludedBundleIds = MacSystemAudioProcessFilter.defaultExcludedBundleIds
     var muted = false
     let sysSupported = systemAudioSupportedOnOS()
 
@@ -58,6 +60,9 @@ func runHeadlessMode() -> Never {
             "micDeviceName": micActive ? "Headless Built-in Mic" : "",
             "systemAudioSupported": sysSupported,
             "systemAudioActive": sysActive,
+            "excludeMusicApps": excludeMusicApps,
+            "excludedApps": [],
+            "excludedProcessCount": 0,
             "degraded": degraded,
             "muted": muted,
             "headless": true,
@@ -78,6 +83,9 @@ func runHeadlessMode() -> Never {
             "suspended": false,
             "systemAudioSupported": sysSupported,
             "systemAudioActive": sysActive,
+            "excludeMusicApps": excludeMusicApps,
+            "excludedApps": [],
+            "excludedProcessCount": 0,
             "headless": true,
         ]
         if let d = detail { payload["detail"] = d }
@@ -93,7 +101,8 @@ func runHeadlessMode() -> Never {
         "builtInMicAvailable": true,
         "builtInMicName": "Headless Built-in Mic",
         "systemAudioSupported": sysSupported,
-        "supportedCommands": ["hello", "ping", "status", "set_capture_mode", "start_capture", "stop_capture", "set_mute", "shutdown"],
+        "excludeMusicApps": excludeMusicApps,
+        "supportedCommands": ["hello", "ping", "status", "set_capture_mode", "start_capture", "stop_capture", "set_mute", "set_system_audio_filter", "shutdown"],
     ])
     while let line = readLine(strippingNewline: true) {
         guard let cmd = MacAudioProtocol.decodeCommand(from: line) else {
@@ -102,7 +111,22 @@ func runHeadlessMode() -> Never {
         }
         switch cmd.kind {
         case "hello":
+            if let ex = cmd.excludeMusicApps { excludeMusicApps = ex }
+            if let list = cmd.excludedBundleIds { excludedBundleIds = MacSystemAudioProcessFilter.normalizeBlacklist(list) }
             emitHeadlessState(detail: "headless-ready")
+        case "set_system_audio_filter":
+            if let ex = cmd.excludeMusicApps { excludeMusicApps = ex }
+            if let list = cmd.excludedBundleIds { excludedBundleIds = MacSystemAudioProcessFilter.normalizeBlacklist(list) }
+            emitEvent("filter_result", [
+                "requestId": cmd.requestId ?? "",
+                "ok": true,
+                "excludeMusicApps": excludeMusicApps,
+                "excludedBundleIds": excludedBundleIds,
+                "excludedApps": [],
+                "excludedProcessCount": 0,
+                "headless": true,
+            ])
+            emitHeadlessState()
         case "ping":
             let capturing = captureMode != .off
             emitEvent("pong", [
@@ -195,6 +219,9 @@ final class MacAudioDaemon: MacAudioEngineDelegate {
         )
         self.engine.logHandler = { logErr($0) }
         self.engine.delegate = self
+        self.engine.onSystemAudioFilterChanged = { [weak self] _ in
+            self?.emitState(detail: nil)
+        }
     }
 
     /// 严格串行化所有异步模式切换（set_capture_mode / unmute / power_resume），
@@ -245,7 +272,8 @@ final class MacAudioDaemon: MacAudioEngineDelegate {
             "builtInMicName": micName ?? "",
             "micTransportType": micTransport ?? "",
             "systemAudioSupported": systemAudioSupportedOnOS(),
-            "supportedCommands": ["hello", "ping", "status", "set_capture_mode", "start_capture", "stop_capture", "set_mute", "shutdown"],
+            "excludeMusicApps": engine.currentSystemAudioStatus.excludeMusicApps,
+            "supportedCommands": ["hello", "ping", "status", "set_capture_mode", "start_capture", "stop_capture", "set_mute", "set_system_audio_filter", "shutdown"],
         ])
 
         startStdinListener()
@@ -284,6 +312,10 @@ final class MacAudioDaemon: MacAudioEngineDelegate {
     private func handleCommand(_ cmd: MacAudioProtocol.IncomingCommand) {
         switch cmd.kind {
         case "hello":
+            if cmd.excludeMusicApps != nil || cmd.excludedBundleIds != nil {
+                let nextEnabled = cmd.excludeMusicApps ?? engine.currentSystemAudioStatus.excludeMusicApps
+                _ = engine.updateSystemAudioFilter(excludeMusicApps: nextEnabled, excludedBundleIds: cmd.excludedBundleIds)
+            }
             emitStatus(kind: "device_status", requestId: cmd.requestId)
             emitState(detail: nil)
 
@@ -305,7 +337,24 @@ final class MacAudioDaemon: MacAudioEngineDelegate {
         case "status":
             emitStatus(kind: "device_status", requestId: cmd.requestId)
 
+        case "set_system_audio_filter":
+            let nextEnabled = cmd.excludeMusicApps ?? engine.currentSystemAudioStatus.excludeMusicApps
+            let st = engine.updateSystemAudioFilter(excludeMusicApps: nextEnabled, excludedBundleIds: cmd.excludedBundleIds)
+            emitEvent("filter_result", [
+                "requestId": cmd.requestId ?? "",
+                "ok": true,
+                "excludeMusicApps": st.excludeMusicApps,
+                "excludedApps": st.excludedApps,
+                "excludedProcessCount": st.excludedProcessCount,
+                "systemAudioActive": st.active,
+            ])
+            emitState(detail: st.detail)
+
         case "set_capture_mode":
+            if cmd.excludeMusicApps != nil || cmd.excludedBundleIds != nil {
+                let nextEnabled = cmd.excludeMusicApps ?? engine.currentSystemAudioStatus.excludeMusicApps
+                _ = engine.updateSystemAudioFilter(excludeMusicApps: nextEnabled, excludedBundleIds: cmd.excludedBundleIds)
+            }
             let targetMode = cmd.mode ?? .off
             requestCaptureModeChange(
                 targetMode: targetMode,
@@ -491,6 +540,9 @@ final class MacAudioDaemon: MacAudioEngineDelegate {
             "micTransportType": res.micTransportType ?? "",
             "systemAudioSupported": res.systemAudioSupported,
             "systemAudioActive": res.systemAudioActive,
+            "excludeMusicApps": engine.currentSystemAudioStatus.excludeMusicApps,
+            "excludedApps": engine.currentSystemAudioStatus.excludedApps,
+            "excludedProcessCount": engine.currentSystemAudioStatus.excludedProcessCount,
         ]
         if let d = res.systemAudioDetail { payload["systemAudioDetail"] = d }
         if let f = res.systemAudioFallbackReason { payload["systemAudioFallbackReason"] = f }
@@ -584,6 +636,9 @@ final class MacAudioDaemon: MacAudioEngineDelegate {
             "micTransportType": engine.currentDevice?.transportLabel ?? snap.micTransport ?? "",
             "systemAudioSupported": sysSt.supported,
             "systemAudioActive": sysSt.active,
+            "excludeMusicApps": sysSt.excludeMusicApps,
+            "excludedApps": sysSt.excludedApps,
+            "excludedProcessCount": sysSt.excludedProcessCount,
             "vadActive": engine.vadActive,
         ]
         if let d = detail { payload["detail"] = d }
@@ -612,6 +667,9 @@ final class MacAudioDaemon: MacAudioEngineDelegate {
             "micTransportType": engine.currentDevice?.transportLabel ?? snap.micTransport ?? "",
             "systemAudioSupported": sysSt.supported,
             "systemAudioActive": sysSt.active,
+            "excludeMusicApps": sysSt.excludeMusicApps,
+            "excludedApps": sysSt.excludedApps,
+            "excludedProcessCount": sysSt.excludedProcessCount,
             "vadActive": engine.vadActive,
             "rmsLevel": engine.latestRms,
             "packetsSent": engine.packetsSent,

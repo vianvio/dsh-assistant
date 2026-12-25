@@ -20,6 +20,7 @@ package-lock.json
 
 # 本机 Agent 会话数据、临时音频/调试/会议纪要目录（含私有工作记录，绝不入库）
 .agent/
+.agent.backup-*/
 .tmp-audio/
 .tmp-debug/
 .tmp_minutes/
@@ -29,6 +30,7 @@ minutes-*/
 # 仅保留 README 引用的公开文档（初始化配置手册与 v3 架构文档）
 docs/*
 !docs/setup-guide.md
+!docs/pet-skin-guide.md
 !docs/workbench-v3-architecture-plan.md
 
 # 开发期 UI 截图产物（仅本地验收使用）

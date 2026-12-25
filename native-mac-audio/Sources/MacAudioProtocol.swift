@@ -82,6 +82,8 @@ public enum MacAudioProtocol {
         public let enableSystemAudio: Bool?
         public let mode: MacCaptureMode?
         public let streamId: String?
+        public let excludeMusicApps: Bool?
+        public let excludedBundleIds: [String]?
 
         public init(
             kind: String,
@@ -90,7 +92,9 @@ public enum MacAudioProtocol {
             muted: Bool? = nil,
             enableSystemAudio: Bool? = nil,
             mode: MacCaptureMode? = nil,
-            streamId: String? = nil
+            streamId: String? = nil,
+            excludeMusicApps: Bool? = nil,
+            excludedBundleIds: [String]? = nil
         ) {
             self.kind = kind
             self.requestId = requestId
@@ -99,6 +103,8 @@ public enum MacAudioProtocol {
             self.enableSystemAudio = enableSystemAudio
             self.mode = mode
             self.streamId = streamId
+            self.excludeMusicApps = excludeMusicApps
+            self.excludedBundleIds = excludedBundleIds
         }
     }
 
@@ -148,6 +154,11 @@ public enum MacAudioProtocol {
         let enableSystemAudio = obj["enableSystemAudio"] as? Bool
         let mode = MacCaptureMode.parse(obj["mode"] as? String)
         let streamId = obj["streamId"] as? String
+        let excludeMusicApps = obj["excludeMusicApps"] as? Bool
+        let rawList = (obj["excludedBundleIds"] as? [Any]) ?? (obj["excludedApps"] as? [Any])
+        let excludedBundleIds: [String]? = rawList.map { arr in
+            arr.compactMap { ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        }
         return IncomingCommand(
             kind: kind,
             requestId: requestId,
@@ -155,7 +166,9 @@ public enum MacAudioProtocol {
             muted: muted,
             enableSystemAudio: enableSystemAudio,
             mode: mode,
-            streamId: streamId
+            streamId: streamId,
+            excludeMusicApps: excludeMusicApps,
+            excludedBundleIds: excludedBundleIds
         )
     }
 
@@ -187,6 +200,71 @@ public enum MacAudioProtocol {
         if let arr = value as? [Any] { return arr.map { sanitizeValue($0) } }
         if value is String || value is NSNumber || value is Bool || value is NSNull { return value }
         return String(describing: value)
+    }
+}
+
+// MARK: - CoreAudio System Audio Music/Media Process Filter
+
+public enum MacSystemAudioProcessFilter {
+    /// 默认跳过的纯音乐播放器 Bundle ID（保留会议/通话/浏览器音频）。
+    public static let defaultExcludedBundleIds: [String] = [
+        "com.apple.Music",
+        "com.spotify.client",
+        "com.netease.163music",
+        "com.tencent.QQMusicMac",
+        "com.kugou.mac",
+        "com.kugou.KugouMusic",
+        "com.kuwo.mac",
+        "com.kuwo.KuwoMusic",
+        "com.bytedance.luna.music",
+        "com.soda.music",
+        "com.tidal.desktop",
+        "com.amazon.music",
+    ]
+
+    public static func normalizeBlacklist(_ raw: [String]) -> [String] {
+        var seen = Set<String>()
+        var out: [String] = []
+        for item in raw {
+            let trimmed = item.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.count >= 2 else { continue }
+            let key = trimmed.lowercased()
+            if seen.insert(key).inserted {
+                out.append(trimmed)
+            }
+        }
+        return out
+    }
+
+    public static func shouldExcludeProcess(
+        bundleId: String?,
+        appName: String?,
+        enabled: Bool,
+        blacklist: [String]
+    ) -> Bool {
+        guard enabled, !blacklist.isEmpty else { return false }
+        let normBid = (bundleId ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let normName = (appName ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normBid.isEmpty || !normName.isEmpty else { return false }
+
+        let bidSegments = normBid.split(separator: ".").map(String.init)
+        for rawPattern in blacklist {
+            let pat = rawPattern.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard pat.count >= 2 else { continue }
+            if pat.contains(".") {
+                if !normBid.isEmpty && (normBid == pat || normBid.hasPrefix(pat + ".")) {
+                    return true
+                }
+            } else {
+                if !normName.isEmpty && normName == pat {
+                    return true
+                }
+                if pat.count >= 4 && !bidSegments.isEmpty && bidSegments.contains(pat) {
+                    return true
+                }
+            }
+        }
+        return false
     }
 }
 

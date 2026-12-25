@@ -30,6 +30,7 @@ import {
 } from './workbench-memory-rules.js'
 import {
   HIDDEN_ANALYSIS_DIR_NAME,
+  HIDDEN_ASSISTANT_DIR_NAME,
   HIDDEN_ROUTINE_DIR_NAME,
   basenameForDisplay,
   isPathInside,
@@ -298,8 +299,13 @@ export function createCapture({
     return createRecordingAdapter(cfg)
   }
 
-  function resolveAssistantWorkspace() {
+  function resolveDefaultAssistantWorkspace() {
     return normalizePathForCompare(defaultAssistantWorkspace, { resolveReal: true, logger })
+  }
+
+  function resolveAssistantWorkspace() {
+    const custom = String(settingsNow()?.assistantWorkspacePath ?? '').trim()
+    return normalizePathForCompare(custom || defaultAssistantWorkspace, { resolveReal: true, logger })
   }
 
   function resolveAnalysisWorkspace() {
@@ -316,6 +322,9 @@ export function createCapture({
     const owned = new Set()
     const bind = store.binding?.()
     if (bind?.sessionId) owned.add(String(bind.sessionId))
+    for (const item of store.listAssistantSessions?.() ?? []) {
+      if (item?.sessionId) owned.add(String(item.sessionId))
+    }
     const analysis = store.getMeta?.(ANALYSIS_SESSION_META_KEY, null)
     if (analysis?.sessionId) owned.add(String(analysis.sessionId))
     for (const rsid of store.listRoutineSessionIds?.() ?? []) {
@@ -334,6 +343,7 @@ export function createCapture({
       analysisId: analysisIdRaw ? String(analysisIdRaw) : '',
       owned: ownedSessionIds(),
       assistantDir: resolveAssistantWorkspace(),
+      defaultAssistantDir: resolveDefaultAssistantWorkspace(),
       analysisDir: resolveAnalysisWorkspace(),
       routineDir: resolveRoutineWorkspace(),
       workspaceList,
@@ -373,6 +383,13 @@ export function createCapture({
     const compareOpts = { resolveReal: false }
     const assistantDir = elCtx ? elCtx.assistantDir : resolveAssistantWorkspace()
     if (assistantDir && isPathInside(cwd, assistantDir, compareOpts)) {
+      return { ok: false, reason: 'assistant_workspace' }
+    }
+    const defaultAssistantDir = elCtx ? elCtx.defaultAssistantDir : resolveDefaultAssistantWorkspace()
+    if (defaultAssistantDir && isPathInside(cwd, defaultAssistantDir, compareOpts)) {
+      return { ok: false, reason: 'assistant_workspace' }
+    }
+    if (cwd && (basenameForDisplay(cwd) === HIDDEN_ASSISTANT_DIR_NAME || cwd.includes(`/${HIDDEN_ASSISTANT_DIR_NAME}/`))) {
       return { ok: false, reason: 'assistant_workspace' }
     }
     const analysisDir = elCtx ? elCtx.analysisDir : resolveAnalysisWorkspace()

@@ -977,16 +977,22 @@
   },
   "states": {
     "IDLE": [
+      "afk-motion",
       "bold-motion",
       "cool-shades-motion",
       "curious-motion",
       "daily-coffee-motion",
+      "daily-fishing-motion",
       "daily-melt-motion",
+      "daily-pajama-motion",
+      "daily-shower-motion",
       "daily-stretch-motion",
       "greet-motion",
       "idle-cute-motion",
       "meme-smug-motion",
       "meme-worship-motion",
+      "night-motion",
+      "sleep-motion",
       "tail-swing-motion",
       "wink-motion"
     ],
@@ -1021,14 +1027,17 @@
       "meme-wakuwaku-motion",
       "waiting-motion",
       "weather-rain-happy-motion",
+      "weather-snow-motion",
       "weather-umbrella-motion",
-      "work-slack-phone-motion"
+      "work-slack-phone-motion",
+      "work-sleep-motion"
     ],
     "SUCCESS": [
       "achievement-motion",
       "celebrate-motion",
       "festival-christmas-motion",
       "festival-halloween-motion",
+      "festival-mid-autumn-motion",
       "festival-spring-motion",
       "game-cheat-motion",
       "game-happy-motion",
@@ -1053,17 +1062,6 @@
       "weather-cold-motion",
       "weather-thunder-motion",
       "work-deadline-motion"
-    ],
-    "DISCONNECTED": [
-      "afk-motion",
-      "daily-fishing-motion",
-      "daily-pajama-motion",
-      "daily-shower-motion",
-      "festival-mid-autumn-motion",
-      "night-motion",
-      "sleep-motion",
-      "weather-snow-motion",
-      "work-sleep-motion"
     ]
   },
   "actions": {

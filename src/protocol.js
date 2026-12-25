@@ -19,7 +19,6 @@ export const PetState = Object.freeze({
   WAITING: 'WAITING',
   SUCCESS: 'SUCCESS',
   ERROR: 'ERROR',
-  DISCONNECTED: 'DISCONNECTED',
 })
 
 export const PetMessageKind = Object.freeze({
@@ -37,6 +36,12 @@ export const PetMessageKind = Object.freeze({
   NOTICE: 'notice',
   /** 宿主 → helper：清除通知（用户已查看该项目 / 会话销毁） */
   NOTICE_CLEAR: 'notice-clear',
+  /** 宿主 → helper：小助理多对话列表（用于右键快捷打开与快速回复菜单） */
+  SESSIONS: 'sessions',
+  /** 宿主 → helper：热切换形象包（manifest 路径、兜底路径、称呼等，不重启 helper） */
+  SKIN: 'skin',
+  /** 宿主 → helper：可用形象列表（用于右键「切换形象 ▸」子菜单） */
+  SKINS: 'skins',
   /** 宿主 → helper：配置（大小/气泡/动效/提示音），也可随时下发 */
   CONFIG: 'config',
   /** 宿主 → helper：让宠物做个动作（摸头/投喂/夸奖…） */
@@ -92,6 +97,23 @@ function validate(value) {
   if (value.kind === PetMessageKind.NOTICE && (typeof value.id !== 'string' || value.id.length === 0)) {
     return new TypeError('notice 需要非空 id（用于查看后精确清除）')
   }
+  if (value.kind === PetMessageKind.SESSIONS && value.sessions !== undefined && !Array.isArray(value.sessions)) {
+    return new TypeError('sessions 消息的 sessions 字段必须是数组')
+  }
+  if (value.kind === PetMessageKind.SKIN) {
+    if (typeof value.id !== 'string' || value.id.trim() === '') {
+      return new TypeError('skin 消息需要非空 id')
+    }
+    if (value.manifestPath !== undefined && typeof value.manifestPath !== 'string') {
+      return new TypeError('skin 消息的 manifestPath 字段必须是字符串')
+    }
+    if (value.fallbackManifestPath !== undefined && typeof value.fallbackManifestPath !== 'string') {
+      return new TypeError('skin 消息的 fallbackManifestPath 字段必须是字符串')
+    }
+  }
+  if (value.kind === PetMessageKind.SKINS && value.skins !== undefined && !Array.isArray(value.skins)) {
+    return new TypeError('skins 消息的 skins 字段必须是数组')
+  }
   return undefined
 }
 
@@ -132,4 +154,7 @@ export const COALESCED_KINDS = Object.freeze([
   PetMessageKind.CONFIG,
   PetMessageKind.STATE,
   PetMessageKind.OVERLAY,
+  PetMessageKind.SESSIONS,
+  PetMessageKind.SKIN,
+  PetMessageKind.SKINS,
 ])

@@ -540,9 +540,10 @@ class StreamingVadSession:
         threshold: float = 0.30,
         neg_threshold: float | None = None,
         min_speech_ms: int = 350,
-        min_silence_ms: int = 700,
+        min_silence_ms: int = 500,
         pad_ms: int = 200,
-        max_utterance_sec: float = 15.0,
+        max_utterance_sec: float = 5.5,
+        partial_interval_ms: int = 1200,
         language: str = "zh",
         hotwords: list[str] | None = None,
         context: str = "",
@@ -556,7 +557,8 @@ class StreamingVadSession:
         self.min_speech_samples = int(sr * min_speech_ms / 1000)
         self.min_silence_samples = int(sr * min_silence_ms / 1000)
         self.pad_samples = int(sr * pad_ms / 1000)
-        self.max_utterance_samples = int(sr * max(3.0, max_utterance_sec))
+        self.max_utterance_samples = int(sr * max(2.5, max_utterance_sec))
+        self.partial_interval_samples = int(sr * max(0, int(partial_interval_ms)) / 1000)
 
         self.language = language or "zh"
         self.hotwords = list(hotwords or [])
@@ -575,6 +577,46 @@ class StreamingVadSession:
         self.speech_chunks: list[np.ndarray] = []
         self.speech_samples = 0
         self.silence_samples = 0
+        self.last_partial_samples = 0
+        self.last_partial_text = ""
+        self.seg_index = 0
+
+    def skip_audio_ms(self, skipped_ms: float) -> int:
+        """Advance sample timeline when fast-track drops stale backlog frames and reset half-built utterance."""
+        advance = int(round(max(0.0, float(skipped_ms)) * self.sr / 1000.0))
+        self.total_samples += advance
+        self.state = np.zeros((2, 1, 128), dtype=np.float32)
+        self.context_buf = np.zeros((1, self.ctx_size), dtype=np.float32)
+        self.remainder = np.zeros(0, dtype=np.float32)
+        self.preroll = np.zeros(0, dtype=np.float32)
+        self.triggered = False
+        self.speech_start_sample = self.total_samples
+        self.speech_chunks = []
+        self.speech_samples = 0
+        self.silence_samples = 0
+        self.last_partial_samples = 0
+        self.last_partial_text = ""
+        return int(round(self.total_samples * 1000 / self.sr))
+
+    def maybe_partial_snapshot(self) -> tuple[int, int, int, np.ndarray] | None:
+        """Return an in-progress speech snapshot every ~partial_interval_ms for livePartial streaming drafts."""
+        if self.partial_interval_samples <= 0 or not self.triggered or not self.speech_chunks:
+            return None
+        min_partial_samples = max(self.min_speech_samples, int(self.sr * 0.8))
+        if self.speech_samples < min_partial_samples:
+            return None
+        if (self.speech_samples - self.last_partial_samples) < self.partial_interval_samples:
+            return None
+        # Skip partial if forced max_utterance emission is imminent within 400ms
+        if (self.max_utterance_samples - self.speech_samples) < int(self.sr * 0.4):
+            return None
+        audio = np.concatenate(self.speech_chunks)
+        if audio.size < min_partial_samples:
+            return None
+        self.last_partial_samples = self.speech_samples
+        start_ms = int(round(self.speech_start_sample * 1000 / self.sr))
+        end_ms = int(round((self.speech_start_sample + audio.size) * 1000 / self.sr))
+        return (self.seg_index, start_ms, end_ms, audio)
 
     def update_hotwords(self, hotwords: list[str] | None = None, context: str | None = None) -> None:
         if hotwords is not None:
@@ -635,11 +677,15 @@ class StreamingVadSession:
                         self.speech_chunks = []
                         self.speech_samples = 0
                         self.silence_samples = 0
+                        self.last_partial_samples = 0
+                        self.last_partial_text = ""
                     else:
                         self.triggered = False
                         self.speech_chunks = []
                         self.speech_samples = 0
                         self.silence_samples = 0
+                        self.last_partial_samples = 0
+                        self.last_partial_text = ""
 
         return utterances
 
@@ -668,6 +714,9 @@ class StreamingVadSession:
             return None
         start_ms = int(round(self.speech_start_sample * 1000 / self.sr))
         end_ms = int(round((self.speech_start_sample + audio.size) * 1000 / self.sr))
+        self.seg_index += 1
+        self.last_partial_samples = 0
+        self.last_partial_text = ""
         return (start_ms, end_ms, audio)
 
 
@@ -1004,19 +1053,30 @@ class ResidentAsrServer:
                 raise ValueError("stream_open requires streamId")
             raw_sample_dir = str(req.get("voiceSampleDir") or "").strip()
             self.stream_sample_dirs[stream_id] = Path(raw_sample_dir).expanduser() if raw_sample_dir else None
+            raw_partial_ms = req.get("partialIntervalMs")
+            partial_interval_ms = 1200 if raw_partial_ms is None else max(0, int(raw_partial_ms))
             self.streams[stream_id] = StreamingVadSession(
                 self.vad_sess,
                 sr=int(req.get("sampleRate") or 16000),
                 threshold=float(req.get("vadThreshold") or self.vad_threshold),
                 min_speech_ms=int(req.get("minSpeechMs") or 350),
-                min_silence_ms=int(req.get("minSilenceMs") or 700),
+                min_silence_ms=int(req.get("minSilenceMs") or 500),
                 pad_ms=int(req.get("padMs") or 200),
-                max_utterance_sec=float(req.get("maxUtteranceSec") or 15.0),
+                max_utterance_sec=float(req.get("maxUtteranceSec") or 5.5),
+                partial_interval_ms=partial_interval_ms,
                 language=str(req.get("language") or self.language),
                 hotwords=[str(w).strip() for w in (req.get("hotwords") or []) if str(w).strip()],
                 context=str(req.get("context") or "").strip(),
             )
             return ({"id": req_id, "ok": True, "streamId": stream_id, "activeStreams": len(self.streams)}, False)
+
+        if cmd == "stream_skip":
+            stream_id = str(req.get("streamId") or "").strip()
+            stream = self.streams.get(stream_id)
+            if stream is None:
+                return ({"id": req_id, "ok": True, "streamId": stream_id, "skipped": False}, False)
+            total_audio_ms = stream.skip_audio_ms(float(req.get("skippedMs") or 0.0))
+            return ({"id": req_id, "ok": True, "streamId": stream_id, "skipped": True, "totalAudioMs": total_audio_ms}, False)
 
         if cmd == "stream_pcm":
             stream_id = str(req.get("streamId") or "").strip()
@@ -1039,6 +1099,35 @@ class ResidentAsrServer:
                 sample_dir=self.stream_sample_dirs.get(stream_id),
                 stream_id=stream_id,
             )
+            partial_obj: dict[str, Any] | None = None
+            if not segments:
+                snap = stream.maybe_partial_snapshot()
+                if snap is not None:
+                    p_seg_idx, p_start_ms, p_end_ms, p_audio = snap
+                    model, sig_params, _ = self.ensure_model(req.get("model"))
+                    t_p0 = time.perf_counter()
+                    p_text = transcribe_chunk_mlx(
+                        model,
+                        sig_params,
+                        normalize_stream_utterance(p_audio),
+                        language=stream.language,
+                        hotwords=stream.hotwords,
+                        context=stream.context,
+                    )
+                    p_sec = time.perf_counter() - t_p0
+                    self.last_infer_at = time.monotonic()
+                    if p_text and p_text != stream.last_partial_text:
+                        stream.last_partial_text = p_text
+                        partial_obj = {
+                            "type": "partial",
+                            "streamId": stream_id,
+                            "segIndex": p_seg_idx,
+                            "startMs": p_start_ms,
+                            "endMs": p_end_ms,
+                            "text": p_text,
+                            "latencyMs": int(round(p_sec * 1000)),
+                            "asrEngine": "mlx-audio",
+                        }
             return (
                 {
                     "id": req_id,
@@ -1047,6 +1136,8 @@ class ResidentAsrServer:
                     "speechActive": stream.triggered,
                     "modelLoaded": self.model is not None,
                     "segments": segments,
+                    "partial": partial_obj,
+                    "partials": [partial_obj] if partial_obj is not None else [],
                 },
                 False,
             )

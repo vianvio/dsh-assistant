@@ -164,14 +164,13 @@ export const STATE_GLYPH = Object.freeze({
   WAITING: '⏸',
   SUCCESS: '✓',
   ERROR: '✕',
-  DISCONNECTED: '·',
 })
 
 /**
  * 不认识的状态用的兜底符号。
  *
- * 以前兜底值就是 `·` —— 和 DISCONNECTED 的图标一模一样，于是"第 8 个状态"
- * 或者拼错的状态名在气泡上显示成"失联"，看不出哪里不对。换成一个显眼的 `?`。
+ * 拼错的状态名或未来新增的未同步状态在气泡上会显示成显眼的 `?`，
+ * 不会与任何已知状态图标混淆。
  */
 export const UNKNOWN_STATE_GLYPH = '?'
 

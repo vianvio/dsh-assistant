@@ -22,7 +22,8 @@ test('素材包：v4 静图/序列帧契约（统一高度、宽度自适应、�
   // 契约模块自身的前置也得成立，否则它就是在空转
   assert.equal(manifest.formatVersion, 4)
   assert.equal(stats.heights.length, 1, '所有素材高度必须一致，切状态才不会跳大小')
-  assert.equal(PACK_STATES.length, 7)
+  assert.equal(PACK_STATES.length, 6)
+  assert.equal(manifest.states.DISCONNECTED, undefined, '内置素材包不再保留未触发的 DISCONNECTED 状态')
   assert.ok(MIN_VARIANTS >= 2, '同状态低于两张就「随机挑」不动')
   assert.ok(stats.maxWidth <= (manifest.canvas?.width ?? Infinity) + 1, '素材宽度不应超过参考画布宽度')
 
@@ -32,6 +33,24 @@ test('素材包：v4 静图/序列帧契约（统一高度、宽度自适应、�
   for (const action of Object.keys(manifest.actions)) {
     assert.ok(manifest.actions[action].length >= MIN_VARIANTS, `动作 ${action} 素材不足`)
   }
+
+  // 88/88 内置序列帧动画全量可达（原 9 组 DISCONNECTED 动画已正确并入 IDLE / WAITING / SUCCESS）
+  const allClips = Object.keys(manifest.clips)
+  assert.equal(allClips.length, 88, '内置素材包共 88 组动画')
+  const referenced = new Set([
+    ...Object.values(manifest.states).flat(),
+    ...Object.values(manifest.actions).flat(),
+  ])
+  const unreferenced = allClips.filter((clipId) => !referenced.has(clipId))
+  assert.deepEqual(unreferenced, [], `存在未被任何状态或动作引用的孤立动画: ${unreferenced.join(', ')}`)
+  for (const id of ['afk-motion', 'daily-fishing-motion', 'daily-pajama-motion', 'daily-shower-motion', 'night-motion', 'sleep-motion']) {
+    assert.ok(manifest.states.IDLE.includes(id), `原 DISCONNECTED 动画 ${id} 应归入 IDLE`)
+  }
+  for (const id of ['work-sleep-motion', 'weather-snow-motion']) {
+    assert.ok(manifest.states.WAITING.includes(id), `原 DISCONNECTED 动画 ${id} 应归入 WAITING`)
+  }
+  assert.ok(manifest.states.SUCCESS.includes('festival-mid-autumn-motion'), 'festival-mid-autumn-motion 应归入 SUCCESS')
+  assert.ok(manifest.actions.feed.includes('festival-mid-autumn-motion'), 'festival-mid-autumn-motion 应保留在 actions.feed')
 })
 
 test('素材包：契约模块与自检共用同一份判据（阈值分叉会被这条抓住）', async () => {

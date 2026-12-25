@@ -486,15 +486,30 @@ export function probeHelper(helperPath, { assetRoot, timeoutMs = 8000 } = {}) {
  * 任何 `error` 回执都算协议漂移。
  */
 export function probeProtocol(helperPath, { assetRoot, timeoutMs = 8000 } = {}) {
+  const resolvedRoot = assetRoot ?? defaultAssetRoot()
   const battery = [
     createMessage(PetMessageKind.HELLO, { label: '自检', version: '0.0.0' }),
     createMessage(PetMessageKind.CONFIG, { scale: 0.4, bubbleEnabled: true, bubbleTheme: 'light' }),
+    createMessage(PetMessageKind.SKINS, {
+      active: 'builtin',
+      skins: [{ id: 'builtin', name: '内置默认', builtin: true }],
+    }),
+    createMessage(PetMessageKind.SKIN, {
+      id: 'builtin',
+      manifestPath: resolvedRoot,
+      fallbackManifestPath: resolvedRoot,
+    }),
     createMessage(PetMessageKind.STATE, { state: 'WORKING', message: '自检', detail: 'DSH · 自检' }),
     createMessage(PetMessageKind.PULSE, { state: 'SUCCESS', ttlMs: 100, message: '好了', resumeState: 'IDLE' }),
     createMessage(PetMessageKind.OVERLAY, { action: 'pat', message: '摸头', ttlMs: 100 }),
     // 与 reducer 同一个构造器：协议一致性自检必须发"生产端真的会发"的形状
     noticeMessage({ id: 'self-check:1', project: '自检', state: 'SUCCESS', title: '任务完成了', detail: '自检 · ok', sessionId: 'self-check' }),
     createMessage(PetMessageKind.NOTICE_CLEAR, { id: 'self-check:1', reason: 'done' }),
+    createMessage(PetMessageKind.SESSIONS, {
+      activeSessionId: 'self-check',
+      recentSessionId: 'self-check',
+      sessions: [{ sessionId: 'self-check', title: '小助理', status: 'idle', busy: false, blank: false, active: true, recent: true }],
+    }),
     createMessage(PetMessageKind.COMMAND, { action: 'home' }),
     createMessage(PetMessageKind.COMMAND, { action: 'hide' }),
     createMessage(PetMessageKind.PING),

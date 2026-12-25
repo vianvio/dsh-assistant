@@ -87,6 +87,7 @@ export function mountWorkbench(ctx, logger = console, options = {}) {
                 triggerKind: isAudioEpisode ? 'recording_ready' : 'session_settled',
               })
               localCore?.dailyTodo?.syncDeterministic?.({ reason: 'episode_digested' })
+              localCore?.dailyTodo?.notifySignal?.(isAudioEpisode ? 'audio_digested' : 'session_digested')
             }
           },
         })
@@ -121,7 +122,12 @@ export function mountWorkbench(ctx, logger = console, options = {}) {
           analysisWorkspaceDir,
           routineWorkspaceDir,
           logger,
-          onCaptured: (ev) => localCore?.notify?.(ev),
+          onCaptured: (ev) => {
+            localCore?.notify?.(ev)
+            if (ev?.kind === 'audio_oral_todo') {
+              localCore?.dailyTodo?.notifySignal?.('oral_todo')
+            }
+          },
           onEpisodeEnqueued: () => digester.kick(),
         })
         localCore = createWorkbenchCore({
@@ -140,6 +146,7 @@ export function mountWorkbench(ctx, logger = console, options = {}) {
           worktreeBaseDir,
           onPetNotice: options.onPetNotice ?? null,
           onPetNoticeClear: options.onPetNoticeClear ?? null,
+          onAssistantSessionsChanged: options.onAssistantSessionsChanged ?? null,
           defaultAssistantWorkspace,
           analysisWorkspaceDir,
           routineWorkspaceDir,

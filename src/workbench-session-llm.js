@@ -19,6 +19,8 @@ import { join } from 'node:path'
 import { readService, resolveEventBus } from './dsh-context.js'
 import {
   HIDDEN_ANALYSIS_DIR_NAME,
+  ensureHiddenAssistantDir,
+  healDetachedSciverseProjectMetadata,
   isPathInside,
   normalizePathForCompare,
   systemTimeZone,
@@ -53,6 +55,7 @@ const CONTEXT_TRUNCATION_PATTERNS = [
 
 const UNRECOVERABLE_SESSION_ERROR_CODES = new Set([
   'ANALYSIS_CONTEXT_TRUNCATED',
+  'PROJECT_NOT_FOUND',
   'MESH_SESSION_RESET_REQUIRED',
   'SESSION_RESET_REQUIRED',
   'RESET_REQUIRED',
@@ -80,7 +83,7 @@ const UNRECOVERABLE_SESSION_ERROR_CODES = new Set([
   'ROUTE_OFFLINE',
 ])
 
-const UNRECOVERABLE_SESSION_ERROR_PATTERN = /reset_required|MESH_SESSION_RESET_REQUIRED|SESSION_RESET_REQUIRED|需要重新开始|无法续接|续接状态需要修复|session\s+["']?[^"']+["']?\s+not\s+found|session\/not-found|SessionQueryError|SessionFormatError|stored\s+log\s+is\s+corrupt|step\/start\s+does\s+not\s+match|log\s+is\s+corrupt|corrupt(?:ed)?\s+(?:session|stored\s+log|event\s+log)|会话日志损坏|会话已损坏|会话不存在|会话已失效|会话已销毁|已匹配座席当前离线或停用|座席当前离线|座席离线|座席已停用|座席不可用|匹配座席.*(?:离线|停用|失效|不可用)|seat[_\s-]*(?:is\s+)?(?:offline|disabled|unavailable|inactive)|matched\s+seat.*(?:offline|disabled|unavailable)/iu
+const UNRECOVERABLE_SESSION_ERROR_PATTERN = /reset_required|PROJECT_NOT_FOUND|项目已不存在或已解除绑定|MESH_SESSION_RESET_REQUIRED|SESSION_RESET_REQUIRED|需要重新开始|无法续接|续接状态需要修复|session\s+["']?[^"']+["']?\s+not\s+found|session\/not-found|SessionQueryError|SessionFormatError|stored\s+log\s+is\s+corrupt|step\/start\s+does\s+not\s+match|log\s+is\s+corrupt|corrupt(?:ed)?\s+(?:session|stored\s+log|event\s+log)|会话日志损坏|会话已损坏|会话不存在|会话已失效|会话已销毁|已匹配座席当前离线或停用|座席当前离线|座席离线|座席已停用|座席不可用|匹配座席.*(?:离线|停用|失效|不可用)|seat[_\s-]*(?:is\s+)?(?:offline|disabled|unavailable|inactive)|matched\s+seat.*(?:offline|disabled|unavailable)/iu
 
 const ANALYSIS_WORKSPACE_AGENTS_MD = `# 后台结构化分析专用空间（系统自动维护）
 
@@ -440,6 +443,12 @@ export function createAnalysisSessionChannel({
   async function syncAnalysisInstructions(force = false) {
     const targetDir = resolveAnalysisDir()
     if (!targetDir) return { ok: false, skipped: 'no_analysis_dir' }
+    // 星河启智兼容：若内部隐藏目录 .analysis-workspace 被标记 detached:true，先无损备份解除，避免 PROJECT_NOT_FOUND 死循环
+    try {
+      ensureHiddenAssistantDir(targetDir, { logger, isCustom: false, healDetachedSciverse: true })
+    } catch (err) {
+      logger?.debug?.(`dsh-assistant: 自检后台分析目录跳过: ${err?.message ?? err}`)
+    }
     if (!force && instructionsSyncedDir === targetDir) return { ok: true, path: join(targetDir, 'AGENTS.md'), cached: true }
     try {
       await mkdir(targetDir, { recursive: true })
@@ -457,6 +466,7 @@ export function createAnalysisSessionChannel({
     if (!sessionId) return false
     const bindingId = store.binding?.()?.sessionId
     if (bindingId && String(bindingId) === String(sessionId)) return false
+    if (store.assistantSessionIds?.().has(String(sessionId))) return false
     const q = service('sessionQuery')
     if (q && typeof q.listSessions === 'function') {
       try {
@@ -1169,6 +1179,12 @@ export function createAnalysisSessionChannel({
             },
           })
           if (!canRecreate) throw err
+          try {
+            const analysisDir = resolveAnalysisDir()
+            if (analysisDir) healDetachedSciverseProjectMetadata(analysisDir, { logger })
+          } catch (healErr) {
+            logger?.debug?.(`dsh-assistant: 重建分析会话前修复 detached 元数据跳过: ${healErr?.message ?? healErr}`)
+          }
           forceRecreate = true
           rotateReason = String(err?.code ?? 'session_error')
           logger?.warn?.(

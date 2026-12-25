@@ -20,7 +20,7 @@ export const MIN_VARIANTS = 2
 
 /** 素材包里的状态键（原生端 PetState 的镜像，由 test/vocabulary.test.mjs 守卫一致性）。 */
 export const PACK_STATES = Object.freeze([
-  'IDLE', 'THINKING', 'WORKING', 'WAITING', 'SUCCESS', 'ERROR', 'DISCONNECTED',
+  'IDLE', 'THINKING', 'WORKING', 'WAITING', 'SUCCESS', 'ERROR',
 ])
 
 /** 气泡带最小高度（低于这个值，两行气泡会压到角色） */

@@ -19,7 +19,8 @@
  */
 
 import assert from 'node:assert/strict'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { test } from 'node:test'
@@ -446,22 +447,34 @@ test('集成（DSH 0.3）：完整插件入口 src/index.js 在真实 Cordis 4.2
     })
   }
 
-  const pluginFiber = root.plugin(plugin, { enabled: false })
-  await new Promise((r) => setTimeout(r, 80))
-  if (pluginFiber?.error) throw pluginFiber.error
+  const tmpProfileDir = mkdtempSync(join(tmpdir(), 'dsh-int-profile-'))
+  const prevProfileDir = process.env.DSH_PROFILE_DIR
+  process.env.DSH_PROFILE_DIR = tmpProfileDir
+  let pluginFiber = null
+  try {
+    pluginFiber = root.plugin(plugin, { enabled: false })
+    await new Promise((r) => setTimeout(r, 80))
+    if (pluginFiber?.error) throw pluginFiber.error
 
-  assert.ok(routes.has(CONFIG_ENDPOINT), '必须注册桌面宠物设置路由')
-  assert.ok(routes.has(WORKBENCH_ENDPOINT), '必须注册工作台 API 路由')
-  assert.ok(routes.has(WORKBENCH_ASSETS.replace(/\/$/, '')), '必须注册工作台静态资源路由')
+    assert.ok(routes.has(CONFIG_ENDPOINT), '必须注册桌面宠物设置路由')
+    assert.ok(routes.has(WORKBENCH_ENDPOINT), '必须注册工作台 API 路由')
+    assert.ok(routes.has(WORKBENCH_ASSETS.replace(/\/$/, '')), '必须注册工作台静态资源路由')
 
-  // 验证 GET CONFIG_ENDPOINT 正常返回（零 Cordis 4.2 异常）
-  const res = fakeResponse()
-  await routes.get(CONFIG_ENDPOINT).handler(fakeRequest({ method: 'GET' }), res)
-  assert.equal(res.state.status, 200)
-  const body = JSON.parse(res.state.body)
-  assert.equal(body.storage?.source, 'service', 'DSH 0.3 下设置存储必须是真实 service，而非退回 memory')
+    // 验证 GET CONFIG_ENDPOINT 正常返回（零 Cordis 4.2 异常）
+    const res = fakeResponse()
+    await routes.get(CONFIG_ENDPOINT).handler(fakeRequest({ method: 'GET' }), res)
+    assert.equal(res.state.status, 200)
+    const body = JSON.parse(res.state.body)
+    assert.equal(body.storage?.source, 'service', 'DSH 0.3 下设置存储必须是真实 service，而非退回 memory')
 
-  await pluginFiber.dispose()
-  await root.fiber?.dispose?.()
-  assert.equal(routes.size, 0, '插件卸载后所有 HTTP 路由应干净回收')
+    await pluginFiber.dispose()
+    pluginFiber = null
+    await root.fiber?.dispose?.()
+    assert.equal(routes.size, 0, '插件卸载后所有 HTTP 路由应干净回收')
+  } finally {
+    if (pluginFiber) await pluginFiber.dispose().catch(() => {})
+    if (prevProfileDir === undefined) delete process.env.DSH_PROFILE_DIR
+    else process.env.DSH_PROFILE_DIR = prevProfileDir
+    rmSync(tmpProfileDir, { recursive: true, force: true })
+  }
 })

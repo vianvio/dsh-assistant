@@ -50,21 +50,21 @@ from petgen_lib import (
 # 状态 → 多个静图（同状态多张，原生端随机挑一张）
 STATE_ASSETS: dict[str, list[str]] = {
     "IDLE": ["idle-cute", "daily-coffee", "daily-stretch", "meme-smug", "cool-shades", "tail-swing",
-             "curious", "greet", "wink", "bold", "meme-worship", "daily-melt"],
+             "curious", "greet", "wink", "bold", "meme-worship", "daily-melt",
+             "afk", "daily-fishing", "daily-pajama", "daily-shower", "night", "sleep"],
     "THINKING": ["thinking", "work-idea", "game-think", "abstract", "daily-painting",
                  "meme-doubt", "meme-ojisan", "meme-music"],
     # 注意：不含 "tool" —— 这张图的生成结果不对，已按用户要求剔除
     "WORKING": ["running", "work-debug", "work-deploy", "work-review", "work-ram", "work-meeting",
                 "work-slack", "work-boss", "sweep", "pick-up", "daily-gaming"],
     "WAITING": ["waiting", "work-slack-phone", "blush", "meme-kyun",
-                "meme-wakuwaku", "meme-peace", "weather-umbrella", "weather-rain-happy", "meme-omg"],
+                "meme-wakuwaku", "meme-peace", "weather-umbrella", "weather-rain-happy", "meme-omg",
+                "work-sleep", "weather-snow"],
     "SUCCESS": ["success", "celebrate", "star", "levelup", "work-celebrate", "game-win", "meme-yes", "meme-heart",
                 "achievement", "game-happy", "meme-sike", "game-cheat", "festival-christmas", "festival-halloween",
-                "festival-spring"],
+                "festival-spring", "festival-mid-autumn"],
     "ERROR": ["failure", "meme-cry", "meme-smile-pain", "balance-low", "weather-thunder", "work-deadline",
               "game-lose", "meme-broke", "meme-doge", "meme-shock", "weather-cold"],
-    "DISCONNECTED": ["afk", "sleep", "work-sleep", "night",
-                     "daily-pajama", "daily-shower", "daily-fishing", "weather-snow", "festival-mid-autumn"],
 }
 
 # 互动动作 → 多个静图

@@ -22,6 +22,7 @@ import {
   formatLocalRecordingStamp,
   sanitizeAudioToken,
 } from './workbench-audio-hub.js'
+import { DEFAULT_EXCLUDED_SYSTEM_AUDIO_APPS } from './workbench-memory-store.js'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const packageRoot = resolve(here, '..')
@@ -181,6 +182,8 @@ export function createMacAudioProvider({
   let desiredMuted = false
   let desiredSystemAudio = true
   let helperSupportsSetCaptureMode = true
+  let helperSupportsSystemAudioFilter = false
+  let lastFilterSignature = ''
 
   const pendingRequests = new Map() // requestId -> { resolve, timer }
   const eventListeners = new Set()
@@ -208,6 +211,10 @@ export function createMacAudioProvider({
     systemAudioActive: false,
     systemAudioDetail: null,
     systemAudioFallbackReason: null,
+    excludeMusicApps: true,
+    excludedApps: [],
+    excludedProcessCount: 0,
+    excludedSystemAudioApps: [...DEFAULT_EXCLUDED_SYSTEM_AUDIO_APPS],
     vadActive: false,
     packetsReceived: 0,
     reconnectCount: 0,
@@ -219,6 +226,29 @@ export function createMacAudioProvider({
 
   function effectiveHelperPath() {
     return resolveMacAudioHelperPath(helperPath)
+  }
+
+  function resolveSystemAudioFilter(cfg = hubCtx?.settings?.() ?? {}) {
+    const macCfg = cfg?.audioSources?.macAudio ?? {}
+    const excludeMusicApps = macCfg.excludeMusicApps !== false
+    const rawList = Array.isArray(macCfg.excludedSystemAudioApps)
+      ? macCfg.excludedSystemAudioApps
+      : [...DEFAULT_EXCLUDED_SYSTEM_AUDIO_APPS]
+    const excludedBundleIds = [...new Set(rawList.map((s) => String(s ?? '').trim()).filter(Boolean))]
+    return { excludeMusicApps, excludedBundleIds }
+  }
+
+  function syncFilterStateFromSettings(cfg = hubCtx?.settings?.() ?? {}) {
+    const filter = resolveSystemAudioFilter(cfg)
+    devState.excludeMusicApps = filter.excludeMusicApps
+    devState.excludedSystemAudioApps = filter.excludedBundleIds
+    return filter
+  }
+
+  function applyFilterStatusFields(msg) {
+    if (typeof msg.excludeMusicApps === 'boolean') devState.excludeMusicApps = msg.excludeMusicApps
+    if (Array.isArray(msg.excludedApps)) devState.excludedApps = msg.excludedApps.map((s) => String(s)).filter(Boolean)
+    if (Number.isFinite(Number(msg.excludedProcessCount))) devState.excludedProcessCount = Math.max(0, Math.round(Number(msg.excludedProcessCount)))
   }
 
   function emitListenerEvent(ev) {
@@ -329,25 +359,39 @@ export function createMacAudioProvider({
     devState.lastEventAt = iso()
 
     switch (msg.kind) {
-      case 'ready':
+      case 'ready': {
         rapidFailures = 0
         backoffMs = initialBackoffMs
         lastPongAt = now()
         devState.ready = true
         devState.available = true
         helperSupportsSetCaptureMode = Array.isArray(msg.supportedCommands) && msg.supportedCommands.includes('set_capture_mode')
+        helperSupportsSystemAudioFilter = Array.isArray(msg.supportedCommands) && msg.supportedCommands.includes('set_system_audio_filter')
         if (msg.micAuth) devState.micAuth = String(msg.micAuth)
         if (msg.builtInMicName) devState.micDeviceName = String(msg.builtInMicName)
         if (msg.micTransportType) devState.micTransportType = String(msg.micTransportType)
         if (typeof msg.systemAudioSupported === 'boolean') devState.systemAudioSupported = msg.systemAudioSupported
-        sendCommand({ kind: 'hello' })
+        const filterCfg = syncFilterStateFromSettings()
+        lastFilterSignature = JSON.stringify(filterCfg)
+        sendCommand({
+          kind: 'hello',
+          excludeMusicApps: filterCfg.excludeMusicApps,
+          excludedBundleIds: filterCfg.excludedBundleIds,
+        })
         startHeartbeat()
         // If Arbiter already set desired mode before helper became ready (or after crash restart), apply it immediately!
         if (desiredMuted) {
           sendCommand({ kind: 'set_mute', muted: true, reason: 'sync_state_on_ready' })
         } else if (desiredMode !== MAC_CAPTURE_MODES.OFF) {
           if (helperSupportsSetCaptureMode) {
-            sendCommand({ kind: 'set_capture_mode', mode: desiredMode, enableSystemAudio: desiredSystemAudio, reason: 'sync_state_on_ready' })
+            sendCommand({
+              kind: 'set_capture_mode',
+              mode: desiredMode,
+              enableSystemAudio: desiredSystemAudio,
+              excludeMusicApps: filterCfg.excludeMusicApps,
+              excludedBundleIds: filterCfg.excludedBundleIds,
+              reason: 'sync_state_on_ready',
+            })
           } else if (desiredMode === MAC_CAPTURE_MODES.MIC_AND_SYSTEM) {
             sendCommand({ kind: 'start_capture', enableSystemAudio: desiredSystemAudio, reason: 'sync_state_on_ready' })
           }
@@ -355,6 +399,7 @@ export function createMacAudioProvider({
         emitListenerEvent({ kind: 'ready', state: { ...devState } })
         hubCtx?.notify?.({ kind: 'mac_audio_ready', state: devState.state })
         break
+      }
 
       case 'pong':
         lastPongAt = now()
@@ -388,6 +433,7 @@ export function createMacAudioProvider({
         if (typeof msg.systemAudioActive === 'boolean') devState.systemAudioActive = msg.systemAudioActive
         if (msg.systemAudioDetail !== undefined) devState.systemAudioDetail = msg.systemAudioDetail ? String(msg.systemAudioDetail) : null
         if (msg.systemAudioFallbackReason !== undefined) devState.systemAudioFallbackReason = msg.systemAudioFallbackReason ? String(msg.systemAudioFallbackReason) : null
+        applyFilterStatusFields(msg)
         if (typeof msg.vadActive === 'boolean') devState.vadActive = msg.vadActive
         if (msg.detail !== undefined) devState.detail = msg.detail ? String(msg.detail) : null
         if (devState.state === 'unauthorized' || devState.state === 'degraded') {
@@ -428,6 +474,7 @@ export function createMacAudioProvider({
         if (typeof msg.systemAudioActive === 'boolean') devState.systemAudioActive = msg.systemAudioActive
         if (msg.systemAudioDetail !== undefined) devState.systemAudioDetail = msg.systemAudioDetail ? String(msg.systemAudioDetail) : null
         if (msg.systemAudioFallbackReason !== undefined) devState.systemAudioFallbackReason = msg.systemAudioFallbackReason ? String(msg.systemAudioFallbackReason) : null
+        applyFilterStatusFields(msg)
         const reqId = String(msg.requestId ?? '')
         if (reqId && pendingRequests.has(reqId)) {
           const entry = pendingRequests.get(reqId)
@@ -450,6 +497,25 @@ export function createMacAudioProvider({
           })
         }
         emitListenerEvent({ kind: 'state', state: { ...devState } })
+        break
+      }
+
+      case 'filter_result': {
+        applyFilterStatusFields(msg)
+        const reqId = String(msg.requestId ?? '')
+        if (reqId && pendingRequests.has(reqId)) {
+          const entry = pendingRequests.get(reqId)
+          pendingRequests.delete(reqId)
+          clearTimeout(entry.timer)
+          entry.resolve({
+            ok: Boolean(msg.ok),
+            excludeMusicApps: devState.excludeMusicApps,
+            excludedApps: [...devState.excludedApps],
+            excludedProcessCount: devState.excludedProcessCount,
+          })
+        }
+        emitListenerEvent({ kind: 'filter_result', state: { ...devState } })
+        hubCtx?.notify?.({ kind: 'mac_audio_filter', excludeMusicApps: devState.excludeMusicApps, excludedApps: [...devState.excludedApps] })
         break
       }
 
@@ -768,11 +834,33 @@ export function createMacAudioProvider({
       // Older helper binary without set_capture_mode: safely release mic to standby
       return sendRequest({ kind: 'stop_capture', reason }, { timeoutMs })
     }
+    const filterCfg = syncFilterStateFromSettings()
     return sendRequest({
       kind: 'set_capture_mode',
       mode: targetMode,
       reason,
       enableSystemAudio: desiredSystemAudio,
+      excludeMusicApps: filterCfg.excludeMusicApps,
+      excludedBundleIds: filterCfg.excludedBundleIds,
+    }, { timeoutMs })
+  }
+
+  async function setSystemAudioFilter({ excludeMusicApps, excludedBundleIds } = {}, { timeoutMs = 4_000 } = {}) {
+    const curFilter = resolveSystemAudioFilter()
+    const nextEnabled = typeof excludeMusicApps === 'boolean' ? excludeMusicApps : curFilter.excludeMusicApps
+    const nextList = Array.isArray(excludedBundleIds)
+      ? [...new Set(excludedBundleIds.map((s) => String(s ?? '').trim()).filter(Boolean))]
+      : curFilter.excludedBundleIds
+    devState.excludeMusicApps = nextEnabled
+    devState.excludedSystemAudioApps = nextList
+    lastFilterSignature = JSON.stringify({ excludeMusicApps: nextEnabled, excludedBundleIds: nextList })
+    if (!isProcAlive(child) || !helperSupportsSystemAudioFilter) {
+      return { ok: true, excludeMusicApps: nextEnabled, excludedApps: [...devState.excludedApps], excludedProcessCount: devState.excludedProcessCount }
+    }
+    return sendRequest({
+      kind: 'set_system_audio_filter',
+      excludeMusicApps: nextEnabled,
+      excludedBundleIds: nextList,
     }, { timeoutMs })
   }
 
@@ -821,13 +909,24 @@ export function createMacAudioProvider({
 
   function reconcile(cfg) {
     const enabled = started && isMacAudioProviderEnabled(cfg) && enableNativeCapture && platform === 'darwin'
+    const filterCfg = syncFilterStateFromSettings(cfg)
+    const nextSig = JSON.stringify(filterCfg)
     devState.helperAvailable = platform === 'darwin' && macAudioHelperAvailable(effectiveHelperPath())
     if (enabled) {
       if (stopped) {
         stopped = false
+        lastFilterSignature = nextSig
         spawnCollector()
       } else if (!isProcAlive(child) && !restartTimer) {
+        lastFilterSignature = nextSig
         spawnCollector()
+      } else if (isProcAlive(child) && helperSupportsSystemAudioFilter && nextSig !== lastFilterSignature) {
+        lastFilterSignature = nextSig
+        sendCommand({
+          kind: 'set_system_audio_filter',
+          excludeMusicApps: filterCfg.excludeMusicApps,
+          excludedBundleIds: filterCfg.excludedBundleIds,
+        })
       }
     } else if (!stopped || child) {
       void stopCollector()
@@ -874,6 +973,7 @@ export function createMacAudioProvider({
     controls: {
       isNativeEnabled: () => Boolean(enableNativeCapture && platform === 'darwin'),
       setCaptureMode,
+      setSystemAudioFilter,
       startCapture,
       stopCapture,
       setMute,

@@ -1,7 +1,7 @@
 /**
  * 词表守卫：**同一条词表在多个面各写一遍时，必须有一条测试把它们绑在一起**。
  *
- * 背景（代码审计）：七个状态在本仓库里有 10 份副本、动作词表有 4 份，
+ * 背景（代码审计）：六个耐久状态在本仓库里有 9 份副本、动作词表有 4 份，
  * 但它们之间**没有任何机制**保证一致 —— `test/assets.test.mjs` 自己硬编码了一份
  * 状态名数组，改 `src/protocol.js` 的 PetState 或 `native/Sources/PetState.swift`
  * 的 case 都不会让它失败。今天恰好一致，明天未必。
@@ -31,7 +31,9 @@ const read = (relative) => readFileSync(join(root, relative), 'utf8')
 const AUTHORITATIVE = Object.keys(PetState)
 const sorted = (list) => [...list].sort()
 
-test('词表：七个状态在所有面都是同一份（原生 / 素材包 / 文案 / 状态机 / 优先级）', () => {
+test('词表：六个状态在所有面都是同一份（原生 / 素材包 / 文案 / 状态机 / 优先级）', () => {
+  assert.equal(AUTHORITATIVE.length, 6, '耐久状态收敛为 6 个真实状态')
+  assert.ok(!AUTHORITATIVE.includes('DISCONNECTED'), '已移除未使用的 DISCONNECTED 状态')
   const faces = {
     '宿主 protocol.js': AUTHORITATIVE,
     '原生 PetState.swift': swiftStateCases(),
@@ -54,15 +56,16 @@ test('词表：动作在宿主台词表与素材包里是同一组', () => {
   assert.deepEqual(sorted(Object.keys(pack.actions ?? {})), sorted(hostActions),
     '素材包 actions 与宿主 INTERACTIONS 必须一一对应')
   // 原生端的"可自动触发动作"是宿主台词表的子集（键名要能对上，否则点了没反应）
-  for (const action of ['feed', 'praise', 'pat']) {
+  for (const action of ['feed', 'praise', 'pat', 'poke']) {
     assert.ok(hostActions.includes(action), `自动互动会用到的动作 ${action} 必须存在于台词表`)
   }
 })
 
-test('词表：未知状态不能长得像已知状态（图标兜底不复用 DISCONNECTED）', () => {
-  const unknown = rosterLine([{ name: 'proj', state: 'NEW_STATE_8' }])
-  const disconnected = rosterLine([{ name: 'proj', state: 'DISCONNECTED' }])
-  assert.notEqual(unknown, disconnected, '拼错的状态名会静默显示成"失联"')
+test('词表：未知状态不能长得像已知状态（图标兜底使用醒目的 ?）', () => {
+  const unknown = rosterLine([{ name: 'proj', state: 'NEW_STATE_7' }])
+  for (const knownState of AUTHORITATIVE) {
+    assert.notEqual(unknown, rosterLine([{ name: 'proj', state: knownState }]), `未知状态不能长得像 ${knownState}`)
+  }
   assert.match(unknown, /\?/u, '未知状态要有醒目的兜底符号')
 })
 
@@ -121,7 +124,7 @@ test('文案归属：领域层不产出用户可见字符串，气泡与朗读�
   //    但必须覆盖同一批状态 —— 以前没有任何东西保证"新增一个状态时两边都补了文案"。
   const swift = readFileSync(join(process.cwd(), 'native', 'Sources', 'PetState.swift'), 'utf8')
   const labels = [...swift.matchAll(/case \.\w+: return "([^"]+)"/gu)].map((match) => match[1])
-  assert.equal(labels.length, 7, `原生朗读文案要覆盖七个状态，实际 ${labels.length} 个`)
+  assert.equal(labels.length, AUTHORITATIVE.length, `原生朗读文案要覆盖六个状态，实际 ${labels.length} 个`)
   for (const label of labels) assert.ok(label.trim().length > 0, '朗读文案不能为空')
 
   // 气泡侧：每个状态都要能说出话（rosterLine/状态机都会用到）

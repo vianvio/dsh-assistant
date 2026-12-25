@@ -209,21 +209,28 @@ test('M4 (Real Headless Chrome 20-Concurrency E2E): 3-Tab 高并发执行台、�
   await browser.navigate(`http://127.0.0.1:${port}/e2e-orch.html`)
   await waitUntil(`document.querySelector('#app > div')?.shadowRoot?.querySelector('[data-wb-today-head="true"]')`)
 
-  // 0. 验证「今日」页中 3 条已交付 reviewable 工单已自动下沉至最下方默认折叠的「今天已完成的工作」，不占中间推进区
+  // 0. 验证「今日」方案 A：3 需拍板 + 2 异常 = 5 条升格至顶部下一步建议（Hero 1 + 列表 4），12 条健康进行中折叠在「后台运行中」，3 条已交付下沉至最下方折叠「今天已完成的工作」
   const todayCheck = await browser.evaluate(`(() => {
     const sr = document.querySelector('#app > div').shadowRoot
     const progSec = sr.querySelector('[data-wb-today-section="in_progress"]')
+    const bgToggleText = sr.querySelector('[data-wb-todo-bg-toggle="true"]')?.textContent?.trim() || ''
     const doneSec = sr.querySelector('[data-wb-today-section="done"]')
     const doneToggleText = sr.querySelector('[data-wb-todo-done-toggle="true"]')?.textContent?.trim() || ''
+    const heroIsUrgent = sr.querySelector('[data-wb-next-hero="true"]')?.dataset?.wbTodoUrgency === 'now'
+    const restTriageTickets = sr.querySelectorAll('[data-wb-todo-daily-list="true"] [data-wb-ticket-id]').length
     return {
       progressText: progSec?.textContent || '',
-      triageCardCount: sr.querySelectorAll('[data-wb-todo-progress-triage="true"] [data-wb-ticket-id]').length,
+      bgExpanded: progSec?.dataset?.wbBackgroundExpanded,
+      bgToggleText,
+      triageCardCount: (heroIsUrgent ? 1 : 0) + restTriageTickets,
       doneExpanded: doneSec?.dataset?.wbDoneExpanded,
       doneListPresent: Boolean(sr.querySelector('[data-wb-todo-done-list="true"]')),
       doneToggleText,
     }
   })()`)
-  assert.equal(todayCheck.triageCardCount, 5, '今日推进区「需你处理」应仅含 3 需拍板 + 2 异常 = 5 条，不得混入 3 条已交付 reviewable')
+  assert.equal(todayCheck.triageCardCount, 5, '方案 A：顶部下一步建议应升格 3 需拍板 + 2 异常 = 5 条，不得混入 3 条已交付 reviewable')
+  assert.equal(todayCheck.bgExpanded, 'false', '方案 A：12 条健康运行中的工单在今日页应默认折叠')
+  assert.ok(todayCheck.bgToggleText.includes('后台运行中 · 12'), `后台折叠栏应显示 12 条，实测: ${todayCheck.bgToggleText}`)
   assert.equal(todayCheck.progressText.includes('可验收'), false, '今日推进区不得出现「可验收」文案')
   assert.equal(todayCheck.doneExpanded, 'false', '无未读新发现时下方「今天已完成的工作」默认必须折叠收拢')
   assert.equal(todayCheck.doneListPresent, false)

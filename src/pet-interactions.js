@@ -48,25 +48,38 @@ export function pickLine(lines, seed = 0) {
 /**
  * 把一次互动翻译成一条 overlay 消息。
  * @param {string} action pat / poke / feed / praise
- * @param {{ seed?: number, celebrate?: boolean }} [options]
+ * @param {{ seed?: number, celebrate?: boolean, lines?: Record<string, string[]|string>, clip?: string }} [options]
  * @returns 未知动作返回 undefined
  */
-export function interactionMessage(action, { seed = Math.random() * 1000, celebrate = false } = {}) {
+export function interactionMessage(action, { seed = Math.random() * 1000, celebrate = false, lines, clip } = {}) {
   const spec = INTERACTIONS[action]
   if (!spec) return undefined
+  const clipField = typeof clip === 'string' && clip.trim() ? { clip: clip.trim() } : {}
   if (action === 'pat' && celebrate) {
+    const customCelebrate = customLinesFor(lines, 'celebrate')
     return createMessage(PetMessageKind.OVERLAY, {
       action: 'praise',
-      message: '诶嘿～最喜欢你了',
+      ...clipField,
+      message: customCelebrate.length > 0 ? pickLine(customCelebrate, seed) : '诶嘿～最喜欢你了',
       ttlMs: MIN_INTERACTION_MS,
     })
   }
+  const custom = customLinesFor(lines, action)
   return createMessage(PetMessageKind.OVERLAY, {
     action,
-    message: pickLine(spec.lines, seed),
+    ...clipField,
+    message: pickLine(custom.length > 0 ? custom : spec.lines, seed),
     // 夹一道下限：以后改台词表也不会不小心让某个动作一闪而过
     ttlMs: Math.max(MIN_INTERACTION_MS, spec.ttlMs),
   })
+}
+
+function customLinesFor(lines, key) {
+  if (!lines || typeof lines !== 'object') return []
+  const raw = lines[key]
+  if (typeof raw === 'string' && raw.trim()) return [raw.trim()]
+  if (!Array.isArray(raw)) return []
+  return raw.map((item) => String(item ?? '').trim()).filter(Boolean)
 }
 
 /**

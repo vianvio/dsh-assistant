@@ -25,7 +25,6 @@ export const PRIORITY = Object.freeze({
   [PetState.THINKING]: 20,
   [PetState.SUCCESS]: 15,
   [PetState.IDLE]: 0,
-  [PetState.DISCONNECTED]: -1,
 })
 
 /** 「在跑」的判定（用于并行计数）：正在思考/干活/等人都算有事在做。 */
@@ -618,7 +617,7 @@ export class PetReducer {
   #effectiveState(entry) {
     const own = entry.machine.state
     if (this.#childCount(entry.machine.id) === 0) return own
-    return own === PetState.IDLE || own === PetState.SUCCESS || own === PetState.DISCONNECTED
+    return own === PetState.IDLE || own === PetState.SUCCESS
       ? PetState.WORKING
       : own
   }

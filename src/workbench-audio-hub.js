@@ -33,6 +33,7 @@ import { createAudioArbiter } from './workbench-audio-arbiter.js'
 import {
   buildLiveWorkingContext,
   classifyAudioScene,
+  detectMediaLyricsContent,
   evaluateLiveEpisodeBoundary,
   extractOralTodoCandidates,
   normalizeTodoDedupeKey,
@@ -224,6 +225,7 @@ export function createAudioIngestHub({
   logger = console,
   now = () => Date.now(),
   liveWatchdogIntervalMs = 30_000,
+  fastTrackMaxBacklogMs = null,
 } = {}) {
   if (!store) throw new Error('createAudioIngestHub 需要 store')
 
@@ -273,6 +275,11 @@ export function createAudioIngestHub({
     livePartialCount: 0,
     liveHandoverDedupCount: 0,
     systemEchoDedupCount: 0,
+    sameStreamDedupCount: 0,
+    mediaLyricsFilteredCount: 0,
+    fastTrackSkippedFrames: 0,
+    fastTrackSkippedAudioMs: 0,
+    fastTrackSkipEvents: 0,
     systemAudioVoiceprintSkippedCount: 0,
     fastTrackPendingSkippedCount: 0,
     archivedIngested: 0,
@@ -289,6 +296,18 @@ export function createAudioIngestHub({
 
   function settingsNow() {
     return store.settings?.() ?? {}
+  }
+
+  function resolveFastTrackMaxBacklogMs(cfg = settingsNow()) {
+    if (fastTrackMaxBacklogMs !== null && fastTrackMaxBacklogMs !== undefined) {
+      const n = Number(fastTrackMaxBacklogMs)
+      return Number.isFinite(n) && n > 0 ? Math.round(n) : 0
+    }
+    const raw = cfg?.audioSources?.fastTrack?.maxBacklogMs
+    if (raw === 0 || raw === '0') return 0
+    const n = Number(raw)
+    if (Number.isFinite(n) && n > 0) return Math.max(2_000, Math.min(300_000, Math.round(n)))
+    return 20_000
   }
 
   /**
@@ -630,12 +649,14 @@ export function createAudioIngestHub({
     return { source: updated, upgradedLossless, upgradedHighFidelity }
   }
 
-  /** 对单条语音段执行声纹匹配或待确认聚类归并；`system_only` 媒体源跳过未知声纹待确认入队；快轨在 H20 模式下严禁创建 pending。 */
+  /** 对单条语音段执行声纹匹配或待确认聚类归并；`system_only` 媒体源与歌词片段跳过未知声纹待确认入队；快轨在 H20 模式下严禁创建 pending。 */
   function resolveSegmentSpeaker(seg, { sourceId, eventId, captureMode = null, mediaSource = null, fastTrack = false }) {
     const isSystemMedia = captureMode === 'system_only' || mediaSource === 'system_audio'
+    const lyricsCheck = detectMediaLyricsContent(seg?.text ?? '', { isSystemAudio: isSystemMedia })
     const fallbackRole = String(seg?.speaker ?? '发言人').trim() || '发言人'
     if (isSystemMedia) {
       metrics.systemAudioVoiceprintSkippedCount += 1
+      if (lyricsCheck.isLyrics) metrics.mediaLyricsFilteredCount += 1
       return {
         role: fallbackRole === '发言人' ? '系统音频' : fallbackRole,
         authority: 'meeting_participant',
@@ -648,6 +669,24 @@ export function createAudioIngestHub({
         voiceprintScore: null,
         mediaSource: 'system_audio',
         voiceprintSkipped: true,
+        mediaLyricsFiltered: Boolean(lyricsCheck.isLyrics),
+      }
+    }
+    if (lyricsCheck.isLyrics) {
+      metrics.mediaLyricsFilteredCount += 1
+      return {
+        role: fallbackRole === '发言人' ? '背景声源' : fallbackRole,
+        authority: 'external_system',
+        personId: null,
+        relationToOwner: '',
+        voiceprintProfileId: null,
+        isOwner: false,
+        ignored: true,
+        pendingVoiceprintId: null,
+        voiceprintScore: null,
+        mediaSource: null,
+        voiceprintSkipped: true,
+        mediaLyricsFiltered: true,
       }
     }
     const fallbackOwner = fallbackRole === '我' || seg?.isOwner === true || seg?.authority === 'user_direct'
@@ -746,7 +785,7 @@ export function createAudioIngestHub({
     const createdOrSuggested = []
 
     for (const ev of events) {
-      if (ev.excludeFromModel || ev.locator?.voiceprintIgnored) continue
+      if (ev.excludeFromModel || ev.locator?.voiceprintIgnored || ev.locator?.mediaLyricsFiltered) continue
       const candidates = extractOralTodoCandidates(ev.content, {
         isOwner: Boolean(ev.locator?.isOwner || ev.authority === 'user_direct'),
         authority: ev.authority,
@@ -1067,6 +1106,72 @@ export function createAudioIngestHub({
     return null
   }
 
+  function normalizeLiveSegmentText(raw) {
+    return String(raw ?? '').toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, '')
+  }
+
+  /**
+   * 同源实时流幂等去重：防止远端推流回调重复、flush/close 重复或 A1 帧重传导致
+   * 相同 (sourceId, version, startMs, endMs, text) 连续写入多条事件（如 v1:1 与 v1:2）。
+   */
+  function isDuplicateSameStreamSegment(stream, version, content, startMs, endMs) {
+    const normText = normalizeLiveSegmentText(content)
+    if (!normText) return false
+    const hasBounds = startMs !== null && Number.isFinite(startMs) && endMs !== null && Number.isFinite(endMs)
+    if (!hasBounds) return false
+    const s = Math.round(startMs)
+    const e = Math.round(endMs)
+    const exactKey = `v${version}|${s}|${e}|${normText}`
+    if (stream.seenSegmentKeys?.has(exactKey)) return true
+
+    // 检查近期同源片段（兼容 ±200ms 时间戳微抖动或重连续接）
+    const recent = stream.recentIngestedSegments ?? []
+    for (let i = recent.length - 1; i >= 0; i -= 1) {
+      const prev = recent[i]
+      if (!prev || prev.version !== version) continue
+      if (prev.normText === normText && Math.abs(prev.startMs - s) <= 200 && Math.abs(prev.endMs - e) <= 200) {
+        return true
+      }
+    }
+    for (let i = recentLiveRing.length - 1; i >= 0; i -= 1) {
+      const prev = recentLiveRing[i]
+      if (!prev || prev.sourceId !== stream.sourceId || prev.providerId !== stream.providerId || Number(prev.sourceVersion ?? 1) !== version) continue
+      if (prev.startMs == null || prev.endMs == null) continue
+      if (
+        normalizeLiveSegmentText(prev.text) === normText
+        && Math.abs(Math.round(Number(prev.startMs)) - s) <= 200
+        && Math.abs(Math.round(Number(prev.endMs)) - e) <= 200
+      ) {
+        return true
+      }
+    }
+    return false
+  }
+
+  function rememberSameStreamSegment(stream, version, content, startMs, endMs) {
+    const normText = normalizeLiveSegmentText(content)
+    if (!normText) return
+    if (startMs === null || !Number.isFinite(startMs) || endMs === null || !Number.isFinite(endMs)) return
+    const s = Math.round(startMs)
+    const e = Math.round(endMs)
+    const exactKey = `v${version}|${s}|${e}|${normText}`
+    if (!stream.seenSegmentKeys) stream.seenSegmentKeys = new Set()
+    if (!stream.seenSegmentOrder) stream.seenSegmentOrder = []
+    if (!stream.recentIngestedSegments) stream.recentIngestedSegments = []
+    if (!stream.seenSegmentKeys.has(exactKey)) {
+      stream.seenSegmentKeys.add(exactKey)
+      stream.seenSegmentOrder.push(exactKey)
+      if (stream.seenSegmentOrder.length > 512) {
+        const old = stream.seenSegmentOrder.shift()
+        if (old) stream.seenSegmentKeys.delete(old)
+      }
+    }
+    stream.recentIngestedSegments.push({ version, startMs: s, endMs: e, normText })
+    if (stream.recentIngestedSegments.length > 64) {
+      stream.recentIngestedSegments.shift()
+    }
+  }
+
   function appendLiveSegmentsToL1(stream, segments) {
     const rawValid = (Array.isArray(segments) ? segments : []).filter((s) => String(s?.text ?? '').trim())
     if (!rawValid.length) return 0
@@ -1080,6 +1185,13 @@ export function createAudioIngestHub({
       const content = String(seg.text ?? '').trim()
       const startMs = seg.startMs != null ? Number(seg.startMs) : null
       const endMs = seg.endMs != null ? Number(seg.endMs) : null
+      if (isDuplicateSameStreamSegment(stream, version, content, startMs, endMs)) {
+        metrics.sameStreamDedupCount += 1
+        metrics.deduplicatedCount += 1
+        logger?.debug?.(`dsh-assistant: 实时流同源同时间戳幂等去重（${stream.sourceId}，${startMs}-${endMs}ms）`)
+        continue
+      }
+      rememberSameStreamSegment(stream, version, content, startMs, endMs)
       const occMs = resolveLiveSegmentOccurredMs(stream, startMs, endMs, wallNowMs)
       const dup = matchCrossEarLiveDuplicate(stream, content, occMs, wallNowMs)
       if (dup) {
@@ -1194,6 +1306,7 @@ export function createAudioIngestHub({
           ...(sp.isOwner ? { isOwner: true } : {}),
           ...(sp.ignored ? { voiceprintIgnored: true } : {}),
           ...(sp.voiceprintSkipped ? { voiceprintPendingSkipped: true } : {}),
+          ...(sp.mediaLyricsFiltered ? { mediaLyricsFiltered: true } : {}),
           ...(sp.pendingVoiceprintId ? { pendingVoiceprintId: sp.pendingVoiceprintId } : {}),
           ...(seg.supersededEchoEventId ? { supersededEchoEventId: seg.supersededEchoEventId } : {}),
           ...(stream.midStreamJoined ? { fidStartedAt: stream.fidStartedAt, streamJoinedAt: stream.joinedAt } : {}),
@@ -1239,6 +1352,7 @@ export function createAudioIngestHub({
         personId: sp.personId,
         relationToOwner: sp.relationToOwner,
         isOwner: sp.isOwner,
+        ...(sp.mediaLyricsFiltered ? { mediaLyricsFiltered: true } : {}),
         text: content,
         occurredAt,
         recordedAt: wallIso,
@@ -1437,6 +1551,30 @@ export function createAudioIngestHub({
       && (typeof localAsr.isAvailable !== 'function' || localAsr.isAvailable()),
     )
 
+    const seenSegmentKeys = new Set()
+    const seenSegmentOrder = []
+    const recentIngestedSegments = []
+    if (startSeq > 0 && typeof store.listSourceEvents === 'function') {
+      const existingVersion = Number(match?.source?.version ?? 1)
+      const fallbackProvider = match?.source?.metadata?.providerId ?? null
+      const existingEvents = store.listSourceEvents(sourceId, { version: existingVersion }).slice(-64)
+      for (const ev of existingEvents) {
+        const evProvider = ev?.metadata?.providerId ?? fallbackProvider
+        if (evProvider && evProvider !== providerId) continue
+        const sMs = ev?.locator?.startMs
+        const eMs = ev?.locator?.endMs
+        const normText = normalizeLiveSegmentText(ev?.content)
+        if (normText && sMs != null && eMs != null && Number.isFinite(Number(sMs)) && Number.isFinite(Number(eMs))) {
+          const s = Math.round(Number(sMs))
+          const e = Math.round(Number(eMs))
+          const k = `v${existingVersion}|${s}|${e}|${normText}`
+          seenSegmentKeys.add(k)
+          seenSegmentOrder.push(k)
+          recentIngestedSegments.push({ version: existingVersion, startMs: s, endMs: e, normText })
+        }
+      }
+    }
+
     const stream = {
       streamId: sid,
       providerId,
@@ -1472,6 +1610,21 @@ export function createAudioIngestHub({
       lastSpeechWallMs: null,
       lastSegmentAt: null,
       recentTexts: [],
+      seenSegmentKeys,
+      seenSegmentOrder,
+      recentIngestedSegments,
+      pendingPcmQueue: [],
+      pendingAudioMs: 0,
+      peakPendingAudioMs: 0,
+      pendingSkipAudioMs: 0,
+      skippedFrameCount: 0,
+      skippedAudioMs: 0,
+      skipEvents: 0,
+      lastSkipAt: null,
+      lastSkipLogWallMs: 0,
+      drainingQueue: false,
+      openTaskPromise: null,
+      updateLivePartial: null,
       queueTail: Promise.resolve(),
       stopping: false,
     }
@@ -1489,13 +1642,14 @@ export function createAudioIngestHub({
         sourceId: stream.sourceId,
         providerId: stream.providerId,
         captureMode: stream.captureMode ?? null,
+        mediaSource: stream.mediaSource ?? null,
         title: stream.title,
         segIndex: partial.segIndex ?? 0,
         startMs: partial.startMs ?? null,
         endMs: partial.endMs ?? null,
         text: nextText,
         latencyMs: partial.latencyMs ?? null,
-        asrEngine: partial.asrEngine || 'qwen3-asr-1.7b',
+        asrEngine: partial.asrEngine || (stream.asrBackend === 'remote_h20' ? 'qwen3-asr-1.7b' : 'mlx-audio'),
         updatedAt: iso(),
       }
       metrics.livePartialCount += 1
@@ -1507,6 +1661,7 @@ export function createAudioIngestHub({
         partial: stream.livePartial,
       })
     }
+    stream.updateLivePartial = updateLivePartial
 
     const openTask = (async () => {
       if (!hasAsrStreamer) return false
@@ -1532,11 +1687,68 @@ export function createAudioIngestHub({
         return false
       }
     })()
+    stream.openTaskPromise = openTask
     stream.queueTail = openTask.then(() => {}, () => {})
     const asrStreamOpen = await openTask
 
     logger?.info?.(`dsh-assistant: 实时听觉流已开启（provider=${providerId}，sourceId=${sourceId}，asrStreaming=${asrStreamOpen}，backend=${stream.asrBackend ?? 'none'}）`)
     return { ok: true, streamId: sid, sourceId, asrStreamOpen, asrBackend: stream.asrBackend }
+  }
+
+  function drainStreamPcmQueue(stream) {
+    if (stream.drainingQueue) return stream.queueTail
+    stream.drainingQueue = true
+    const runLoop = (async () => {
+      try {
+        if (stream.openTaskPromise) {
+          await stream.openTaskPromise.catch(() => {})
+        }
+        while (stream.pendingPcmQueue.length > 0) {
+          if (stream.pendingSkipAudioMs > 0 && stream.asrStreamOpen && typeof localAsr?.skipStreamAudio === 'function') {
+            const skipDelta = stream.pendingSkipAudioMs
+            stream.pendingSkipAudioMs = 0
+            try {
+              await localAsr.skipStreamAudio(stream.streamId, skipDelta)
+            } catch (skipErr) {
+              logger?.debug?.(`dsh-assistant: 推进快轨跳帧时间基线异常（${stream.streamId}）: ${skipErr?.message ?? skipErr}`)
+            }
+          }
+          const item = stream.pendingPcmQueue.shift()
+          if (!item) break
+          stream.pendingAudioMs = Math.max(0, stream.pendingAudioMs - item.chunkDurMs)
+          if (!stream.asrStreamOpen || !localAsr?.pushStreamPcm) {
+            item.resolve({ ok: true, segments: 0, asrSkipped: true })
+            continue
+          }
+          try {
+            const res = await localAsr.pushStreamPcm(stream.streamId, item.payload)
+            if (res?.backend) stream.asrBackend = res.backend
+            if (res?.partial?.text) {
+              stream.updateLivePartial?.(res.partial)
+            }
+            const inserted = appendLiveSegmentsToL1(stream, res?.segments ?? [])
+            item.resolve({
+              ok: true,
+              backend: stream.asrBackend,
+              speechActive: Boolean(res?.speechActive),
+              segments: inserted,
+              partial: stream.livePartial,
+            })
+          } catch (err) {
+            logger?.warn?.(`dsh-assistant: 实时流 ASR 片段处理失败（${stream.streamId}）: ${err?.message ?? err}`)
+            stream.asrFailed = true
+            item.resolve({ ok: false, error: err?.message ?? String(err) })
+          }
+        }
+      } finally {
+        stream.drainingQueue = false
+        if (stream.pendingPcmQueue.length > 0) {
+          drainStreamPcmQueue(stream)
+        }
+      }
+    })()
+    stream.queueTail = stream.queueTail.then(() => runLoop, () => runLoop)
+    return stream.queueTail
   }
 
   function handleStreamPcm({
@@ -1589,53 +1801,63 @@ export function createAudioIngestHub({
       stream.packetCount = Math.max(stream.packetCount, Number(packetCount))
     }
 
-    const run = async () => {
-      if (!stream.asrStreamOpen || !localAsr?.pushStreamPcm) {
-        return { ok: true, segments: 0, asrSkipped: true }
-      }
-      try {
-        const res = await localAsr.pushStreamPcm(stream.streamId, payload)
-        if (res?.backend) stream.asrBackend = res.backend
-        if (res?.partial?.text) {
-          stream.livePartial = {
-            streamId: stream.streamId,
-            sourceId: stream.sourceId,
-            providerId: stream.providerId,
-            captureMode: stream.captureMode ?? null,
-            title: stream.title,
-            segIndex: res.partial.segIndex ?? 0,
-            startMs: res.partial.startMs ?? null,
-            endMs: res.partial.endMs ?? null,
-            text: res.partial.text,
-            latencyMs: res.partial.latencyMs ?? null,
-            asrEngine: res.partial.asrEngine || 'qwen3-asr-1.7b',
-            updatedAt: iso(),
-          }
-          onCaptured({
-            kind: 'audio_live_partial',
-            providerId: stream.providerId,
-            sourceId: stream.sourceId,
-            streamId: stream.streamId,
-            partial: stream.livePartial,
-          })
-        }
-        const inserted = appendLiveSegmentsToL1(stream, res?.segments ?? [])
-        return {
+    let resolveChunk
+    const chunkPromise = new Promise((resolve) => { resolveChunk = resolve })
+    stream.pendingPcmQueue.push({
+      payload,
+      chunkDurMs,
+      audioStartMs,
+      arrivalWallMs,
+      resolve: resolveChunk,
+    })
+    stream.pendingAudioMs += chunkDurMs
+    if (stream.pendingAudioMs > stream.peakPendingAudioMs) {
+      stream.peakPendingAudioMs = stream.pendingAudioMs
+    }
+
+    // 快轨“保此刻”超水位跳帧：一旦待转写音频积压超过水位上限（默认 20s），丢弃最旧未转写帧并直接对齐最新窗口；
+    // 完整原始音频继续由采集器无损落盘，历史内容由会后慢轨精修无损补齐。
+    const capMs = resolveFastTrackMaxBacklogMs()
+    if (capMs > 0 && stream.pendingAudioMs > capMs && stream.pendingPcmQueue.length > 1) {
+      const keepMs = Math.min(Math.max(2_000, Math.round(capMs * 0.2)), 4_000)
+      let droppedCount = 0
+      let droppedMs = 0
+      while (stream.pendingPcmQueue.length > 1 && stream.pendingAudioMs > keepMs) {
+        const stale = stream.pendingPcmQueue.shift()
+        if (!stale) break
+        stream.pendingAudioMs = Math.max(0, stream.pendingAudioMs - stale.chunkDurMs)
+        droppedCount += 1
+        droppedMs += stale.chunkDurMs
+        stale.resolve({
           ok: true,
-          backend: stream.asrBackend,
-          speechActive: Boolean(res?.speechActive),
-          segments: inserted,
-          partial: stream.livePartial,
+          skipped: true,
+          reason: 'fast_track_backlog_watermark',
+          skippedMs: stale.chunkDurMs,
+          segments: 0,
+        })
+      }
+      if (droppedCount > 0) {
+        stream.pendingSkipAudioMs += droppedMs
+        stream.skippedFrameCount += droppedCount
+        stream.skippedAudioMs += droppedMs
+        stream.skipEvents += 1
+        stream.lastSkipAt = iso(arrivalWallMs)
+        stream.livePartial = null
+        metrics.fastTrackSkippedFrames += droppedCount
+        metrics.fastTrackSkippedAudioMs += droppedMs
+        metrics.fastTrackSkipEvents += 1
+        if ((arrivalWallMs - (stream.lastSkipLogWallMs || 0)) >= 5_000) {
+          stream.lastSkipLogWallMs = arrivalWallMs
+          logger?.warn?.(
+            `dsh-assistant: 快轨积压超水位（>${Math.round(capMs / 1000)}s），已跳帧 ${droppedCount} 帧（${(droppedMs / 1000).toFixed(1)}s）对齐此刻`
+            + `（streamId=${stream.streamId}，剩余排队 ${(stream.pendingAudioMs / 1000).toFixed(1)}s，原始音频无损归档待慢轨补全）`,
+          )
         }
-      } catch (err) {
-        logger?.warn?.(`dsh-assistant: 实时流 ASR 片段处理失败（${stream.streamId}）: ${err?.message ?? err}`)
-        stream.asrFailed = true
-        return { ok: false, error: err?.message ?? String(err) }
       }
     }
-    const next = stream.queueTail.then(run, run)
-    stream.queueTail = next.then(() => {}, () => {})
-    return next
+
+    drainStreamPcmQueue(stream)
+    return chunkPromise
   }
 
   /** 支持直接推送增量转写段（供已带本地/远端转写的外部推送源使用）。 */
@@ -1746,10 +1968,17 @@ export function createAudioIngestHub({
     }
 
     // 慢轨异步 5 步精修（Section 6.1 & 8.3）：流结束且归档音频完整时自动入 H20 慢轨队列，以 v2 叠层回填高纯度分轨与专词纠偏
+    // 若纯系统音频流全部为音乐歌词且未发生快轨跳帧，跳过自动慢轨精修以免浪费 GPU 与污染上下文
+    const streamLooksPureLyrics = Boolean(
+      stream.captureMode === 'system_only'
+      && stream.skippedFrameCount === 0
+      && stream.recentTexts.length > 0
+      && detectMediaLyricsContent(stream.recentTexts, { isSystemAudio: true }).isLyrics,
+    )
     let refineQueued = false
-    if (!siblingActive && hasFile && !fallbackQueued && localAsr?.isRemoteSlowRefineAvailable?.()) {
+    if (!siblingActive && hasFile && !fallbackQueued && !streamLooksPureLyrics && localAsr?.isRemoteSlowRefineAvailable?.()) {
       const canonicalTaskUuid = prevMeta.taskUuid ?? stream.externalId
-      const rq = enqueueRecordingRefine(canonicalTaskUuid, { reason: 'stream_stop_refine' })
+      const rq = enqueueRecordingRefine(canonicalTaskUuid, { reason: stream.skippedFrameCount > 0 ? 'stream_stop_watermark_recovery' : 'stream_stop_refine' })
       refineQueued = Boolean(rq?.queued)
     }
 
@@ -2307,6 +2536,25 @@ export function createAudioIngestHub({
           continue
         }
 
+        const trackTexts = plannedSegs.filter((p) => p.trackId === trackId).map((p) => p.text)
+        if (trackTexts.length && detectMediaLyricsContent(trackTexts, { isSystemAudio: false }).isLyrics) {
+          metrics.mediaLyricsFilteredCount += 1
+          resolvedTrackSpeakers.set(trackId, {
+            role: '背景声源',
+            authority: 'external_system',
+            personId: null,
+            relationToOwner: '',
+            voiceprintProfileId: null,
+            isOwner: false,
+            ignored: true,
+            pendingVoiceprintId: null,
+            voiceprintScore: null,
+            voiceprintSkipped: true,
+            mediaLyricsFiltered: true,
+          })
+          continue
+        }
+
         const emb = Array.isArray(tr.embedding192) ? tr.embedding192 : []
         const embEngine = String(tr.embeddingEngine || res.embeddingEngine || ERES2NET_EMBEDDING_ENGINE)
         if (!emb.length || !voiceprints.isEnabled()) {
@@ -2483,6 +2731,7 @@ export function createAudioIngestHub({
             ...(sp.isOwner ? { isOwner: true } : {}),
             ...(sp.ignored ? { voiceprintIgnored: true } : {}),
             ...(sp.voiceprintSkipped ? { voiceprintPendingSkipped: true } : {}),
+            ...(sp.mediaLyricsFiltered ? { mediaLyricsFiltered: true } : {}),
             ...(sp.pendingVoiceprintId ? { pendingVoiceprintId: sp.pendingVoiceprintId } : {}),
             ...(sp.voiceprintScore != null ? { voiceprintScore: sp.voiceprintScore } : {}),
           },
@@ -3493,6 +3742,13 @@ export function createAudioIngestHub({
       lastSegmentAt: s.lastSegmentAt ?? null,
       asrStreaming: s.asrStreamOpen,
       asrBackend: s.asrBackend ?? null,
+      pendingAudioMs: Math.round(s.pendingAudioMs ?? 0),
+      peakPendingAudioMs: Math.round(s.peakPendingAudioMs ?? 0),
+      skippedFrameCount: Number(s.skippedFrameCount ?? 0),
+      skippedAudioMs: Math.round(s.skippedAudioMs ?? 0),
+      skipEvents: Number(s.skipEvents ?? 0),
+      lastSkipAt: s.lastSkipAt ?? null,
+      fastTrackMaxBacklogMs: resolveFastTrackMaxBacklogMs(),
       livePartial: s.livePartial ?? null,
     }
   }
@@ -3556,6 +3812,7 @@ export function createAudioIngestHub({
       activeStreams: recent.activeStreams,
       recentSegments: recent.segments,
       recentOralTodos,
+      livePartials: recent.livePartials,
       windowMinutes,
       now,
     })
@@ -3592,7 +3849,7 @@ export function createAudioIngestHub({
       audioQueue: store.taskQueueStats({ types: ['audio_transcribe'] }),
       refineQueue: store.taskQueueStats({ types: ['audio_refine'] }),
       voiceprints: vpStats,
-      metrics: { ...metrics },
+      metrics: { ...metrics, fastTrackMaxBacklogMs: resolveFastTrackMaxBacklogMs() },
     }
   }
 

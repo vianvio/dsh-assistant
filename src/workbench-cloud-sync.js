@@ -14,12 +14,13 @@
  */
 
 import { execFile } from 'node:child_process'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { hostname, tmpdir } from 'node:os'
 import { basename, extname, join } from 'node:path'
 import { promisify } from 'node:util'
+import { gunzipSync, gzipSync } from 'node:zlib'
 import {
   SANDBOX_DROP_REMOTE_BASE,
   SANDBOX_DROP_ZONE_ID,
@@ -39,12 +40,15 @@ export const DEFAULT_DROP_REMOTE_PREFIX = 'gdrive-task-'
 /** gdrive-vault: 已映射至 gdrive:dsh-assistant/vault，密区内相对路径直接为 backups/sqlite 与 archive/recordings */
 export const VAULT_SQLITE_REMOTE_DIR = 'backups/sqlite'
 export const VAULT_RECORDINGS_REMOTE_DIR = 'archive/recordings'
+export const VAULT_DEVICE_SYNC_REMOTE_DIR = 'sync/devices'
 export const SANDBOX_DROP_DRIVE_SUBDIR = 'dsh-assistant/sandbox-drop'
 
 export const CLOUD_SYNC_META_LAST_RUN = 'cloud_sync_last_run'
 export const CLOUD_SYNC_META_LAST_PROBE = 'cloud_sync_last_probe'
 export const CLOUD_SYNC_META_ARCHIVED = 'cloud_sync_archived_recordings'
 export const CLOUD_SYNC_META_INGESTED = 'cloud_sync_ingested_envelopes'
+export const CLOUD_SYNC_META_DEVICE_ID = 'cloud_sync_device_identity'
+export const CLOUD_SYNC_META_DEVICE_STATE = 'cloud_sync_device_state'
 
 const AUDIO_EXTENSIONS = new Set(['.wav', '.ogg', '.mp3', '.m4a', '.webm', '.opus', '.flac', '.aac'])
 
@@ -121,6 +125,81 @@ export function parseDarwinScutilProxy(rawText) {
   return null
 }
 
+/**
+ * 解析 Windows `reg query "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings"` 输出。
+ * 兼容 `127.0.0.1:10796` 与 `http=...;https=...;socks=...` 两种格式，供 Windows 下 rclone 自动走系统代理。
+ */
+export function parseWindowsRegProxy(rawText) {
+  const text = String(rawText ?? '')
+  if (!text.trim()) return null
+  const enMatch = /ProxyEnable\s+REG_DWORD\s+0x([0-9a-f]+)/iu.exec(text)
+  if (!enMatch || parseInt(enMatch[1], 16) === 0) return null
+  const srvMatch = /ProxyServer\s+REG_SZ\s+([^\r\n]+)/iu.exec(text)
+  if (!srvMatch) return null
+  const rawServer = srvMatch[1].trim()
+  if (!rawServer) return null
+
+  const parsePair = (str) => {
+    const clean = String(str ?? '').trim().replace(/^[a-z0-9]+:\/\//iu, '')
+    const idx = clean.lastIndexOf(':')
+    if (idx <= 0) return null
+    return formatProxyHostPort(clean.slice(0, idx), clean.slice(idx + 1))
+  }
+
+  let httpHp = null
+  let httpsHp = null
+  let socksHp = null
+
+  if (rawServer.includes('=')) {
+    for (const seg of rawServer.split(';')) {
+      const eq = seg.indexOf('=')
+      if (eq <= 0) continue
+      const scheme = seg.slice(0, eq).trim().toLowerCase()
+      const hp = parsePair(seg.slice(eq + 1))
+      if (!hp) continue
+      if (scheme === 'https') httpsHp = hp
+      else if (scheme === 'http') httpHp = hp
+      else if (scheme === 'socks' || scheme === 'socks5') socksHp = hp
+    }
+  } else {
+    const hp = parsePair(rawServer)
+    if (hp) {
+      if (rawServer.toLowerCase().startsWith('socks')) socksHp = hp
+      else {
+        httpHp = hp
+        httpsHp = hp
+      }
+    }
+  }
+
+  if (httpsHp || httpHp) {
+    const httpsUrl = `http://${httpsHp || httpHp}`
+    const httpUrl = `http://${httpHp || httpsHp}`
+    return {
+      source: httpsHp ? 'winreg_https' : 'winreg_http',
+      proxyUrl: httpsUrl,
+      envPatch: {
+        HTTPS_PROXY: httpsUrl,
+        HTTP_PROXY: httpUrl,
+        ALL_PROXY: httpsUrl,
+      },
+    }
+  }
+  if (socksHp) {
+    const socksUrl = `socks5://${socksHp}`
+    return {
+      source: 'winreg_socks5',
+      proxyUrl: socksUrl,
+      envPatch: {
+        HTTPS_PROXY: socksUrl,
+        HTTP_PROXY: socksUrl,
+        ALL_PROXY: socksUrl,
+      },
+    }
+  }
+  return null
+}
+
 function hasExplicitProxyEnv(envObj) {
   if (!envObj || typeof envObj !== 'object') return null
   for (const key of ['HTTPS_PROXY', 'https_proxy', 'ALL_PROXY', 'all_proxy']) {
@@ -168,24 +247,46 @@ export function createCloudSyncBus({
 
   const iso = () => new Date(now()).toISOString()
   const runCmd = execFileImpl ?? (async (bin, args, opts = {}) => execFileAsync(bin, args, { timeout: 25_000, maxBuffer: 4 * 1024 * 1024, ...opts }))
-  const cleanDriveRemote = stripTrailingColon(driveRemote || env?.DSH_ASSISTANT_CLOUD_DRIVE_REMOTE || DEFAULT_DRIVE_REMOTE)
-  let activeVaultRemote = stripTrailingColon(vaultCryptRemote || env?.DSH_ASSISTANT_CLOUD_VAULT_REMOTE || DEFAULT_VAULT_CRYPT_REMOTE)
-  const vaultRemoteCandidates = [...new Set([activeVaultRemote, ...VAULT_CRYPT_REMOTE_ALIASES])]
+  const explicitDriveRemote = stripTrailingColon(driveRemote || env?.DSH_ASSISTANT_CLOUD_DRIVE_REMOTE || '')
+  const explicitVaultRemote = stripTrailingColon(vaultCryptRemote || env?.DSH_ASSISTANT_CLOUD_VAULT_REMOTE || '')
+  let activeDriveRemote = explicitDriveRemote || DEFAULT_DRIVE_REMOTE
+  let activeVaultRemote = explicitVaultRemote || DEFAULT_VAULT_CRYPT_REMOTE
   const mockRoot = String(localMockRoot ?? '').trim()
 
   let lastProbeCache = null
   let cachedProxyInfo = null
   let cachedProxyAt = 0
+  let deviceSyncInFlight = null
+  let autoSyncTimer = null
+  let startupSyncTimer = null
+  let pushDebounceTimer = null
+  let autoSyncStarted = false
 
   function resolveRcloneBinary() {
-    if (rcloneBin && existsSync(rcloneBin)) return rcloneBin
+    if (rcloneBin && rcloneBin !== DEFAULT_RCLONE_BIN && existsSync(rcloneBin)) return rcloneBin
+    if (platform === 'win32') {
+      const winCandidates = [
+        env?.LOCALAPPDATA ? join(env.LOCALAPPDATA, 'Microsoft', 'WinGet', 'Links', 'rclone.exe') : '',
+        'C:\\ProgramData\\chocolatey\\bin\\rclone.exe',
+        'C:\\Program Files\\rclone\\rclone.exe',
+        env?.USERPROFILE ? join(env.USERPROFILE, 'scoop', 'shims', 'rclone.exe') : '',
+      ].filter(Boolean)
+      for (const cand of winCandidates) {
+        if (existsSync(cand)) return cand
+      }
+      return rcloneBin && rcloneBin !== DEFAULT_RCLONE_BIN ? rcloneBin : 'rclone'
+    }
+    const posixCandidates = [rcloneBin, '/usr/local/bin/rclone', '/opt/homebrew/bin/rclone', '/usr/bin/rclone'].filter(Boolean)
+    for (const cand of posixCandidates) {
+      if (existsSync(cand)) return cand
+    }
     return rcloneBin || 'rclone'
   }
 
   /**
    * 轻量解析 rclone 子进程代理环境变量：
    *  - 若外部 env 已显式配置 HTTPS_PROXY / ALL_PROXY，原样保留绝不覆盖；
-   *  - 否则在 darwin 上自动调用 `scutil --proxy`（优先 HTTP/HTTPS 代理，其次 socks5://）并注入子进程 env。
+   *  - macOS 上自动调用 `scutil --proxy`；Windows 上自动读取注册表 `Internet Settings` 代理并注入。
    */
   async function resolveRcloneEnv({ forceRefresh = false } = {}) {
     const baseEnv = { ...(env ?? {}) }
@@ -196,7 +297,7 @@ export function createCloudSyncBus({
         proxy: { source: `env:${explicit.key}`, proxyUrl: explicit.proxyUrl, injected: false },
       }
     }
-    if (platform !== 'darwin') {
+    if (platform !== 'darwin' && platform !== 'win32') {
       return { env: baseEnv, proxy: null }
     }
 
@@ -208,12 +309,16 @@ export function createCloudSyncBus({
     }
 
     try {
-      const res = await runCmd('scutil', ['--proxy'], { timeout: 3_000 })
-      const parsed = parseDarwinScutilProxy(res?.stdout ?? '')
+      const res = platform === 'win32'
+        ? await runCmd('reg', ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'], { timeout: 3_000, windowsHide: true })
+        : await runCmd('scutil', ['--proxy'], { timeout: 3_000 })
+      const parsed = platform === 'win32'
+        ? parseWindowsRegProxy(res?.stdout ?? '')
+        : parseDarwinScutilProxy(res?.stdout ?? '')
       cachedProxyInfo = parsed
       cachedProxyAt = ts
       if (parsed) {
-        logger?.debug?.(`dsh-assistant: 自动注入 macOS 系统代理至 rclone (${parsed.source}=${parsed.proxyUrl})`)
+        logger?.debug?.(`dsh-assistant: 自动注入系统代理至 rclone (${parsed.source}=${parsed.proxyUrl})`)
         return {
           env: { ...baseEnv, ...parsed.envPatch },
           proxy: { source: parsed.source, proxyUrl: parsed.proxyUrl, injected: true },
@@ -222,7 +327,7 @@ export function createCloudSyncBus({
     } catch (err) {
       cachedProxyInfo = null
       cachedProxyAt = ts
-      logger?.debug?.(`dsh-assistant: 探测 macOS scutil --proxy 跳过: ${err?.message ?? err}`)
+      logger?.debug?.(`dsh-assistant: 探测系统代理跳过: ${err?.message ?? err}`)
     }
     return { env: baseEnv, proxy: null }
   }
@@ -235,7 +340,65 @@ export function createCloudSyncBus({
     const finalArgs = isSocksProxy && isNetworkOp && !args.includes('--disable-http2')
       ? [...args, '--disable-http2']
       : args
-    return runCmd(resolveRcloneBinary(), finalArgs, { ...cmdOpts, env: resolved.env })
+    return runCmd(resolveRcloneBinary(), finalArgs, { windowsHide: true, ...cmdOpts, env: resolved.env })
+  }
+
+  function ensureDeviceIdentity() {
+    const existing = store.getMeta(CLOUD_SYNC_META_DEVICE_ID, null)
+    if (existing && typeof existing === 'object' && existing.deviceId) {
+      return existing
+    }
+    const rawHost = String(hostname() || 'device').replace(/[^a-zA-Z0-9_-]+/gu, '-').replace(/^-+|-+$/gu, '').slice(0, 24) || 'device'
+    const identity = {
+      deviceId: `${platform}-${rawHost.toLowerCase()}-${randomUUID().slice(0, 8)}`,
+      deviceName: hostname() || rawHost,
+      platform,
+      createdAt: iso(),
+    }
+    store.setMeta(CLOUD_SYNC_META_DEVICE_ID, identity)
+    return identity
+  }
+
+  function readDeviceSyncState() {
+    const raw = store.getMeta(CLOUD_SYNC_META_DEVICE_STATE, null)
+    const base = raw && typeof raw === 'object' ? raw : {}
+    return {
+      lastPushedMemorySha: String(base.lastPushedMemorySha ?? ''),
+      lastPushedTodosSha: String(base.lastPushedTodosSha ?? ''),
+      peerFiles: base.peerFiles && typeof base.peerFiles === 'object' ? { ...base.peerFiles } : {},
+      peerNames: base.peerNames && typeof base.peerNames === 'object' ? { ...base.peerNames } : {},
+      lastSyncAt: base.lastSyncAt ?? null,
+      lastPushAt: base.lastPushAt ?? null,
+      lastPullAt: base.lastPullAt ?? null,
+      lastPulledCount: Number(base.lastPulledCount ?? 0),
+      lastError: base.lastError ?? null,
+      consecutiveErrors: Number(base.consecutiveErrors ?? 0),
+      backoffUntil: base.backoffUntil ?? null,
+    }
+  }
+
+  function getDeviceSyncStatus() {
+    const identity = ensureDeviceIdentity()
+    const st = readDeviceSyncState()
+    const cfg = store.settings?.()?.cloudSync ?? {}
+    return {
+      enabled: cfg.autoDeviceSync !== false,
+      running: Boolean(deviceSyncInFlight),
+      autoStarted: autoSyncStarted,
+      deviceId: identity.deviceId,
+      deviceName: identity.deviceName,
+      platform: identity.platform,
+      pollIntervalSeconds: Math.max(15, Number(cfg.pollIntervalSeconds ?? 45) || 45),
+      peerCount: Object.keys(st.peerNames).length || new Set(Object.keys(st.peerFiles).map((p) => p.split('/')[0]).filter(Boolean)).size,
+      peers: Object.entries(st.peerNames).map(([id, name]) => ({ deviceId: id, deviceName: name })),
+      lastSyncAt: st.lastSyncAt,
+      lastPushAt: st.lastPushAt,
+      lastPullAt: st.lastPullAt,
+      lastPulledCount: st.lastPulledCount,
+      lastError: st.lastError,
+      backoffUntil: st.backoffUntil,
+      remoteDir: VAULT_DEVICE_SYNC_REMOTE_DIR,
+    }
   }
 
   /**
@@ -251,6 +414,7 @@ export function createCloudSyncBus({
       const dropRoot = join(mockRoot, 'sandbox-drop')
       await mkdir(join(vaultRoot, 'backups', 'sqlite'), { recursive: true })
       await mkdir(join(vaultRoot, 'archive', 'recordings'), { recursive: true })
+      await mkdir(join(vaultRoot, 'sync', 'devices'), { recursive: true })
       await mkdir(dropRoot, { recursive: true })
       const result = {
         mode: 'local_mirror',
@@ -259,9 +423,9 @@ export function createCloudSyncBus({
         rcloneInstalled: true,
         rcloneBin: 'local_mirror',
         rcloneVersion: 'local-mirror-v1',
-        driveRemote: cleanDriveRemote,
+        driveRemote: activeDriveRemote,
         vaultCryptRemote: activeVaultRemote,
-        remotes: [`${cleanDriveRemote}:`, `${activeVaultRemote}:`],
+        remotes: [`${activeDriveRemote}:`, `${activeVaultRemote}:`],
         zones: {
           vault: {
             zoneId: VAULT_ZONE_ID,
@@ -269,6 +433,7 @@ export function createCloudSyncBus({
             encrypted: true,
             sqlitePath: VAULT_SQLITE_REMOTE_DIR,
             recordingsPath: VAULT_RECORDINGS_REMOTE_DIR,
+            deviceSyncPath: VAULT_DEVICE_SYNC_REMOTE_DIR,
           },
           sandboxDrop: {
             zoneId: SANDBOX_DROP_ZONE_ID,
@@ -276,6 +441,7 @@ export function createCloudSyncBus({
             basePath: SANDBOX_DROP_REMOTE_BASE,
           },
         },
+        deviceSync: getDeviceSyncStatus(),
         mockRoot,
         setupGuide: null,
         lastRun,
@@ -285,11 +451,16 @@ export function createCloudSyncBus({
       return result
     }
 
+    const cfgSync = store.settings?.()?.cloudSync ?? {}
+    const desiredDrive = stripTrailingColon(explicitDriveRemote || cfgSync.driveRemote || DEFAULT_DRIVE_REMOTE)
+    const desiredVault = stripTrailingColon(explicitVaultRemote || cfgSync.vaultRemote || DEFAULT_VAULT_CRYPT_REMOTE)
+    const vaultRemoteCandidates = [...new Set([desiredVault, ...VAULT_CRYPT_REMOTE_ALIASES])]
+
     const bin = resolveRcloneBinary()
     const resolvedProxy = await resolveRcloneEnv({ forceRefresh: true })
     let versionText = ''
     try {
-      const verRes = await runCmd(bin, ['version'], { timeout: 5_000, env: resolvedProxy.env })
+      const verRes = await runCmd(bin, ['version'], { timeout: 5_000, windowsHide: true, env: resolvedProxy.env })
       const firstLine = String(verRes?.stdout ?? '').split(/\r?\n/u)[0] ?? ''
       versionText = firstLine.trim()
     } catch (err) {
@@ -301,15 +472,16 @@ export function createCloudSyncBus({
         rcloneInstalled: false,
         rcloneBin: bin,
         rcloneVersion: null,
-        driveRemote: cleanDriveRemote,
-        vaultCryptRemote: activeVaultRemote,
+        driveRemote: desiredDrive,
+        vaultCryptRemote: desiredVault,
         remotes: [],
         proxy: resolvedProxy.proxy,
         zones: {
-          vault: { zoneId: VAULT_ZONE_ID, ready: false, encrypted: false, sqlitePath: VAULT_SQLITE_REMOTE_DIR, recordingsPath: VAULT_RECORDINGS_REMOTE_DIR },
+          vault: { zoneId: VAULT_ZONE_ID, ready: false, encrypted: false, sqlitePath: VAULT_SQLITE_REMOTE_DIR, recordingsPath: VAULT_RECORDINGS_REMOTE_DIR, deviceSyncPath: VAULT_DEVICE_SYNC_REMOTE_DIR },
           sandboxDrop: { zoneId: SANDBOX_DROP_ZONE_ID, ready: false, basePath: SANDBOX_DROP_REMOTE_BASE },
         },
-        setupGuide: buildSetupGuide({ driveRemote: cleanDriveRemote, vaultCryptRemote: activeVaultRemote, rcloneBin: DEFAULT_RCLONE_BIN }),
+        deviceSync: getDeviceSyncStatus(),
+        setupGuide: buildSetupGuide({ driveRemote: desiredDrive, vaultCryptRemote: desiredVault, rcloneBin: bin }),
         message: '未检测到本机 rclone，请安装 rclone 后完成 Google Drive OAuth 授权。',
         lastRun,
         checkedAt,
@@ -320,7 +492,7 @@ export function createCloudSyncBus({
 
     let remotes = []
     try {
-      const listRes = await runCmd(bin, ['listremotes'], { timeout: 5_000, env: resolvedProxy.env })
+      const listRes = await runCmd(bin, ['listremotes'], { timeout: 5_000, windowsHide: true, env: resolvedProxy.env })
       remotes = String(listRes?.stdout ?? '')
         .split(/\r?\n/u)
         .map((line) => line.trim())
@@ -329,21 +501,40 @@ export function createCloudSyncBus({
       logger?.warn?.(`dsh-assistant: rclone listremotes 失败: ${err?.message ?? err}`)
     }
 
-    const remoteSet = new Set(remotes.map(stripTrailingColon))
-    const hasDrive = remoteSet.has(cleanDriveRemote)
-    const matchedVault = vaultRemoteCandidates.find((cand) => remoteSet.has(cand)) ?? null
-    if (matchedVault) activeVaultRemote = matchedVault
+    const remoteNames = remotes.map(stripTrailingColon)
+    const remoteSet = new Set(remoteNames)
+
+    // 优先使用显式或默认 remote；未命中时自动发现用户已配置的 gdrive*-vault 加密区（如 gdrive-30tb + gdrive-30tb-vault）
+    let matchedVault = vaultRemoteCandidates.find((cand) => remoteSet.has(cand)) ?? null
+    if (!matchedVault && !explicitVaultRemote && !cfgSync.vaultRemote) {
+      matchedVault = remoteNames.find((name) => /^gdrive.*-vault(?:-crypt)?$/iu.test(name))
+        ?? remoteNames.find((name) => /-vault(?:-crypt)?$/iu.test(name))
+        ?? null
+    }
+    let matchedDrive = remoteSet.has(desiredDrive) ? desiredDrive : null
+    if (!matchedDrive && !explicitDriveRemote && !cfgSync.driveRemote) {
+      const derivedBase = matchedVault ? matchedVault.replace(/-vault(?:-crypt)?$/iu, '') : ''
+      if (derivedBase && remoteSet.has(derivedBase)) {
+        matchedDrive = derivedBase
+      } else {
+        matchedDrive = remoteNames.find((name) => /^gdrive/iu.test(name) && !/-vault(?:-crypt)?$/iu.test(name) && !name.startsWith(dropRemotePrefix)) ?? null
+      }
+    }
+
+    activeDriveRemote = matchedDrive || desiredDrive
+    activeVaultRemote = matchedVault || desiredVault
+    const hasDrive = Boolean(matchedDrive)
     const hasVaultCrypt = Boolean(matchedVault)
     const taskRemotes = remotes.filter((r) => stripTrailingColon(r).startsWith(dropRemotePrefix))
 
     let state = 'ready'
     let message = `Google Drive 双分区加密同步总线就绪（密区 ${activeVaultRemote}:）`
-    if (!hasDrive) {
+    if (!hasDrive && !hasVaultCrypt) {
       state = 'needs_oauth'
-      message = `已检测到 ${versionText || 'rclone'}，待完成一次性 Google Drive (${cleanDriveRemote}:) OAuth 授权后即可启用双分区加密同步。`
+      message = `已检测到 ${versionText || 'rclone'}，待完成一次性 Google Drive (${activeDriveRemote}:) OAuth 授权后即可启用双分区加密同步。`
     } else if (!hasVaultCrypt) {
       state = 'needs_crypt_zone'
-      message = `已检测到 ${cleanDriveRemote}:，但尚未配置本机独占密区 ${activeVaultRemote}:（Master Crypt Key #1）；为防明文泄露，主库热备与录音冷归档已自动保护挂起。`
+      message = `已检测到 ${activeDriveRemote}:，但尚未配置本机独占密区 ${activeVaultRemote}:（Master Crypt Key #1）；为防明文泄露，主库热备、跨机记忆同步与录音冷归档已自动保护挂起。`
     }
 
     const result = {
@@ -353,7 +544,7 @@ export function createCloudSyncBus({
       rcloneInstalled: true,
       rcloneBin: bin,
       rcloneVersion: versionText || 'rclone',
-      driveRemote: cleanDriveRemote,
+      driveRemote: activeDriveRemote,
       vaultCryptRemote: activeVaultRemote,
       remotes,
       taskRemotes,
@@ -366,6 +557,7 @@ export function createCloudSyncBus({
           remote: `${activeVaultRemote}:`,
           sqlitePath: VAULT_SQLITE_REMOTE_DIR,
           recordingsPath: VAULT_RECORDINGS_REMOTE_DIR,
+          deviceSyncPath: VAULT_DEVICE_SYNC_REMOTE_DIR,
         },
         sandboxDrop: {
           zoneId: SANDBOX_DROP_ZONE_ID,
@@ -374,7 +566,8 @@ export function createCloudSyncBus({
           taskRemoteCount: taskRemotes.length,
         },
       },
-      setupGuide: state === 'ready' ? null : buildSetupGuide({ driveRemote: cleanDriveRemote, vaultCryptRemote: activeVaultRemote, rcloneBin: bin }),
+      deviceSync: getDeviceSyncStatus(),
+      setupGuide: state === 'ready' ? null : buildSetupGuide({ driveRemote: activeDriveRemote, vaultCryptRemote: activeVaultRemote, rcloneBin: bin }),
       message,
       lastRun,
       checkedAt,
@@ -404,7 +597,7 @@ export function createCloudSyncBus({
             store.upsertInfraStorageUnit({
               id: row.id,
               status: 'online',
-              connector: `${result.rcloneVersion || 'rclone'} (${cleanDriveRemote}: + ${activeVaultRemote}: 端到端加密区就绪)`,
+              connector: `${result.rcloneVersion || 'rclone'} (${activeDriveRemote}: + ${activeVaultRemote}: 端到端加密区就绪)`,
             }, { skipRevisionBump: true })
           }
         }
@@ -417,9 +610,11 @@ export function createCloudSyncBus({
 
   /** 返回缓存态（供同步 snapshot() 使用，不阻塞 UI 渲染）。 */
   function cachedStatus() {
+    const deviceSync = getDeviceSyncStatus()
     if (lastProbeCache) {
       return {
         ...lastProbeCache,
+        deviceSync,
         lastRun: store.getMeta(CLOUD_SYNC_META_LAST_RUN, lastProbeCache.lastRun ?? null),
       }
     }
@@ -428,10 +623,11 @@ export function createCloudSyncBus({
     if (!mockRoot && persistedProbe && typeof persistedProbe === 'object' && persistedProbe.state) {
       return {
         ...persistedProbe,
+        deviceSync,
         setupGuide: persistedProbe.ready
           ? null
           : buildSetupGuide({
-            driveRemote: persistedProbe.driveRemote || cleanDriveRemote,
+            driveRemote: persistedProbe.driveRemote || activeDriveRemote,
             vaultCryptRemote: persistedProbe.vaultCryptRemote || activeVaultRemote,
             rcloneBin: persistedProbe.rcloneBin || resolveRcloneBinary(),
           }),
@@ -445,37 +641,418 @@ export function createCloudSyncBus({
         ready: true,
         rcloneInstalled: true,
         rcloneVersion: 'local-mirror-v1',
-        driveRemote: cleanDriveRemote,
+        driveRemote: activeDriveRemote,
         vaultCryptRemote: activeVaultRemote,
         zones: {
-          vault: { zoneId: VAULT_ZONE_ID, ready: true, encrypted: true, sqlitePath: VAULT_SQLITE_REMOTE_DIR, recordingsPath: VAULT_RECORDINGS_REMOTE_DIR },
+          vault: { zoneId: VAULT_ZONE_ID, ready: true, encrypted: true, sqlitePath: VAULT_SQLITE_REMOTE_DIR, recordingsPath: VAULT_RECORDINGS_REMOTE_DIR, deviceSyncPath: VAULT_DEVICE_SYNC_REMOTE_DIR },
           sandboxDrop: { zoneId: SANDBOX_DROP_ZONE_ID, ready: true, basePath: SANDBOX_DROP_REMOTE_BASE },
         },
+        deviceSync,
         setupGuide: null,
         lastRun,
         checkedAt: null,
       }
     }
-    const installed = existsSync(resolveRcloneBinary())
+    const bin = resolveRcloneBinary()
+    const installed = bin !== 'rclone' && existsSync(bin)
     return {
       mode: 'rclone',
       state: installed ? 'needs_oauth' : 'rclone_missing',
       ready: false,
       rcloneInstalled: installed,
-      rcloneBin: resolveRcloneBinary(),
+      rcloneBin: bin,
       rcloneVersion: null,
-      driveRemote: cleanDriveRemote,
+      driveRemote: activeDriveRemote,
       vaultCryptRemote: activeVaultRemote,
       remotes: [],
       zones: {
-        vault: { zoneId: VAULT_ZONE_ID, ready: false, encrypted: false, sqlitePath: VAULT_SQLITE_REMOTE_DIR, recordingsPath: VAULT_RECORDINGS_REMOTE_DIR },
+        vault: { zoneId: VAULT_ZONE_ID, ready: false, encrypted: false, sqlitePath: VAULT_SQLITE_REMOTE_DIR, recordingsPath: VAULT_RECORDINGS_REMOTE_DIR, deviceSyncPath: VAULT_DEVICE_SYNC_REMOTE_DIR },
         sandboxDrop: { zoneId: SANDBOX_DROP_ZONE_ID, ready: false, basePath: SANDBOX_DROP_REMOTE_BASE },
       },
-      setupGuide: buildSetupGuide({ driveRemote: cleanDriveRemote, vaultCryptRemote: activeVaultRemote, rcloneBin: resolveRcloneBinary() }),
+      deviceSync,
+      setupGuide: buildSetupGuide({ driveRemote: activeDriveRemote, vaultCryptRemote: activeVaultRemote, rcloneBin: bin }),
       message: installed ? '待探测/完成 Google Drive OAuth 授权' : '未检测到 rclone',
       lastRun,
       checkedAt: null,
     }
+  }
+
+  async function listVaultDeviceFiles() {
+    if (mockRoot) {
+      const rootDir = join(mockRoot, 'vault-crypt', VAULT_DEVICE_SYNC_REMOTE_DIR)
+      if (!existsSync(rootDir)) return []
+      const out = []
+      const devDirs = await readdir(rootDir, { withFileTypes: true })
+      for (const dev of devDirs) {
+        if (!dev.isDirectory()) continue
+        const subDir = join(rootDir, dev.name)
+        const files = await readdir(subDir, { withFileTypes: true })
+        for (const f of files) {
+          if (!f.isFile()) continue
+          const info = await stat(join(subDir, f.name))
+          out.push({
+            Path: `${dev.name}/${f.name}`,
+            Name: f.name,
+            Size: info.size,
+            ModTime: new Date(info.mtimeMs).toISOString(),
+          })
+        }
+      }
+      return out
+    }
+    try {
+      const res = await runRclone(
+        ['lsjson', `${activeVaultRemote}:${VAULT_DEVICE_SYNC_REMOTE_DIR}`, '-R', '--files-only', '--fast-list', '--retries', '2', '--low-level-retries', '2'],
+        { timeout: 30_000 },
+      )
+      const parsed = JSON.parse(String(res?.stdout ?? '[]') || '[]')
+      return Array.isArray(parsed) ? parsed : []
+    } catch (err) {
+      const msg = String(err?.stderr ?? err?.message ?? err)
+      if (/directory not found|object not found|not found/iu.test(msg)) {
+        return []
+      }
+      throw err
+    }
+  }
+
+  async function pullFileFromVault(remoteRelPath, localDestPath) {
+    if (mockRoot) {
+      const srcPath = join(mockRoot, 'vault-crypt', VAULT_DEVICE_SYNC_REMOTE_DIR, ...remoteRelPath.split('/'))
+      await mkdir(join(localDestPath, '..'), { recursive: true })
+      await copyFile(srcPath, localDestPath)
+      return true
+    }
+    const cleanRel = String(remoteRelPath ?? '').replace(/^\/+/u, '')
+    const src = `${activeVaultRemote}:${VAULT_DEVICE_SYNC_REMOTE_DIR}/${cleanRel}`
+    await runRclone(['copyto', src, localDestPath, '--retries', '2', '--low-level-retries', '2'], { timeout: 60_000 })
+    return true
+  }
+
+  function sha256Json(obj) {
+    return sha256Buffer(Buffer.from(JSON.stringify(obj), 'utf8'))
+  }
+
+  function hasNonEmptyMemory(mem) {
+    if (!mem) return false
+    return Boolean(
+      (mem.mem_domains?.length ?? 0) > 0
+      || (mem.mem_matters?.length ?? 0) > 0
+      || (mem.mem_people?.length ?? 0) > 0
+      || (mem.mem_claims?.length ?? 0) > 0
+      || (mem.episodes?.length ?? 0) > 0
+      || (mem.voiceprint_profiles?.length ?? 0) > 0,
+    )
+  }
+
+  function hasNonEmptyTodos(td) {
+    if (!td) return false
+    return Boolean(
+      (td.daily_todos?.length ?? 0) > 0
+      || (td.daily_todo_templates?.length ?? 0) > 0
+      || (td.daily_routine_runs?.length ?? 0) > 0
+      || td.meta?.daily_todo_next_step_plan_v1
+      || (td.meta?.daily_todo_feedback_v1?.length ?? 0) > 0
+      || Boolean(td.sharedLifeContext?.value),
+    )
+  }
+
+  /**
+   * 跨设备加密 Google Drive 准实时双向同步（严格只同步「记忆 + 当日总结待办」）：
+   *  - 每台设备只写自己的目录 `sync/devices/<deviceId>/{manifest.json, todos.json.gz, memory.json.gz}`，零文件覆盖冲突；
+   *  - 先拉取所有对端设备的更新并在单个 SQLite 事务内 LWW 合并；
+   *  - 通过合并前后 SHA-256 水位线保证零回声（不会把刚拉来的对端数据又反手上传）；
+   *  - 仅在本地内容 SHA 发生变化时才 gzip 上传，Google Drive API 调用降到最低。
+   */
+  async function syncDevicesNow({
+    forcePush = false,
+    pullOnly = false,
+    pushOnly = false,
+    dryRun = false,
+    probe = null,
+    reason = 'manual',
+  } = {}) {
+    if (deviceSyncInFlight) return deviceSyncInFlight
+    const work = (async () => {
+      const startedAt = iso()
+      const identity = ensureDeviceIdentity()
+      const syncState = readDeviceSyncState()
+
+      // 若仍在失败退避窗口且为后台自动触发，直接跳过
+      if (reason !== 'manual' && !forcePush && syncState.backoffUntil && Date.parse(syncState.backoffUntil) > now()) {
+        return {
+          ok: true,
+          skipped: true,
+          reason: 'backoff',
+          backoffUntil: syncState.backoffUntil,
+          deviceSync: getDeviceSyncStatus(),
+        }
+      }
+
+      let st = probe ?? lastProbeCache
+      if (!st || !st.zones?.vault?.ready) {
+        st = await probeStatus()
+      }
+      if (!st?.zones?.vault?.ready) {
+        return {
+          ok: false,
+          skipped: true,
+          reason: st?.state || 'vault_not_ready',
+          message: st?.message || '加密 Google Drive 密区未就绪，跨设备同步已安全跳过',
+          deviceSync: getDeviceSyncStatus(),
+        }
+      }
+
+      if (typeof store.exportMemoryAndTodosSyncBundle !== 'function' || typeof store.mergeMemoryAndTodosSyncBundle !== 'function') {
+        return { ok: false, skipped: true, reason: 'store_sync_unsupported', deviceSync: getDeviceSyncStatus() }
+      }
+
+      const preBundle = store.exportMemoryAndTodosSyncBundle()
+      const preMemorySha = sha256Json(preBundle.memory)
+      const preTodosSha = sha256Json(preBundle.todos)
+      const localMemoryDirtyBeforePull = Boolean(syncState.lastPushedMemorySha) && preMemorySha !== syncState.lastPushedMemorySha
+      const localTodosDirtyBeforePull = Boolean(syncState.lastPushedTodosSha) && preTodosSha !== syncState.lastPushedTodosSha
+
+      let pulledMemoryApplied = 0
+      let pulledTodosApplied = 0
+      const pulledPeers = new Set()
+      let pushedMemory = false
+      let pushedTodos = false
+
+      const stageDir = await mkdtemp(join(tmpdir(), 'dsh-device-sync-'))
+      try {
+        // 1) PULL：1 次 lsjson 扫描对端设备文件元数据，仅下载有变化的 .json.gz
+        if (!pullOnly && !pushOnly || pullOnly) {
+          if (!pushOnly) {
+            const allFiles = await listVaultDeviceFiles()
+            const peerGroups = new Map()
+            for (const entry of allFiles) {
+              const rel = String(entry?.Path ?? '').replace(/\\/g, '/').replace(/^\/+/u, '')
+              const parts = rel.split('/')
+              if (parts.length !== 2) continue
+              const [peerId, fname] = parts
+              if (!peerId || peerId === identity.deviceId) continue
+              if (!['manifest.json', 'memory.json.gz', 'todos.json.gz'].includes(fname)) continue
+              if (!peerGroups.has(peerId)) peerGroups.set(peerId, {})
+              peerGroups.get(peerId)[fname] = entry
+            }
+
+            for (const [peerId, files] of peerGroups.entries()) {
+              // 读取对端设备名（可选）
+              if (files['manifest.json']) {
+                const mfStamp = `${files['manifest.json'].ModTime || ''}|${files['manifest.json'].Size || 0}`
+                if (syncState.peerFiles[`${peerId}/manifest.json`] !== mfStamp && !dryRun) {
+                  try {
+                    const localMf = join(stageDir, `${peerId}-manifest.json`)
+                    await pullFileFromVault(`${peerId}/manifest.json`, localMf)
+                    const mfObj = JSON.parse(await readFile(localMf, 'utf8'))
+                    if (mfObj?.deviceName) syncState.peerNames[peerId] = String(mfObj.deviceName)
+                    syncState.peerFiles[`${peerId}/manifest.json`] = mfStamp
+                  } catch (mfErr) {
+                    logger?.debug?.(`dsh-assistant: 读取对端设备清单(${peerId})跳过: ${mfErr?.message ?? mfErr}`)
+                  }
+                }
+              }
+
+              // 先合记忆（domains/matters），再合待办（todos 引用 matter_id/domain_id）
+              for (const fname of ['memory.json.gz', 'todos.json.gz']) {
+                const entry = files[fname]
+                if (!entry) continue
+                const relKey = `${peerId}/${fname}`
+                const stamp = `${entry.ModTime || ''}|${entry.Size || 0}`
+                if (syncState.peerFiles[relKey] === stamp) continue
+                if (dryRun) {
+                  pulledPeers.add(peerId)
+                  continue
+                }
+                const localGz = join(stageDir, `${peerId}-${fname}`)
+                await pullFileFromVault(relKey, localGz)
+                const rawJson = gunzipSync(await readFile(localGz)).toString('utf8')
+                const parsed = JSON.parse(rawJson)
+                const mergeRes = store.mergeMemoryAndTodosSyncBundle(parsed, { sourceDeviceId: peerId })
+                pulledMemoryApplied += mergeRes.memoryApplied
+                pulledTodosApplied += mergeRes.todosApplied
+                pulledPeers.add(peerId)
+                syncState.peerFiles[relKey] = stamp
+              }
+            }
+
+            if (!dryRun) {
+              syncState.lastPullAt = iso()
+              syncState.lastPulledCount = pulledMemoryApplied + pulledTodosApplied
+            }
+          }
+        }
+
+        // 合并后重新计算哈希，若拉取前本地无未推改动则直接推进水位线（零回声上传！）
+        const postBundle = store.exportMemoryAndTodosSyncBundle()
+        const postMemorySha = sha256Json(postBundle.memory)
+        const postTodosSha = sha256Json(postBundle.todos)
+
+        if (pulledMemoryApplied > 0 && !localMemoryDirtyBeforePull) {
+          syncState.lastPushedMemorySha = postMemorySha
+        }
+        if (pulledTodosApplied > 0 && !localTodosDirtyBeforePull) {
+          syncState.lastPushedTodosSha = postTodosSha
+        }
+
+        // 2) PUSH：仅当本地内容相对上次水位线发生变化且非空时，写入本机专属目录
+        if (!pullOnly) {
+          const shouldPushMem = (forcePush || postMemorySha !== syncState.lastPushedMemorySha)
+            && (forcePush || hasNonEmptyMemory(postBundle.memory))
+          const shouldPushTodos = (forcePush || postTodosSha !== syncState.lastPushedTodosSha)
+            && (forcePush || hasNonEmptyTodos(postBundle.todos))
+
+          const deviceRemoteSubDir = `${VAULT_DEVICE_SYNC_REMOTE_DIR}/${identity.deviceId}`
+          if (!dryRun && shouldPushMem) {
+            const memGzPath = join(stageDir, 'memory.json.gz')
+            await writeFile(memGzPath, gzipSync(Buffer.from(JSON.stringify({ schemaVersion: 1, memory: postBundle.memory }), 'utf8')))
+            await pushFileToVault(memGzPath, deviceRemoteSubDir, 'memory.json.gz')
+            syncState.lastPushedMemorySha = postMemorySha
+            pushedMemory = true
+          }
+          if (!dryRun && shouldPushTodos) {
+            const todosGzPath = join(stageDir, 'todos.json.gz')
+            await writeFile(todosGzPath, gzipSync(Buffer.from(JSON.stringify({ schemaVersion: 1, todos: postBundle.todos }), 'utf8')))
+            await pushFileToVault(todosGzPath, deviceRemoteSubDir, 'todos.json.gz')
+            syncState.lastPushedTodosSha = postTodosSha
+            pushedTodos = true
+          }
+          if (!dryRun && (pushedMemory || pushedTodos)) {
+            const manifestPath = join(stageDir, 'manifest.json')
+            const manifest = {
+              schemaVersion: 1,
+              deviceId: identity.deviceId,
+              deviceName: identity.deviceName,
+              platform: identity.platform,
+              memorySha256: postMemorySha,
+              todosSha256: postTodosSha,
+              counts: {
+                domains: postBundle.memory.mem_domains.length,
+                matters: postBundle.memory.mem_matters.length,
+                claims: postBundle.memory.mem_claims.length,
+                episodes: postBundle.memory.episodes.length,
+                todos: postBundle.todos.daily_todos.length,
+              },
+              updatedAt: iso(),
+            }
+            await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8')
+            await pushFileToVault(manifestPath, deviceRemoteSubDir, 'manifest.json')
+            syncState.lastPushAt = iso()
+          }
+        }
+
+        if (!dryRun) {
+          syncState.lastSyncAt = iso()
+          syncState.lastError = null
+          syncState.consecutiveErrors = 0
+          syncState.backoffUntil = null
+          store.setMeta(CLOUD_SYNC_META_DEVICE_STATE, syncState)
+        }
+
+        if ((pulledMemoryApplied > 0 || pulledTodosApplied > 0) && !dryRun) {
+          logger?.info?.(`dsh-assistant: 跨设备加密同步拉取合并完成 peers=${pulledPeers.size} memory=${pulledMemoryApplied} todos=${pulledTodosApplied}`)
+          onChanged?.({
+            kind: 'device_sync_pulled',
+            memoryApplied: pulledMemoryApplied,
+            todosApplied: pulledTodosApplied,
+            peers: [...pulledPeers],
+          })
+        } else if ((pushedMemory || pushedTodos) && !dryRun) {
+          logger?.info?.(`dsh-assistant: 跨设备加密同步推送完成 memory=${pushedMemory} todos=${pushedTodos}`)
+          onChanged?.({ kind: 'device_sync_pushed', pushedMemory, pushedTodos })
+        }
+
+        return {
+          ok: true,
+          dryRun,
+          mode: st.mode,
+          vaultRemote: activeVaultRemote,
+          deviceId: identity.deviceId,
+          pulledMemoryApplied,
+          pulledTodosApplied,
+          pulledPeers: [...pulledPeers],
+          pushedMemory,
+          pushedTodos,
+          startedAt,
+          finishedAt: iso(),
+          deviceSync: getDeviceSyncStatus(),
+        }
+      } catch (err) {
+        const msg = String(err?.stderr || err?.message || err).replace(/\s+/gu, ' ').trim().slice(0, 260)
+        syncState.consecutiveErrors = Number(syncState.consecutiveErrors || 0) + 1
+        const backoffMs = Math.min(300_000, 30_000 * (2 ** Math.min(4, syncState.consecutiveErrors - 1)))
+        syncState.backoffUntil = new Date(now() + backoffMs).toISOString()
+        syncState.lastError = msg
+        store.setMeta(CLOUD_SYNC_META_DEVICE_STATE, syncState)
+        logger?.warn?.(`dsh-assistant: 跨设备加密同步失败（将退避 ${Math.round(backoffMs / 1000)}s 重试）: ${msg}`)
+        return {
+          ok: false,
+          error: msg,
+          backoffUntil: syncState.backoffUntil,
+          deviceSync: getDeviceSyncStatus(),
+        }
+      } finally {
+        await rm(stageDir, { recursive: true, force: true }).catch((rmErr) => {
+          logger?.debug?.(`dsh-assistant: 清理跨设备同步暂存目录跳过: ${rmErr?.message ?? rmErr}`)
+        })
+      }
+    })()
+
+    deviceSyncInFlight = work
+    try {
+      return await work
+    } finally {
+      if (deviceSyncInFlight === work) deviceSyncInFlight = null
+    }
+  }
+
+  function scheduleDevicePush() {
+    if (!autoSyncStarted) return
+    const cfg = store.settings?.()?.cloudSync ?? {}
+    if (cfg.autoDeviceSync === false) return
+    if (pushDebounceTimer) return
+    const delayMs = Math.max(2_000, Math.min(120_000, (Number(cfg.pushDebounceSeconds ?? 10) || 10) * 1000))
+    pushDebounceTimer = setTimeout(() => {
+      pushDebounceTimer = null
+      if (!autoSyncStarted) return
+      void syncDevicesNow({ reason: 'local_mutation' }).catch((err) => {
+        logger?.debug?.(`dsh-assistant: 防抖跨设备推送跳过: ${err?.message ?? err}`)
+      })
+    }, delayMs)
+    pushDebounceTimer.unref?.()
+  }
+
+  function startAutoDeviceSync() {
+    if (autoSyncStarted) return
+    const cfg = store.settings?.()?.cloudSync ?? {}
+    if (cfg.autoDeviceSync === false) return
+    autoSyncStarted = true
+    const pollMs = Math.max(15_000, Math.min(600_000, (Number(cfg.pollIntervalSeconds ?? 45) || 45) * 1000))
+    startupSyncTimer = setTimeout(() => {
+      startupSyncTimer = null
+      if (!autoSyncStarted) return
+      void syncDevicesNow({ reason: 'startup' }).catch((err) => {
+        logger?.debug?.(`dsh-assistant: 启动跨设备同步跳过: ${err?.message ?? err}`)
+      })
+    }, 3_000)
+    startupSyncTimer.unref?.()
+    autoSyncTimer = setInterval(() => {
+      if (!autoSyncStarted) return
+      const curCfg = store.settings?.()?.cloudSync ?? {}
+      if (curCfg.autoDeviceSync === false) return
+      void syncDevicesNow({ reason: 'poll' }).catch((err) => {
+        logger?.debug?.(`dsh-assistant: 定时跨设备同步轮询跳过: ${err?.message ?? err}`)
+      })
+    }, pollMs)
+    autoSyncTimer.unref?.()
+  }
+
+  function stopAutoDeviceSync() {
+    autoSyncStarted = false
+    if (startupSyncTimer) { clearTimeout(startupSyncTimer); startupSyncTimer = null }
+    if (autoSyncTimer) { clearInterval(autoSyncTimer); autoSyncTimer = null }
+    if (pushDebounceTimer) { clearTimeout(pushDebounceTimer); pushDebounceTimer = null }
   }
 
   async function pushFileToVault(localFile, remoteSubDir, remoteFileName) {
@@ -619,7 +1196,7 @@ export function createCloudSyncBus({
     if (lastProbeCache?.remotes?.some((r) => stripTrailingColon(r) === specific)) {
       return `${specific}:`
     }
-    return `${cleanDriveRemote}:${SANDBOX_DROP_DRIVE_SUBDIR}/${slug}`
+    return `${activeDriveRemote}:${SANDBOX_DROP_DRIVE_SUBDIR}/${slug}`
   }
 
   /**
@@ -844,10 +1421,14 @@ export function createCloudSyncBus({
       sqlite: null,
       recordings: null,
       sandboxDrop: null,
+      deviceSync: null,
       startedAt,
       finishedAt: null,
     }
 
+    if (runAll || scopeSet.has('device_sync')) {
+      out.deviceSync = await syncDevicesNow({ dryRun, probe, reason: 'manual' })
+    }
     if (runAll || scopeSet.has('sqlite')) {
       out.sqlite = await backupSqlite({ dryRun, probe })
     }
@@ -901,6 +1482,11 @@ export function createCloudSyncBus({
     backupSqlite,
     archiveRecordings,
     syncTaskDropZones,
+    syncDevicesNow,
+    scheduleDevicePush,
+    startAutoDeviceSync,
+    stopAutoDeviceSync,
+    deviceSyncStatus: getDeviceSyncStatus,
     syncNow,
   }
 }

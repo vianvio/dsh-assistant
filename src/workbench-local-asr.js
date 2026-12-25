@@ -292,13 +292,17 @@ export function createLocalAsrRunner({
   timeoutMs = 30 * 60_000,
   streamRpcTimeoutMs = 120_000,
   remoteRecoveryRetryMs = 30_000,
+  remoteMaxBackoffMs = 10 * 60_000,
+  rtfDegradeConsecutive = 3,
+  rtfBacklogLimitMs = 8_000,
+  rtfStableResetAudioMs = 60_000,
 } = {}) {
   const effectiveExecFile = execFileImpl ?? runExecFile
   // 若测试显式注入了 execFileImpl 且未要求常驻，则批量 transcribe 保持走 execFileImpl（100% 兼容既有单测）
   const batchUsesResident = useResidentWorker ?? (execFileImpl == null)
   // 若测试显式注入了本地桩（execFileImpl / spawnImpl）且未配置远端依赖，默认屏蔽宿主环境变量防止单测误打真实隧道
   const effectiveRemoteIgnoreEnv = remoteIgnoreEnv ?? Boolean((execFileImpl || spawnImpl !== spawn) && !remoteClient && !fetchImpl && !webSocketImpl && !remoteSecretPath)
-  const remote = remoteClient ?? createRemoteAsrClient({
+  const sharedRemoteOpts = {
     ctx,
     store,
     secretPath: remoteSecretPath,
@@ -307,7 +311,85 @@ export function createLocalAsrRunner({
     ...(webSocketImpl ? { webSocketImpl } : {}),
     logger,
     now,
-  })
+  }
+  const hasInjectedRemote = Boolean(remoteClient)
+  const directRemote = hasInjectedRemote ? remoteClient : createRemoteAsrClient({ ...sharedRemoteOpts, routeScope: 'direct' })
+  const dstnRemote = hasInjectedRemote ? remoteClient : createRemoteAsrClient({ ...sharedRemoteOpts, routeScope: 'dstn' })
+
+  const streamRouteBackoff = new Map()
+  const getRouteBackoff = (providerId) => {
+    const key = String(providerId || '')
+    if (!streamRouteBackoff.has(key)) {
+      streamRouteBackoff.set(key, {
+        degradeCount: 0,
+        backoffMs: 0,
+        blockedUntilMs: 0,
+        lastDegradedAt: null,
+        lastReason: null,
+        lastRtf: 0,
+        lastBacklogMs: 0,
+      })
+    }
+    return streamRouteBackoff.get(key)
+  }
+
+  const isRouteInStreamBackoff = (providerId) => {
+    const entry = streamRouteBackoff.get(String(providerId || ''))
+    return Boolean(entry && entry.blockedUntilMs > now())
+  }
+
+  const noteRouteStreamDegrade = (providerId, { reason = 'degraded', rtf = 0, backlogMs = 0 } = {}) => {
+    const entry = getRouteBackoff(providerId)
+    entry.degradeCount += 1
+    const baseMs = Math.max(1000, Number(remoteRecoveryRetryMs) || 30_000)
+    const capMs = Math.max(baseMs, Number(remoteMaxBackoffMs) || (10 * 60_000))
+    entry.backoffMs = Math.min(capMs, Math.round(baseMs * (2 ** Math.max(0, entry.degradeCount - 1))))
+    entry.blockedUntilMs = now() + entry.backoffMs
+    entry.lastDegradedAt = new Date(now()).toISOString()
+    entry.lastReason = reason
+    entry.lastRtf = Number(Number(rtf || 0).toFixed(3))
+    entry.lastBacklogMs = Math.round(Number(backlogMs || 0))
+    return entry
+  }
+
+  const noteRouteStreamStable = (providerId) => {
+    const entry = streamRouteBackoff.get(String(providerId || ''))
+    if (!entry || entry.degradeCount === 0) return
+    entry.degradeCount = 0
+    entry.backoffMs = 0
+    entry.blockedUntilMs = 0
+    entry.lastReason = null
+  }
+
+  const resetAllStreamBackoffs = () => {
+    streamRouteBackoff.clear()
+  }
+
+  function remoteClientForProvider(providerId) {
+    if (hasInjectedRemote) return remoteClient
+    if (providerId === 'direct_h20' || providerId === 'direct_http' || providerId === 'mcp_http') return directRemote
+    if (providerId === 'dstn_mcp' || providerId === 'dsh_host_mcp') return dstnRemote
+    return primaryRemoteClient()
+  }
+
+  function primaryRemoteClient() {
+    if (hasInjectedRemote) return remoteClient
+    if (directRemote.shouldTryFastTrack()) return directRemote
+    if (dstnRemote.shouldTryFastTrack()) return dstnRemote
+    if (directRemote.isConfigured()) return directRemote
+    if (dstnRemote.isConfigured()) return dstnRemote
+    const rawTr = String(store?.settings?.()?.audioSources?.remoteAsr?.transport ?? 'auto').trim().toLowerCase()
+    return (rawTr === 'direct_http' || rawTr === 'mcp_http') ? directRemote : dstnRemote
+  }
+
+  function mcpRemoteClient() {
+    if (hasInjectedRemote) return remoteClient
+    if (dstnRemote.isConfigured()) return dstnRemote
+    const directCfg = directRemote.currentConfig()
+    if (directCfg.enabled && directCfg.resolvedTransport === 'mcp_http') return directRemote
+    return dstnRemote
+  }
+
   const mesh = meshClient ?? createComputeMeshSpeechClient({
     ctx,
     dispatchClient,
@@ -379,7 +461,10 @@ export function createLocalAsrRunner({
   }
 
   function isRemoteConfigured() {
-    return Boolean(remote?.isConfigured?.() || mesh?.isConfigured?.())
+    if (hasInjectedRemote) {
+      return Boolean(remoteClient?.isConfigured?.() || mesh?.isConfigured?.())
+    }
+    return Boolean(directRemote?.isConfigured?.() || dstnRemote?.isConfigured?.() || mesh?.isConfigured?.())
   }
 
   function isRemoteSlowRefineAvailable() {
@@ -709,7 +794,7 @@ export function createLocalAsrRunner({
     })
   }
 
-  function normalizePartialEvent(evt, memCtx, timeBaseOffsetMs = 0) {
+  function normalizePartialEvent(evt, memCtx, timeBaseOffsetMs = 0, defaultEngine = 'qwen3-asr-1.7b') {
     if (!evt || !String(evt.text ?? '').trim()) return null
     const shiftMs = Number.isFinite(Number(timeBaseOffsetMs)) && Number(timeBaseOffsetMs) > 0
       ? Math.round(Number(timeBaseOffsetMs))
@@ -725,14 +810,60 @@ export function createLocalAsrRunner({
       endMs: rawEndMs !== null ? rawEndMs + shiftMs : null,
       text: norm.text,
       latencyMs: evt.latencyMs ?? null,
-      asrEngine: evt.asrEngine || 'qwen3-asr-1.7b',
+      asrEngine: evt.asrEngine || defaultEngine,
       speakerTrackId: evt.speakerTrackId ?? null,
       ingestTier: 'fast_stream',
     }
   }
 
+  function dedupeStreamSegments(seenState, segments) {
+    if (!Array.isArray(segments) || !segments.length) return []
+    if (!seenState) return segments
+    const out = []
+    for (const seg of segments) {
+      const normText = String(seg?.text ?? '').toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, '')
+      if (!normText) continue
+      const sMs = seg?.startMs != null && Number.isFinite(Number(seg.startMs)) ? Math.round(Number(seg.startMs)) : null
+      const eMs = seg?.endMs != null && Number.isFinite(Number(seg.endMs)) ? Math.round(Number(seg.endMs)) : null
+      const key = (sMs !== null && eMs !== null) ? `${sMs}:${eMs}:${normText}` : null
+      if (key) {
+        if (seenState.keys.has(key)) continue
+        seenState.keys.add(key)
+        seenState.order.push(key)
+        if (seenState.order.length > 512) {
+          const old = seenState.order.shift()
+          if (old) seenState.keys.delete(old)
+        }
+      }
+      out.push(seg)
+    }
+    return out
+  }
+
+  function makeSeenFinalState() {
+    return { keys: new Set(), order: [] }
+  }
+
+  function resolveFastTrackDefaults(cfg = {}) {
+    const ft = cfg?.audioSources?.fastTrack ?? {}
+    const minSilenceMs = Number.isFinite(Number(ft.minSilenceMs)) && Number(ft.minSilenceMs) > 0
+      ? Math.max(200, Math.min(3000, Math.round(Number(ft.minSilenceMs))))
+      : 500
+    const maxUtteranceSec = Number.isFinite(Number(ft.maxUtteranceSec)) && Number(ft.maxUtteranceSec) > 0
+      ? Math.max(2.5, Math.min(20, Number(ft.maxUtteranceSec)))
+      : 5.5
+    const partialIntervalMs = ft.partialIntervalMs === 0
+      ? 0
+      : (Number.isFinite(Number(ft.partialIntervalMs)) && Number(ft.partialIntervalMs) > 0
+        ? Math.max(400, Math.min(5000, Math.round(Number(ft.partialIntervalMs))))
+        : 1200)
+    return { minSilenceMs, maxUtteranceSec, partialIntervalMs }
+  }
+
   async function openRemoteH20Stream({
     sid,
+    providerId = null,
+    remoteClientRef = null,
     sampleRate,
     language,
     chosenModel,
@@ -741,27 +872,39 @@ export function createLocalAsrRunner({
     minSpeechMs,
     minSilenceMs,
     maxUtteranceSec,
+    partialIntervalMs = 1200,
     memCtx,
     segmentOffset = 0,
     timeBaseOffsetMs = 0,
     pushedAudioMs = 0,
+    fallbackFromRemote = false,
     onPartial = null,
     onFinal = null,
+    seenFinals = null,
   }) {
+    const client = remoteClientRef ?? remoteClientForProvider(providerId)
+    const resolvedProviderId = providerId || (hasInjectedRemote ? 'remote_service' : (client === directRemote ? 'direct_h20' : 'dstn_mcp'))
     const baseShift = Math.max(0, Math.round(Number(timeBaseOffsetMs) || 0))
-    const metaHolder = { segmentOffset, memCtx, timeBaseOffsetMs: baseShift }
-    const remoteSession = await remote.openStream({
+    const sharedSeen = seenFinals ?? makeSeenFinalState()
+    const metaHolder = { segmentOffset, memCtx, timeBaseOffsetMs: baseShift, seenFinals: sharedSeen }
+    const remoteSession = await client.openStream({
       streamId: sid,
       sampleRate,
       hotwords: memCtx.hotwords,
       context: memCtx.context,
+      maxUtteranceSec,
+      minSilenceMs,
+      partialIntervalMs,
       onPartial: (evt) => {
-        const norm = normalizePartialEvent(evt, metaHolder.memCtx, metaHolder.timeBaseOffsetMs)
+        const norm = normalizePartialEvent(evt, metaHolder.memCtx, metaHolder.timeBaseOffsetMs, 'qwen3-asr-1.7b')
         if (norm) onPartial?.(norm)
       },
       ...(typeof onFinal === 'function' ? {
         onFinal: (evt) => {
-          const segs = normalizeSegments([evt], metaHolder.memCtx, metaHolder.segmentOffset, metaHolder.timeBaseOffsetMs, 'qwen3-asr-1.7b')
+          const segs = dedupeStreamSegments(
+            metaHolder.seenFinals,
+            normalizeSegments([evt], metaHolder.memCtx, metaHolder.segmentOffset, metaHolder.timeBaseOffsetMs, 'qwen3-asr-1.7b'),
+          )
           metaHolder.segmentOffset += segs.length
           if (segs.length) onFinal(segs)
         },
@@ -769,7 +912,11 @@ export function createLocalAsrRunner({
     })
     const metaObj = {
       backend: 'remote_h20',
+      providerId: resolvedProviderId,
+      remoteClientRef: client,
+      transport: remoteSession?.transport || client.currentConfig?.()?.resolvedTransport || 'direct_http',
       remoteSession,
+      seenFinals: sharedSeen,
       get memCtx() { return metaHolder.memCtx },
       set memCtx(v) { metaHolder.memCtx = v },
       get segmentOffset() { return metaHolder.segmentOffset },
@@ -777,6 +924,7 @@ export function createLocalAsrRunner({
       get timeBaseOffsetMs() { return metaHolder.timeBaseOffsetMs },
       set timeBaseOffsetMs(v) { metaHolder.timeBaseOffsetMs = Math.max(0, Math.round(Number(v) || 0)) },
       pushedAudioMs: Math.max(baseShift, Math.round(Number(pushedAudioMs) || 0)),
+      remoteHealthyAudioMs: 0,
       model: 'qwen3-asr-1.7b',
       localFallbackModel: chosenModel,
       sampleRate,
@@ -786,7 +934,8 @@ export function createLocalAsrRunner({
       minSpeechMs,
       minSilenceMs,
       maxUtteranceSec,
-      fallbackFromRemote: false,
+      partialIntervalMs,
+      fallbackFromRemote: Boolean(fallbackFromRemote),
       onPartial,
       onFinal,
       openedAt: now(),
@@ -805,6 +954,7 @@ export function createLocalAsrRunner({
     minSpeechMs,
     minSilenceMs,
     maxUtteranceSec,
+    partialIntervalMs = 1200,
     memCtx,
     segmentOffset = 0,
     timeBaseOffsetMs = 0,
@@ -813,8 +963,10 @@ export function createLocalAsrRunner({
     onPartial = null,
     onFinal = null,
     lastRemoteRetryAt = null,
+    seenFinals = null,
   }) {
     const baseShift = Math.max(0, Math.round(Number(timeBaseOffsetMs) || 0))
+    const sharedSeen = seenFinals ?? makeSeenFinalState()
     return withAsrLock(async () => {
       await sendRpc({
         cmd: 'stream_open',
@@ -825,6 +977,7 @@ export function createLocalAsrRunner({
         minSpeechMs,
         minSilenceMs,
         maxUtteranceSec,
+        partialIntervalMs,
         hotwords: memCtx.hotwords,
         context: memCtx.context,
         ...(voiceSampleDir ? { voiceSampleDir } : {}),
@@ -832,7 +985,11 @@ export function createLocalAsrRunner({
       const openedAt = now()
       streamMeta.set(sid, {
         backend: 'local_mlx',
+        providerId: 'local_edge',
+        remoteClientRef: null,
+        transport: 'local_mlx',
         remoteSession: null,
+        seenFinals: sharedSeen,
         memCtx,
         model: chosenModel,
         sampleRate,
@@ -842,6 +999,7 @@ export function createLocalAsrRunner({
         minSpeechMs,
         minSilenceMs,
         maxUtteranceSec,
+        partialIntervalMs,
         segmentOffset,
         timeBaseOffsetMs: baseShift,
         pushedAudioMs: Math.max(baseShift, Math.round(Number(pushedAudioMs) || 0)),
@@ -855,6 +1013,9 @@ export function createLocalAsrRunner({
         ok: true,
         streamId: sid,
         backend: 'local_mlx',
+        providerId: 'local_edge',
+        routeKind: 'local_edge',
+        transport: 'local_mlx',
         asrEngine: 'mlx-audio',
         fallbackFromRemote,
         hotwordsCount: memCtx.hotwords.length,
@@ -863,9 +1024,10 @@ export function createLocalAsrRunner({
   }
 
   /**
-   * 打开一条实时流式转写会话：
-   *  - 若私有 H20 快轨（Qwen3-ASR-1.7B · WS /v1/stream）已启用且熔断器闭合，优先走 H20（不占本机串行锁，首字 < 1s）；
-   *  - 若 1.5s 内不可达/超时或断网，自动熔断并无感回落至本机常驻 MLX Worker。
+   * 打开一条实时流式转写会话（按 `speech.routes.stream_asr` 优先级自动级联降级）：
+   *  - 默认顺序：`直连 H20（WS /v1/stream）` → `DSTN 共享网络（自适应攒包 MCP）` → `本机端侧 MLX`；
+   *  - 也支持用户将 `local_edge` 排到 `dstn_mcp` 或 `direct_h20` 之前；
+   *  - 任意远端路线建连超时/熔断/退避中均平滑级联至下一可用路线。
    */
   async function openStream({
     streamId,
@@ -876,8 +1038,10 @@ export function createLocalAsrRunner({
     useMemoryContext = true,
     vadThreshold = 0.30,
     minSpeechMs = 350,
-    minSilenceMs = 700,
-    maxUtteranceSec = 15,
+    minSilenceMs = null,
+    maxUtteranceSec = null,
+    partialIntervalMs = null,
+    providerId = '',
     onPartial = null,
     onFinal = null,
   } = {}) {
@@ -885,16 +1049,32 @@ export function createLocalAsrRunner({
     if (!sid) throw new Error('openStream 需要 streamId')
 
     const cfg = store?.settings?.() ?? {}
+    const ftDefaults = resolveFastTrackDefaults(cfg)
+    const effectiveMinSilenceMs = minSilenceMs != null && Number.isFinite(Number(minSilenceMs))
+      ? Math.max(200, Math.round(Number(minSilenceMs)))
+      : ftDefaults.minSilenceMs
+    const effectiveMaxUtteranceSec = maxUtteranceSec != null && Number.isFinite(Number(maxUtteranceSec))
+      ? Math.max(2.5, Number(maxUtteranceSec))
+      : ftDefaults.maxUtteranceSec
+    const effectivePartialIntervalMs = partialIntervalMs != null && Number.isFinite(Number(partialIntervalMs))
+      ? Math.max(0, Math.round(Number(partialIntervalMs)))
+      : ftDefaults.partialIntervalMs
     const chosenModel = String(model || cfg.localAsrModel || DEFAULT_LOCAL_ASR_MODEL).trim()
     const memCtx = useMemoryContext && store
       ? buildMemoryAsrContext(store)
       : { hotwords: [], domainEntities: [], context: '', asciiCanonical: new Map(), counts: { hotwords: 0, domainEntities: 0 } }
-    const remoteCfg = remote.currentConfig()
+    const speechCfg = resolveSpeechRoutingConfig(cfg)
+    const remoteOnlyMode = speechCfg.mode === 'remote_service'
+    const chain = speechRouter.resolveChain('stream_asr', { providerId })
 
     let fallbackFromRemote = false
-    if (remote.shouldTryFastTrack()) {
-      try {
-        const metaObj = await openRemoteH20Stream({
+    let lastRemoteErr = null
+
+    for (const provider of chain) {
+      if (provider.kind === 'local_edge') {
+        if (remoteOnlyMode) continue
+        if (!isLocalAvailable()) continue
+        return openLocalMlxStream({
           sid,
           sampleRate,
           language,
@@ -902,41 +1082,79 @@ export function createLocalAsrRunner({
           voiceSampleDir,
           vadThreshold,
           minSpeechMs,
-          minSilenceMs,
-          maxUtteranceSec,
+          minSilenceMs: effectiveMinSilenceMs,
+          maxUtteranceSec: effectiveMaxUtteranceSec,
+          partialIntervalMs: effectivePartialIntervalMs,
           memCtx,
           segmentOffset: 0,
           timeBaseOffsetMs: 0,
           pushedAudioMs: 0,
+          fallbackFromRemote,
           onPartial,
           onFinal,
         })
-        streamMeta.set(sid, metaObj)
-        return {
-          ok: true,
-          streamId: sid,
-          backend: 'remote_h20',
-          asrEngine: 'qwen3-asr-1.7b',
-          fallbackFromRemote: false,
-          hotwordsCount: memCtx.hotwords.length,
-        }
-      } catch (err) {
-        if (remoteCfg.mode === 'remote_h20' && !isLocalAvailable()) {
-          throw err
-        }
-        if (remoteCfg.mode === 'remote_h20') {
-          throw err
-        }
-        if (!isLocalAvailable()) {
-          throw err
-        }
-        remote.noteFallback()
-        fallbackFromRemote = true
-        logger?.warn?.(`dsh-assistant: H20 快轨建流失败，1.5s 内无感回落本机 MLX（streamId=${sid}）: ${err?.message ?? err}`)
       }
-    } else if (remoteCfg.enabled && remoteCfg.mode === 'auto' && remote.isCircuitOpen()) {
-      remote.noteFallback()
-      fallbackFromRemote = true
+      if (provider.kind === 'remote_service') {
+        const client = remoteClientForProvider(provider.id)
+        const rCfg = client.currentConfig()
+        if (!rCfg.enabled) continue
+        const inBackoff = !providerId && isRouteInStreamBackoff(provider.id)
+        if (!providerId && (inBackoff || !client.shouldTryFastTrack())) {
+          if (rCfg.enabled && !remoteOnlyMode && (client.isCircuitOpen() || inBackoff)) {
+            client.noteFallback()
+            fallbackFromRemote = true
+          }
+          continue
+        }
+        try {
+          const metaObj = await openRemoteH20Stream({
+            sid,
+            providerId: provider.id,
+            remoteClientRef: client,
+            sampleRate,
+            language,
+            chosenModel,
+            voiceSampleDir,
+            vadThreshold,
+            minSpeechMs,
+            minSilenceMs: effectiveMinSilenceMs,
+            maxUtteranceSec: effectiveMaxUtteranceSec,
+            partialIntervalMs: effectivePartialIntervalMs,
+            memCtx,
+            segmentOffset: 0,
+            timeBaseOffsetMs: 0,
+            pushedAudioMs: 0,
+            fallbackFromRemote,
+            onPartial,
+            onFinal,
+          })
+          streamMeta.set(sid, metaObj)
+          return {
+            ok: true,
+            streamId: sid,
+            backend: 'remote_h20',
+            providerId: metaObj.providerId,
+            routeKind: 'remote_service',
+            transport: metaObj.transport,
+            asrEngine: 'qwen3-asr-1.7b',
+            fallbackFromRemote,
+            hotwordsCount: memCtx.hotwords.length,
+          }
+        } catch (err) {
+          lastRemoteErr = err
+          noteRouteStreamDegrade(provider.id, { reason: err?.code || 'connect_failed' })
+          client.noteFallback()
+          fallbackFromRemote = true
+          logger?.warn?.(`dsh-assistant: 听觉快轨路线 ${provider.id} 建流失败，级联尝试下一路线（streamId=${sid}）: ${err?.message ?? err}`)
+        }
+      }
+    }
+
+    if (lastRemoteErr) throw lastRemoteErr
+    if (remoteOnlyMode) {
+      const err = new Error('当前策略为仅常驻远端服务，但没有可用的远端听觉路线')
+      err.code = 'REMOTE_ASR_DISABLED'
+      throw err
     }
 
     return openLocalMlxStream({
@@ -981,6 +1199,118 @@ export function createLocalAsrRunner({
 
     const chunkDurMs = computePcmDurationMs(hasBuf ? pcmInput : pcmBase64, meta?.sampleRate ?? 16000)
 
+    const speechCfg = resolveSpeechRoutingConfig(store?.settings?.() ?? {})
+    const remoteOnlyMode = speechCfg.mode === 'remote_service'
+
+    // 辅助：在当前流路线失败或 RTF 持续慢于实时时，按 stream_asr 优先级链级联切换到下一可用路线（零丢帧，保留累计时间偏移）
+    const cascadeToNextStreamRoute = async (failedMeta, { reason = 'send_failed', err = null, replayPayload = false, rtf = 0, backlogMs = 0 } = {}) => {
+      const failedProviderId = failedMeta.providerId || 'remote_service'
+      const failedClient = failedMeta.remoteClientRef ?? remoteClientForProvider(failedProviderId)
+      const backoff = noteRouteStreamDegrade(failedProviderId, { reason, rtf, backlogMs })
+      failedClient?.noteFallback?.()
+      const fallbackOffsetMs = Math.max(0, Math.round(failedMeta.pushedAudioMs ?? failedMeta.timeBaseOffsetMs ?? 0))
+      const chain = speechRouter.resolveChain('stream_asr')
+      const curIdx = chain.findIndex((p) => p.id === failedProviderId)
+      const remaining = curIdx >= 0 ? chain.slice(curIdx + 1) : chain.filter((p) => p.id !== failedProviderId)
+
+      await failedMeta.remoteSession?.close?.({ waitMs: 200 }).catch(() => {})
+
+      for (const nextProvider of remaining) {
+        if (nextProvider.kind === 'remote_service') {
+          const nextClient = remoteClientForProvider(nextProvider.id)
+          if (!nextClient.shouldTryFastTrack() || isRouteInStreamBackoff(nextProvider.id)) continue
+          try {
+            const nextMeta = await openRemoteH20Stream({
+              sid,
+              providerId: nextProvider.id,
+              remoteClientRef: nextClient,
+              sampleRate: failedMeta.sampleRate ?? 16000,
+              language: failedMeta.language ?? 'zh',
+              chosenModel: failedMeta.localFallbackModel ?? (store?.settings?.()?.localAsrModel || DEFAULT_LOCAL_ASR_MODEL),
+              voiceSampleDir: failedMeta.voiceSampleDir ?? null,
+              vadThreshold: failedMeta.vadThreshold ?? 0.30,
+              minSpeechMs: failedMeta.minSpeechMs ?? 350,
+              minSilenceMs: failedMeta.minSilenceMs ?? 500,
+              maxUtteranceSec: failedMeta.maxUtteranceSec ?? 5.5,
+              partialIntervalMs: failedMeta.partialIntervalMs ?? 1200,
+              memCtx: failedMeta.memCtx,
+              segmentOffset: failedMeta.segmentOffset ?? 0,
+              timeBaseOffsetMs: fallbackOffsetMs,
+              pushedAudioMs: fallbackOffsetMs,
+              fallbackFromRemote: true,
+              onPartial: failedMeta.onPartial ?? null,
+              onFinal: failedMeta.onFinal ?? null,
+              seenFinals: failedMeta.seenFinals ?? null,
+            })
+            streamMeta.set(sid, nextMeta)
+            logger?.warn?.(`dsh-assistant: 快轨路线 ${failedProviderId} 降级（reason=${reason}，退避=${Math.round(backoff.backoffMs / 1000)}s），原地平滑切换至 ${nextProvider.id}（streamId=${sid}，offsetMs=${fallbackOffsetMs}）`)
+            if (replayPayload) {
+              const replayRes = await nextMeta.remoteSession.sendPcm(hasBuf ? pcmInput : pcmBase64)
+              const baseShift = nextMeta.timeBaseOffsetMs ?? 0
+              const segs = dedupeStreamSegments(
+                nextMeta.seenFinals,
+                normalizeSegments(replayRes.finals, nextMeta.memCtx, nextMeta.segmentOffset, baseShift, 'qwen3-asr-1.7b'),
+              )
+              nextMeta.segmentOffset += segs.length
+              nextMeta.pushedAudioMs = (nextMeta.pushedAudioMs ?? baseShift) + chunkDurMs
+              const partials = (replayRes.partials ?? []).map((p) => normalizePartialEvent(p, nextMeta.memCtx, baseShift)).filter(Boolean)
+              const latestPartial = normalizePartialEvent(replayRes.latestPartial, nextMeta.memCtx, baseShift)
+              return {
+                switchedToLocal: false,
+                result: {
+                  ok: true,
+                  streamId: sid,
+                  backend: 'remote_h20',
+                  providerId: nextMeta.providerId,
+                  routeKind: 'remote_service',
+                  transport: nextMeta.transport,
+                  asrEngine: 'qwen3-asr-1.7b',
+                  fallbackFromRemote: true,
+                  degradedReason: reason,
+                  speechActive: Boolean(latestPartial || segs.length || partials.length),
+                  segments: segs,
+                  partials,
+                  partial: latestPartial,
+                  hotwordsCount: nextMeta.memCtx.hotwords.length,
+                },
+              }
+            }
+            return { switchedToLocal: false, result: null }
+          } catch (nextErr) {
+            noteRouteStreamDegrade(nextProvider.id, { reason: nextErr?.code || 'cascade_open_failed' })
+            nextClient.noteFallback()
+            logger?.warn?.(`dsh-assistant: 级联切换至 ${nextProvider.id} 失败，继续尝试下一路线: ${nextErr?.message ?? nextErr}`)
+          }
+        } else if (nextProvider.kind === 'local_edge') {
+          if (remoteOnlyMode || !isLocalAvailable()) continue
+          logger?.warn?.(`dsh-assistant: 快轨路线 ${failedProviderId} 降级（reason=${reason}，退避=${Math.round(backoff.backoffMs / 1000)}s），原地切换本机 MLX 续播不丢帧（streamId=${sid}，offsetMs=${fallbackOffsetMs}）${err ? `: ${err?.message ?? err}` : ''}`)
+          await openLocalMlxStream({
+            sid,
+            sampleRate: failedMeta.sampleRate ?? 16000,
+            language: failedMeta.language ?? 'zh',
+            chosenModel: failedMeta.localFallbackModel ?? (store?.settings?.()?.localAsrModel || DEFAULT_LOCAL_ASR_MODEL),
+            voiceSampleDir: failedMeta.voiceSampleDir ?? null,
+            vadThreshold: failedMeta.vadThreshold ?? 0.30,
+            minSpeechMs: failedMeta.minSpeechMs ?? 350,
+            minSilenceMs: failedMeta.minSilenceMs ?? 500,
+            maxUtteranceSec: failedMeta.maxUtteranceSec ?? 5.5,
+            partialIntervalMs: failedMeta.partialIntervalMs ?? 1200,
+            memCtx: failedMeta.memCtx,
+            segmentOffset: failedMeta.segmentOffset ?? 0,
+            timeBaseOffsetMs: fallbackOffsetMs,
+            pushedAudioMs: fallbackOffsetMs,
+            fallbackFromRemote: true,
+            onPartial: failedMeta.onPartial ?? null,
+            onFinal: failedMeta.onFinal ?? null,
+            lastRemoteRetryAt: now(),
+            seenFinals: failedMeta.seenFinals ?? null,
+          })
+          return { switchedToLocal: true, result: null }
+        }
+      }
+      return null
+    }
+
     if (meta?.backend === 'remote_h20' && meta.remoteSession) {
       if (refreshHotwords && store) {
         meta.memCtx = buildMemoryAsrContext(store)
@@ -988,50 +1318,159 @@ export function createLocalAsrRunner({
       try {
         const res = await meta.remoteSession.sendPcm(hasBuf ? pcmInput : pcmBase64)
         const baseShift = meta.timeBaseOffsetMs ?? 0
-        const segments = normalizeSegments(res.finals, meta.memCtx, meta.segmentOffset, baseShift, 'qwen3-asr-1.7b')
+        const segments = dedupeStreamSegments(
+          meta.seenFinals,
+          normalizeSegments(res.finals, meta.memCtx, meta.segmentOffset, baseShift, 'qwen3-asr-1.7b'),
+        )
         meta.segmentOffset += segments.length
+        if (Number.isFinite(Number(res?.watermarkSkippedMs)) && Number(res.watermarkSkippedMs) > 0) {
+          meta.timeBaseOffsetMs = (meta.timeBaseOffsetMs ?? 0) + Math.round(Number(res.watermarkSkippedMs))
+        }
         meta.pushedAudioMs = (meta.pushedAudioMs ?? baseShift) + chunkDurMs
         const partials = (res.partials ?? []).map((p) => normalizePartialEvent(p, meta.memCtx, baseShift)).filter(Boolean)
         const latestPartial = normalizePartialEvent(res.latestPartial, meta.memCtx, baseShift)
+        const metrics = res.metrics ?? meta.remoteSession.getMetrics?.() ?? null
+
+        // 吞吐（RTF）健康保护与防积压主动降级：
+        // 若远端持续慢于实时（连续多次合并推送 RTF > 1.05）或积压队列超阈值，主动平滑降级到下一可用路线并指数退避
+        if (metrics) {
+          const slowExceeded = metrics.consecutiveSlowPushes >= rtfDegradeConsecutive
+          const backlogExceeded = metrics.backlogAudioMs >= rtfBacklogLimitMs
+          if ((slowExceeded || backlogExceeded) && !remoteOnlyMode) {
+            const switched = await cascadeToNextStreamRoute(meta, {
+              reason: backlogExceeded ? 'remote_backlog_exceeded' : 'remote_rtf_slow',
+              replayPayload: false,
+              rtf: metrics.slidingRtf,
+              backlogMs: metrics.backlogAudioMs,
+            })
+            if (switched) {
+              const nextMeta = streamMeta.get(sid)
+              return {
+                ok: true,
+                streamId: sid,
+                backend: nextMeta?.backend || 'local_mlx',
+                providerId: nextMeta?.providerId || 'local_edge',
+                routeKind: nextMeta?.backend === 'remote_h20' ? 'remote_service' : 'local_edge',
+                transport: nextMeta?.transport || 'local_mlx',
+                asrEngine: nextMeta?.backend === 'remote_h20' ? 'qwen3-asr-1.7b' : 'mlx-audio',
+                fallbackFromRemote: true,
+                degradedReason: backlogExceeded ? 'remote_backlog_exceeded' : 'remote_rtf_slow',
+                speechActive: Boolean(latestPartial || segments.length || partials.length),
+                segments,
+                partials,
+                partial: latestPartial,
+                metrics,
+                hotwordsCount: meta.memCtx.hotwords.length,
+              }
+            }
+          } else if (metrics.slidingRtf < 0.95 && metrics.backlogAudioMs < 3000) {
+            meta.remoteHealthyAudioMs = (meta.remoteHealthyAudioMs ?? 0) + chunkDurMs
+            if (meta.remoteHealthyAudioMs >= rtfStableResetAudioMs) {
+              noteRouteStreamStable(meta.providerId)
+            }
+          }
+        }
+
+        // 若当前在次优先级远端路线（例如从 direct_h20 降级到了 dstn_mcp），待高优路线恢复且退避期满后在句间静音平滑回切
+        const currentSpeechActive = Boolean(latestPartial || segments.length || partials.length)
+        if (!currentSpeechActive && meta.fallbackFromRemote && speechCfg.mode === 'auto') {
+          const chain = speechRouter.resolveChain('stream_asr')
+          const curIdx = chain.findIndex((p) => p.id === meta.providerId)
+          const higherRemotes = curIdx > 0 ? chain.slice(0, curIdx).filter((p) => p.kind === 'remote_service') : []
+          for (const higher of higherRemotes) {
+            const hClient = remoteClientForProvider(higher.id)
+            const hSt = hClient.status()
+            if (
+              hClient.shouldTryFastTrack()
+              && hSt.lastHealthOk === true
+              && !isRouteInStreamBackoff(higher.id)
+              && (now() - (meta.lastRemoteRetryAt ?? meta.openedAt ?? 0)) >= remoteRecoveryRetryMs
+            ) {
+              meta.lastRemoteRetryAt = now()
+              const promoteOffsetMs = Math.max(0, Math.round(meta.pushedAudioMs ?? meta.timeBaseOffsetMs ?? 0))
+              try {
+                const promotedMeta = await openRemoteH20Stream({
+                  sid,
+                  providerId: higher.id,
+                  remoteClientRef: hClient,
+                  sampleRate: meta.sampleRate ?? 16000,
+                  language: meta.language ?? 'zh',
+                  chosenModel: meta.localFallbackModel ?? (store?.settings?.()?.localAsrModel || DEFAULT_LOCAL_ASR_MODEL),
+                  voiceSampleDir: meta.voiceSampleDir ?? null,
+                  vadThreshold: meta.vadThreshold ?? 0.30,
+                  minSpeechMs: meta.minSpeechMs ?? 350,
+                  minSilenceMs: meta.minSilenceMs ?? 500,
+                  maxUtteranceSec: meta.maxUtteranceSec ?? 5.5,
+                  partialIntervalMs: meta.partialIntervalMs ?? 1200,
+                  memCtx: meta.memCtx,
+                  segmentOffset: meta.segmentOffset ?? 0,
+                  timeBaseOffsetMs: promoteOffsetMs,
+                  pushedAudioMs: promoteOffsetMs,
+                  fallbackFromRemote: false,
+                  onPartial: meta.onPartial ?? null,
+                  onFinal: meta.onFinal ?? null,
+                  seenFinals: meta.seenFinals ?? null,
+                })
+                const closedOld = await meta.remoteSession.close({ waitMs: 300 }).catch(() => ({ finals: [] }))
+                const tailSegments = dedupeStreamSegments(
+                  promotedMeta.seenFinals,
+                  normalizeSegments(closedOld?.finals, meta.memCtx, promotedMeta.segmentOffset, baseShift, 'qwen3-asr-1.7b'),
+                )
+                promotedMeta.segmentOffset += tailSegments.length
+                streamMeta.set(sid, promotedMeta)
+                logger?.info?.(`dsh-assistant: 高优听觉快轨 ${higher.id} 已恢复，长流原地平滑回切（streamId=${sid}，offsetMs=${promoteOffsetMs}）`)
+                return {
+                  ok: true,
+                  streamId: sid,
+                  backend: 'remote_h20',
+                  providerId: promotedMeta.providerId,
+                  routeKind: 'remote_service',
+                  transport: promotedMeta.transport,
+                  asrEngine: 'qwen3-asr-1.7b',
+                  fallbackFromRemote: false,
+                  promotedToRemote: true,
+                  speechActive: Boolean(tailSegments.length),
+                  segments: tailSegments.length ? [...segments, ...tailSegments] : segments,
+                  partials,
+                  partial: latestPartial,
+                  metrics,
+                  hotwordsCount: promotedMeta.memCtx.hotwords.length,
+                }
+              } catch (promErr) {
+                noteRouteStreamDegrade(higher.id, { reason: promErr?.code || 'promote_failed' })
+              }
+            }
+          }
+        }
+
         return {
           ok: true,
           streamId: sid,
           backend: 'remote_h20',
+          providerId: meta.providerId,
+          routeKind: 'remote_service',
+          transport: meta.transport,
           asrEngine: 'qwen3-asr-1.7b',
-          speechActive: Boolean(latestPartial || segments.length || partials.length),
+          fallbackFromRemote: Boolean(meta.fallbackFromRemote),
+          speechActive: currentSpeechActive,
           segments,
           partials,
           partial: latestPartial,
+          ...(metrics ? { metrics } : {}),
           hotwordsCount: meta.memCtx.hotwords.length,
         }
       } catch (err) {
-        const remoteCfg = remote.currentConfig()
-        if (remoteCfg.mode === 'remote_h20' || !isLocalAvailable()) {
+        const switched = await cascadeToNextStreamRoute(meta, {
+          reason: err?.code || 'send_failed',
+          err,
+          replayPayload: true,
+        })
+        if (!switched) {
           throw err
         }
-        remote.noteFallback()
-        const fallbackOffsetMs = Math.max(0, Math.round(meta.pushedAudioMs ?? meta.timeBaseOffsetMs ?? 0))
-        logger?.warn?.(`dsh-assistant: H20 快轨推流中断，原地切换本机 MLX 续播不丢帧（streamId=${sid}，offsetMs=${fallbackOffsetMs}）: ${err?.message ?? err}`)
-        await meta.remoteSession.close({ waitMs: 200 }).catch(() => {})
-        await openLocalMlxStream({
-          sid,
-          sampleRate: meta.sampleRate ?? 16000,
-          language: meta.language ?? 'zh',
-          chosenModel: meta.localFallbackModel ?? (store?.settings?.()?.localAsrModel || DEFAULT_LOCAL_ASR_MODEL),
-          voiceSampleDir: meta.voiceSampleDir ?? null,
-          vadThreshold: meta.vadThreshold ?? 0.30,
-          minSpeechMs: meta.minSpeechMs ?? 350,
-          minSilenceMs: meta.minSilenceMs ?? 700,
-          maxUtteranceSec: meta.maxUtteranceSec ?? 15,
-          memCtx: meta.memCtx,
-          segmentOffset: meta.segmentOffset ?? 0,
-          timeBaseOffsetMs: fallbackOffsetMs,
-          pushedAudioMs: fallbackOffsetMs,
-          fallbackFromRemote: true,
-          onPartial: meta.onPartial ?? null,
-          onFinal: meta.onFinal ?? null,
-          lastRemoteRetryAt: now(),
-        })
+        if (switched.result) {
+          return switched.result
+        }
         meta = streamMeta.get(sid)
       }
     }
@@ -1054,6 +1493,9 @@ export function createLocalAsrRunner({
         }, { model: chosenModel })
         cur = {
           backend: 'local_mlx',
+          providerId: 'local_edge',
+          remoteClientRef: null,
+          transport: 'local_mlx',
           remoteSession: null,
           memCtx,
           model: chosenModel,
@@ -1081,19 +1523,39 @@ export function createLocalAsrRunner({
       }
       const res = await sendRpc(rpcPayload, { model: cur.model })
       const baseShift = cur.timeBaseOffsetMs ?? 0
-      const segments = normalizeSegments(res.segments, cur.memCtx, cur.segmentOffset, baseShift, 'mlx-audio')
+      const segments = dedupeStreamSegments(
+        cur.seenFinals,
+        normalizeSegments(res.segments, cur.memCtx, cur.segmentOffset, baseShift, 'mlx-audio'),
+      )
       cur.segmentOffset += segments.length
       cur.pushedAudioMs = (cur.pushedAudioMs ?? baseShift) + chunkDurMs
+      const rawPartials = Array.isArray(res.partials)
+        ? res.partials
+        : (res.partial ? [res.partial] : [])
+      const partials = rawPartials
+        .map((p) => normalizePartialEvent(p, cur.memCtx, baseShift, 'mlx-audio'))
+        .filter(Boolean)
+      const latestPartial = normalizePartialEvent(res.partial ?? partials.at(-1) ?? null, cur.memCtx, baseShift, 'mlx-audio')
+      if (latestPartial && typeof cur.onPartial === 'function') {
+        try {
+          cur.onPartial(latestPartial)
+        } catch (cbErr) {
+          logger?.debug?.(`dsh-assistant: 本机 MLX partial 回调异常: ${cbErr?.message ?? cbErr}`)
+        }
+      }
       return {
         ok: true,
         streamId: sid,
         backend: 'local_mlx',
+        providerId: 'local_edge',
+        routeKind: 'local_edge',
+        transport: 'local_mlx',
         asrEngine: 'mlx-audio',
         fallbackFromRemote: Boolean(cur.fallbackFromRemote),
         speechActive: Boolean(res.speechActive),
         segments,
-        partials: [],
-        partial: null,
+        partials,
+        partial: latestPartial,
         hotwordsCount: cur.memCtx.hotwords.length,
         curRef: cur,
       }
@@ -1102,67 +1564,117 @@ export function createLocalAsrRunner({
     const cur = localResult.curRef
     delete localResult.curRef
 
-    // 若该长流此前因 H20 瞬断回落本机 MLX，待 H20 探活恢复后在句间静音边界（!speechActive）无感回切 H20
-    const remoteCfg = remote.currentConfig()
-    const remoteSt = remote.status()
-    const canTryPromote = Boolean(
-      cur
-      && cur.backend === 'local_mlx'
-      && cur.fallbackFromRemote
-      && !localResult.speechActive
-      && remoteCfg.enabled
-      && remoteCfg.mode === 'auto'
-      && remote.shouldTryFastTrack()
-      && remoteSt.lastHealthOk === true
-      && (now() - (cur.lastRemoteRetryAt ?? cur.openedAt ?? 0)) >= remoteRecoveryRetryMs,
-    )
-    if (canTryPromote) {
-      cur.lastRemoteRetryAt = now()
-      const promoteOffsetMs = Math.max(0, Math.round(cur.pushedAudioMs ?? cur.timeBaseOffsetMs ?? 0))
-      try {
-        const promotedMeta = await openRemoteH20Stream({
-          sid,
-          sampleRate: cur.sampleRate ?? 16000,
-          language: cur.language ?? 'zh',
-          chosenModel: cur.model,
-          voiceSampleDir: cur.voiceSampleDir ?? null,
-          vadThreshold: cur.vadThreshold ?? 0.30,
-          minSpeechMs: cur.minSpeechMs ?? 350,
-          minSilenceMs: cur.minSilenceMs ?? 700,
-          maxUtteranceSec: cur.maxUtteranceSec ?? 15,
-          memCtx: cur.memCtx,
-          segmentOffset: cur.segmentOffset ?? 0,
-          timeBaseOffsetMs: promoteOffsetMs,
-          pushedAudioMs: promoteOffsetMs,
-          onPartial: cur.onPartial ?? null,
-          onFinal: cur.onFinal ?? null,
-        })
-        // 仅在远端流成功打开后关闭旧本机 MLX 流并切换 streamMeta，保证零丢帧
-        let tailSegments = []
-        if (workerProc) {
-          tailSegments = await withAsrLock(async () => {
-            if (!workerProc) return []
-            const closed = await sendRpc({ cmd: 'stream_close', streamId: sid, model: cur.model }, { model: cur.model }).catch(() => ({ segments: [] }))
-            return normalizeSegments(closed?.segments, cur.memCtx, promotedMeta.segmentOffset, cur.timeBaseOffsetMs ?? 0, 'mlx-audio')
+    // 若该长流此前因远端瞬断/慢于实时回落本机 MLX，待高优远端路线探活恢复且指数退避期满后，
+    // 在句间静音边界（!speechActive）无感回切，彻底避免固定 30s 锯齿反复熔断。
+    if (cur && cur.backend === 'local_mlx' && cur.fallbackFromRemote && !localResult.speechActive && speechCfg.mode === 'auto') {
+      const chain = speechRouter.resolveChain('stream_asr')
+      const localIdx = chain.findIndex((p) => p.kind === 'local_edge')
+      const higherRemotes = (localIdx >= 0 ? chain.slice(0, localIdx) : chain).filter((p) => p.kind === 'remote_service')
+      for (const candidate of higherRemotes) {
+        const cClient = remoteClientForProvider(candidate.id)
+        const cCfg = cClient.currentConfig()
+        const cSt = cClient.status()
+        const backoff = streamRouteBackoff.get(candidate.id)
+        const requiredWaitMs = Math.max(remoteRecoveryRetryMs, backoff?.backoffMs ?? 0)
+        const canTryPromote = Boolean(
+          cCfg.enabled
+          && cCfg.mode === 'auto'
+          && cClient.shouldTryFastTrack()
+          && cSt.lastHealthOk === true
+          && !isRouteInStreamBackoff(candidate.id)
+          && (now() - (cur.lastRemoteRetryAt ?? cur.openedAt ?? 0)) >= requiredWaitMs,
+        )
+        if (!canTryPromote) continue
+        cur.lastRemoteRetryAt = now()
+        const promoteOffsetMs = Math.max(0, Math.round(cur.pushedAudioMs ?? cur.timeBaseOffsetMs ?? 0))
+        try {
+          const promotedMeta = await openRemoteH20Stream({
+            sid,
+            providerId: candidate.id,
+            remoteClientRef: cClient,
+            sampleRate: cur.sampleRate ?? 16000,
+            language: cur.language ?? 'zh',
+            chosenModel: cur.model,
+            voiceSampleDir: cur.voiceSampleDir ?? null,
+            vadThreshold: cur.vadThreshold ?? 0.30,
+            minSpeechMs: cur.minSpeechMs ?? 350,
+            minSilenceMs: cur.minSilenceMs ?? 500,
+            maxUtteranceSec: cur.maxUtteranceSec ?? 5.5,
+            partialIntervalMs: cur.partialIntervalMs ?? 1200,
+            memCtx: cur.memCtx,
+            segmentOffset: cur.segmentOffset ?? 0,
+            timeBaseOffsetMs: promoteOffsetMs,
+            pushedAudioMs: promoteOffsetMs,
+            fallbackFromRemote: false,
+            onPartial: cur.onPartial ?? null,
+            onFinal: cur.onFinal ?? null,
+            seenFinals: cur.seenFinals ?? null,
           })
-          promotedMeta.segmentOffset += tailSegments.length
+          // 仅在远端流成功打开后关闭旧本机 MLX 流并切换 streamMeta，保证零丢帧
+          let tailSegments = []
+          if (workerProc) {
+            tailSegments = await withAsrLock(async () => {
+              if (!workerProc) return []
+              const closed = await sendRpc({ cmd: 'stream_close', streamId: sid, model: cur.model }, { model: cur.model }).catch(() => ({ segments: [] }))
+              return dedupeStreamSegments(
+                promotedMeta.seenFinals,
+                normalizeSegments(closed?.segments, cur.memCtx, promotedMeta.segmentOffset, cur.timeBaseOffsetMs ?? 0, 'mlx-audio'),
+              )
+            })
+            promotedMeta.segmentOffset += tailSegments.length
+          }
+          streamMeta.set(sid, promotedMeta)
+          logger?.info?.(`dsh-assistant: 远端快轨路线 ${candidate.id} 已恢复，长流原地平滑回切（streamId=${sid}，offsetMs=${promoteOffsetMs}）`)
+          return {
+            ...localResult,
+            backend: 'remote_h20',
+            providerId: promotedMeta.providerId,
+            routeKind: 'remote_service',
+            transport: promotedMeta.transport,
+            asrEngine: 'qwen3-asr-1.7b',
+            fallbackFromRemote: false,
+            promotedToRemote: true,
+            segments: tailSegments.length ? [...localResult.segments, ...tailSegments] : localResult.segments,
+          }
+        } catch (err) {
+          noteRouteStreamDegrade(candidate.id, { reason: err?.code || 'promote_failed' })
+          logger?.debug?.(`dsh-assistant: 长流回切 ${candidate.id} 暂未就绪，保持本机 MLX 续播（streamId=${sid}）: ${err?.message ?? err}`)
         }
-        streamMeta.set(sid, promotedMeta)
-        logger?.info?.(`dsh-assistant: H20 快轨已恢复，长流原地平滑回切至 H20（streamId=${sid}，offsetMs=${promoteOffsetMs}）`)
-        return {
-          ...localResult,
-          backend: 'remote_h20',
-          asrEngine: 'qwen3-asr-1.7b',
-          fallbackFromRemote: false,
-          promotedToRemote: true,
-          segments: tailSegments.length ? [...localResult.segments, ...tailSegments] : localResult.segments,
-        }
-      } catch (err) {
-        logger?.debug?.(`dsh-assistant: 长流回切 H20 暂未就绪，保持本机 MLX 续播（streamId=${sid}）: ${err?.message ?? err}`)
       }
     }
 
     return localResult
+  }
+
+  /** 当快轨积压超水位跳帧时，推进流时间基线并复位本机 VAD 缓冲区，保证时间戳与原始录音文件严格对齐。 */
+  async function skipStreamAudio(streamId, skippedMs) {
+    const sid = String(streamId ?? '').trim()
+    const deltaMs = Math.max(0, Math.round(Number(skippedMs) || 0))
+    if (!sid || deltaMs <= 0) return { ok: true, streamId: sid, skippedMs: 0 }
+    const meta = streamMeta.get(sid)
+    if (!meta) return { ok: true, streamId: sid, skippedMs: 0 }
+    meta.pushedAudioMs = Math.max(0, Math.round(meta.pushedAudioMs ?? meta.timeBaseOffsetMs ?? 0)) + deltaMs
+    if (meta.backend === 'remote_h20') {
+      meta.timeBaseOffsetMs = Math.max(0, Math.round(meta.timeBaseOffsetMs ?? 0)) + deltaMs
+      return { ok: true, streamId: sid, backend: 'remote_h20', skippedMs: deltaMs, timeBaseOffsetMs: meta.timeBaseOffsetMs }
+    }
+    return withAsrLock(async () => {
+      const cur = streamMeta.get(sid)
+      if (!cur) return { ok: true, streamId: sid, skippedMs: 0 }
+      if (workerProc) {
+        try {
+          const r = await sendRpc({ cmd: 'stream_skip', streamId: sid, skippedMs: deltaMs }, { model: cur.model })
+          if (r?.skipped === true) {
+            return { ok: true, streamId: sid, backend: 'local_mlx', skippedMs: deltaMs, totalAudioMs: r.totalAudioMs ?? cur.pushedAudioMs }
+          }
+        } catch (err) {
+          // 兼容未实现 stream_skip 的测试桩：通过 timeBaseOffsetMs 推进时间轴
+          logger?.debug?.(`dsh-assistant: local-asr stream_skip unavailable (${sid}), fallback to timeBaseOffsetMs: ${err?.message ?? err}`)
+        }
+      }
+      cur.timeBaseOffsetMs = Math.max(0, Math.round(cur.timeBaseOffsetMs ?? 0)) + deltaMs
+      return { ok: true, streamId: sid, backend: 'local_mlx', skippedMs: deltaMs, timeBaseOffsetMs: cur.timeBaseOffsetMs }
+    })
   }
 
   /** 刷新指定实时流当前缓冲的语音段（不关闭流）。 */
@@ -1172,7 +1684,10 @@ export function createLocalAsrRunner({
     if (!sid || !meta) return { ok: true, streamId: sid, segments: [] }
     if (meta.backend === 'remote_h20' && meta.remoteSession) {
       const res = await meta.remoteSession.flush()
-      const segments = normalizeSegments(res.finals, meta.memCtx, meta.segmentOffset, meta.timeBaseOffsetMs ?? 0, 'qwen3-asr-1.7b')
+      const segments = dedupeStreamSegments(
+        meta.seenFinals,
+        normalizeSegments(res.finals, meta.memCtx, meta.segmentOffset, meta.timeBaseOffsetMs ?? 0, 'qwen3-asr-1.7b'),
+      )
       meta.segmentOffset += segments.length
       return { ok: true, streamId: sid, backend: 'remote_h20', segments }
     }
@@ -1180,7 +1695,10 @@ export function createLocalAsrRunner({
       const cur = streamMeta.get(sid)
       if (!cur || !workerProc) return { ok: true, streamId: sid, segments: [] }
       const res = await sendRpc({ cmd: 'stream_flush', streamId: sid, model: cur.model }, { model: cur.model })
-      const segments = normalizeSegments(res.segments, cur.memCtx, cur.segmentOffset, cur.timeBaseOffsetMs ?? 0, 'mlx-audio')
+      const segments = dedupeStreamSegments(
+        cur.seenFinals,
+        normalizeSegments(res.segments, cur.memCtx, cur.segmentOffset, cur.timeBaseOffsetMs ?? 0, 'mlx-audio'),
+      )
       cur.segmentOffset += segments.length
       return { ok: true, streamId: sid, backend: 'local_mlx', segments }
     })
@@ -1194,7 +1712,10 @@ export function createLocalAsrRunner({
     if (meta?.backend === 'remote_h20' && meta.remoteSession) {
       streamMeta.delete(sid)
       const res = await meta.remoteSession.close()
-      const segments = normalizeSegments(res.finals, meta.memCtx, meta.segmentOffset ?? 0, meta.timeBaseOffsetMs ?? 0, 'qwen3-asr-1.7b')
+      const segments = dedupeStreamSegments(
+        meta.seenFinals,
+        normalizeSegments(res.finals, meta.memCtx, meta.segmentOffset ?? 0, meta.timeBaseOffsetMs ?? 0, 'qwen3-asr-1.7b'),
+      )
       return { ok: true, streamId: sid, backend: 'remote_h20', segments }
     }
     return withAsrLock(async () => {
@@ -1202,7 +1723,10 @@ export function createLocalAsrRunner({
       streamMeta.delete(sid)
       if (!workerProc) return { ok: true, streamId: sid, segments: [] }
       const res = await sendRpc({ cmd: 'stream_close', streamId: sid, model: cur?.model }, { model: cur?.model })
-      const segments = normalizeSegments(res.segments, cur?.memCtx, cur?.segmentOffset ?? 0, cur?.timeBaseOffsetMs ?? 0, 'mlx-audio')
+      const segments = dedupeStreamSegments(
+        cur?.seenFinals,
+        normalizeSegments(res.segments, cur?.memCtx, cur?.segmentOffset ?? 0, cur?.timeBaseOffsetMs ?? 0, 'mlx-audio'),
+      )
       return { ok: true, streamId: sid, backend: 'local_mlx', segments }
     })
   }
@@ -1401,36 +1925,165 @@ export function createLocalAsrRunner({
     transcribe: (inOpts) => transcribe(inOpts),
   }))
 
-  speechRouter.registerProvider(defineSpeechProvider({
-    id: 'remote_service',
-    name: () => remote?.currentConfig?.()?.displayName || '远端语音服务',
-    kind: 'remote_service',
-    capabilities: ['stream_asr', 'deep_refine', 'voiceprint_embed'],
-    latencyClass: 'interactive',
-    description: '常驻远端语音服务（DeepShare MCP / Streamable HTTP MCP / 直连 HTTP+WS），适合低延迟实时流与会后秒级精修。',
-    isConfigured: () => Boolean(remote?.isConfigured?.()),
-    isAvailable: (cap) => {
-      if (cap === 'stream_asr') return Boolean(remote?.shouldTryFastTrack?.())
-      if (cap === 'deep_refine') return Boolean(remote?.shouldTrySlowTrack?.())
-      return Boolean(remote?.isConfigured?.() && !remote?.isCircuitOpen?.())
-    },
-    status: () => remote.status(),
-    probeHealth: (inOpts) => remote.checkHealth(inOpts),
-    openStream: (inOpts) => remote.openStream(inOpts),
-    refine: (inOpts) => remote.refineAudio(inOpts),
-    extractVoiceprint: (inOpts) => remote.extractVoiceprint(inOpts),
-    stop: async () => { remote.stop() },
-  }))
+  if (hasInjectedRemote) {
+    speechRouter.registerProvider(defineSpeechProvider({
+      id: 'remote_service',
+      name: () => remoteClient?.currentConfig?.()?.displayName || '远端语音服务',
+      kind: 'remote_service',
+      capabilities: ['stream_asr', 'deep_refine', 'voiceprint_embed'],
+      latencyClass: 'interactive',
+      description: '常驻远端语音服务（DeepShare MCP / Streamable HTTP MCP / 直连 HTTP+WS），适合低延迟实时流与会后秒级精修。',
+      isConfigured: () => Boolean(remoteClient?.isConfigured?.()),
+      isAvailable: (cap) => {
+        if (cap === 'stream_asr') return Boolean(remoteClient?.shouldTryFastTrack?.() && !isRouteInStreamBackoff('remote_service'))
+        if (cap === 'deep_refine') return Boolean(remoteClient?.shouldTrySlowTrack?.())
+        return Boolean(remoteClient?.isConfigured?.() && !remoteClient?.isCircuitOpen?.())
+      },
+      status: () => ({ ...remoteClient.status(), streamBackoff: getRouteBackoff('remote_service') }),
+      probeHealth: (inOpts) => remoteClient.checkHealth(inOpts),
+      openStream: (inOpts) => remoteClient.openStream(inOpts),
+      refine: (inOpts) => remoteClient.refineAudio(inOpts),
+      extractVoiceprint: (inOpts) => remoteClient.extractVoiceprint(inOpts),
+      stop: async () => { remoteClient.stop() },
+    }))
+  } else {
+    speechRouter.registerProvider(defineSpeechProvider({
+      id: 'direct_h20',
+      name: () => {
+        const custom = String(directRemote?.currentConfig?.()?.displayName ?? '').trim()
+        return custom && custom !== '远端语音服务' ? `${custom}（直连）` : '直连 H20（HTTP+WS）'
+      },
+      kind: 'remote_service',
+      capabilities: ['stream_asr', 'deep_refine', 'voiceprint_embed'],
+      latencyClass: 'realtime',
+      description: '直连远端 H20 语音服务（全双工 WS /v1/stream + HTTP 精修与声纹，也兼容标准 MCP HTTP），零阻塞最低延迟。',
+      isConfigured: () => Boolean(directRemote?.isConfigured?.()),
+      isAvailable: (cap) => {
+        if (cap === 'stream_asr') return Boolean(directRemote?.shouldTryFastTrack?.() && !isRouteInStreamBackoff('direct_h20'))
+        if (cap === 'deep_refine') return Boolean(directRemote?.shouldTrySlowTrack?.())
+        return Boolean(directRemote?.isConfigured?.() && !directRemote?.isCircuitOpen?.())
+      },
+      status: () => ({ ...directRemote.status(), providerId: 'direct_h20', streamBackoff: getRouteBackoff('direct_h20') }),
+      probeHealth: (inOpts) => directRemote.checkHealth(inOpts),
+      openStream: (inOpts) => directRemote.openStream(inOpts),
+      refine: (inOpts) => directRemote.refineAudio(inOpts),
+      extractVoiceprint: (inOpts) => directRemote.extractVoiceprint(inOpts),
+      stop: async () => { directRemote.stop() },
+    }))
+
+    speechRouter.registerProvider(defineSpeechProvider({
+      id: 'dstn_mcp',
+      name: () => 'DSTN 共享网络',
+      kind: 'remote_service',
+      capabilities: ['stream_asr', 'deep_refine', 'voiceprint_embed'],
+      latencyClass: 'interactive',
+      description: '通过 DSH 宿主 DeepShare / DSTN 共享网络访问远端语音 MCP（免重登、自适应 PCM 合并攒包防积压）。',
+      isConfigured: () => Boolean(dstnRemote?.isConfigured?.()),
+      isAvailable: (cap) => {
+        if (cap === 'stream_asr') return Boolean(dstnRemote?.shouldTryFastTrack?.() && !isRouteInStreamBackoff('dstn_mcp'))
+        if (cap === 'deep_refine') return Boolean(dstnRemote?.shouldTrySlowTrack?.())
+        return Boolean(dstnRemote?.isConfigured?.() && !dstnRemote?.isCircuitOpen?.())
+      },
+      status: () => ({ ...dstnRemote.status(), providerId: 'dstn_mcp', streamBackoff: getRouteBackoff('dstn_mcp') }),
+      probeHealth: (inOpts) => dstnRemote.checkHealth(inOpts),
+      openStream: (inOpts) => dstnRemote.openStream(inOpts),
+      refine: (inOpts) => dstnRemote.refineAudio(inOpts),
+      extractVoiceprint: (inOpts) => dstnRemote.extractVoiceprint(inOpts),
+      stop: async () => { dstnRemote.stop() },
+    }))
+  }
 
   speechRouter.registerProvider(mesh.asSpeechProvider())
 
-  /** 主动探测 H20 网关健康与显存状态。 */
+  const noteRouteHealthRecovered = (providerId) => {
+    const entry = streamRouteBackoff.get(String(providerId || ''))
+    if (!entry) return
+    // 若此前是连接/断网类瞬断，探活确认恢复后允许新流立即使用（仍保留 degradeCount/backoffMs 防止长流锯齿回切）；
+    // 若此前是慢性 RTF 超实时/积压降级，单次轻量探活不能证明吞吐已恢复，继续遵守退避窗口。
+    if (entry.lastReason !== 'remote_rtf_slow' && entry.lastReason !== 'remote_backlog_exceeded') {
+      entry.blockedUntilMs = 0
+    }
+  }
+
+  /** 主动探测远端语音路线健康与显存状态（支持单路或并行探测直连 H20 + DSTN）。 */
   async function probeRemoteHealth(opts = {}) {
-    return remote.checkHealth(opts)
+    if (hasInjectedRemote) {
+      const res = await remoteClient.checkHealth(opts)
+      if (res?.ok) noteRouteHealthRecovered('remote_service')
+      return res
+    }
+    const target = String(opts?.providerId ?? '').trim().toLowerCase()
+    if (target === 'direct_h20' || target === 'direct_http' || target === 'mcp_http') {
+      const res = await directRemote.checkHealth(opts)
+      if (res?.ok) noteRouteHealthRecovered('direct_h20')
+      return res
+    }
+    if (target === 'dstn_mcp' || target === 'dsh_host_mcp' || target === 'dstn') {
+      const res = await dstnRemote.checkHealth(opts)
+      if (res?.ok) noteRouteHealthRecovered('dstn_mcp')
+      return res
+    }
+    const directConfigured = directRemote.isConfigured()
+    const dstnConfigured = dstnRemote.isConfigured()
+    if (directConfigured && dstnConfigured) {
+      const [directRes, dstnRes] = await Promise.all([
+        directRemote.checkHealth(opts),
+        dstnRemote.checkHealth(opts),
+      ])
+      if (directRes?.ok) noteRouteHealthRecovered('direct_h20')
+      if (dstnRes?.ok) noteRouteHealthRecovered('dstn_mcp')
+      const primary = directRes?.ok ? directRes : (dstnRes?.ok ? dstnRes : directRes)
+      return {
+        ...primary,
+        ok: Boolean(directRes?.ok || dstnRes?.ok),
+        providers: {
+          direct_h20: directRes,
+          dstn_mcp: dstnRes,
+        },
+      }
+    }
+    const primary = primaryRemoteClient()
+    const res = await primary.checkHealth(opts)
+    if (res?.ok) noteRouteHealthRecovered(primary === directRemote ? 'direct_h20' : 'dstn_mcp')
+    return {
+      ...res,
+      providers: {
+        direct_h20: primary === directRemote ? res : { ok: false, enabled: false, reason: 'not_configured', transport: directRemote.currentConfig().resolvedTransport },
+        dstn_mcp: primary === dstnRemote ? res : { ok: false, enabled: false, reason: 'not_configured', transport: dstnRemote.currentConfig().resolvedTransport },
+      },
+    }
   }
 
   function resetRemoteCircuit() {
-    remote.resetCircuit()
+    resetAllStreamBackoffs()
+    if (hasInjectedRemote) {
+      remoteClient.resetCircuit()
+      return
+    }
+    directRemote.resetCircuit()
+    dstnRemote.resetCircuit()
+  }
+
+  function remoteStatus() {
+    if (hasInjectedRemote) return remoteClient.status()
+    const directSt = directRemote.status()
+    const dstnSt = dstnRemote.status()
+    const primary = primaryRemoteClient()
+    const primarySt = primary === directRemote ? directSt : dstnSt
+    const activeRemoteProviderId = directRemote.shouldTryFastTrack()
+      ? 'direct_h20'
+      : (dstnRemote.shouldTryFastTrack() ? 'dstn_mcp' : null)
+    const anyEnabled = Boolean(directSt.enabled || dstnSt.enabled)
+    const anyHealthy = Boolean((directSt.enabled && directSt.circuit !== 'open') || (dstnSt.enabled && dstnSt.circuit !== 'open'))
+    return {
+      ...primarySt,
+      enabled: anyEnabled,
+      activeRemoteProviderId,
+      activeRemoteStreams: Number(directSt.activeRemoteStreams || 0) + Number(dstnSt.activeRemoteStreams || 0),
+      circuit: anyEnabled ? (anyHealthy ? 'closed' : primarySt.circuit) : primarySt.circuit,
+      direct: { ...directSt, providerId: 'direct_h20', streamBackoff: getRouteBackoff('direct_h20') },
+      dstn: { ...dstnSt, providerId: 'dstn_mcp', streamBackoff: getRouteBackoff('dstn_mcp') },
+    }
   }
 
   /** 主动卸载常驻 MLX 模型释放统一内存。 */
@@ -1445,7 +2098,12 @@ export function createLocalAsrRunner({
   /** 优雅退出常驻本地 ASR Worker 与远端流/探活定时器（随 DSH / 工作台关闭）。 */
   async function stop() {
     workerStopping = true
-    remote.stop()
+    if (hasInjectedRemote) {
+      remoteClient.stop()
+    } else {
+      directRemote.stop()
+      dstnRemote.stop()
+    }
     const remoteCloseJobs = []
     for (const [sid, meta] of [...streamMeta.entries()]) {
       if (meta?.backend === 'remote_h20' && meta.remoteSession) {
@@ -1481,21 +2139,27 @@ export function createLocalAsrRunner({
   }
 
   function workerStatus() {
-    const rSt = remote.status()
+    const rSt = remoteStatus()
     const mSt = mesh.status()
     const sSt = speechRouter.status()
     const localAvail = isLocalAvailable()
+    const activeStreamProvider = sSt.activeByCapability?.stream_asr ?? null
     const remoteReady = Boolean(rSt.enabled && rSt.circuit !== 'open')
-    const activeBackend = remoteReady
+    const activeBackend = activeStreamProvider?.kind === 'remote_service'
       ? 'remote_h20'
-      : (localAvail ? 'local_mlx' : 'unavailable')
-    const fallbackActive = Boolean(rSt.enabled && rSt.mode === 'auto' && rSt.circuit === 'open' && localAvail)
-    const remoteLabel = rSt.displayName || '远端语音服务'
+      : (activeStreamProvider?.kind === 'local_edge'
+        ? 'local_mlx'
+        : (remoteReady ? 'remote_h20' : (localAvail ? 'local_mlx' : 'unavailable')))
+    const fallbackActive = Boolean(rSt.enabled && rSt.mode === 'auto' && activeBackend === 'local_mlx' && localAvail && (rSt.circuit === 'open' || isRouteInStreamBackoff('direct_h20') || isRouteInStreamBackoff('dstn_mcp')))
+    const remoteLabel = activeStreamProvider?.name || rSt.displayName || '远端语音服务'
     return {
       available: isAvailable(),
       localAvailable: localAvail,
       backendMode: rSt.mode,
       activeBackend,
+      activeStreamProvider,
+      activeRefineProvider: sSt.activeByCapability?.deep_refine ?? null,
+      activeVoiceprintProvider: sSt.activeByCapability?.voiceprint_embed ?? null,
       fallbackActive,
       slowRefineEnabled: Boolean((rSt.enabled && rSt.slowRefineEnabled) || mSt.enabled),
       running: workerState.running || Boolean(remoteReady && rSt.lastHealthOk) || Boolean(mSt.enabled && mSt.available),
@@ -1512,7 +2176,6 @@ export function createLocalAsrRunner({
       lastActivityAt: workerState.lastActivityAt,
       lastError: workerState.lastError ?? rSt.lastError ?? mSt.lastError,
       lastErrorCode: workerState.lastError ? null : (rSt.lastErrorCode ?? mSt.lastErrorCode),
-      activeRefineProvider: sSt.activeByCapability?.deep_refine ?? null,
       speech: sSt,
       computeMesh: mSt,
       remote: rSt,
@@ -1533,23 +2196,24 @@ export function createLocalAsrRunner({
     probeRemoteHealth,
     probeSpeechHealth: (opts) => speechRouter.probeHealth(opts),
     resetRemoteCircuit,
-    remoteStatus: () => remote.status(),
+    remoteStatus,
     speechStatus: () => speechRouter.status(),
     meshPoolStatus: (opts) => mesh.listPool(opts),
     registerSpeechProvider: (spec) => speechRouter.registerProvider(spec),
     speechRouter,
-    listMcpTools: (opts) => remote.listMcpTools(opts),
-    callMcpTool: (name, args, opts) => remote.callMcpTool(name, args, opts),
-    readMcpResource: (uri, opts) => remote.readMcpResource(uri, opts),
-    dstnSendEmailCode: (email) => remote.dstnSendEmailCode(email),
-    dstnVerifyEmailCode: (opts) => remote.dstnVerifyEmailCode(opts),
-    dstnPairMcp: (code, opts) => remote.dstnPairMcp(code, opts),
-    dstnListDirectory: (opts) => remote.dstnListDirectory(opts),
-    dshListMcpServices: (opts) => remote.dshListMcpServices(opts),
-    dshConnectMcpService: (opts) => remote.dshConnectMcpService(opts),
-    dshPairMcpService: (code) => remote.dshPairMcpService(code),
+    listMcpTools: (opts) => mcpRemoteClient().listMcpTools(opts),
+    callMcpTool: (name, args, opts) => mcpRemoteClient().callMcpTool(name, args, opts),
+    readMcpResource: (uri, opts) => mcpRemoteClient().readMcpResource(uri, opts),
+    dstnSendEmailCode: (email) => dstnRemote.dstnSendEmailCode(email),
+    dstnVerifyEmailCode: (opts) => dstnRemote.dstnVerifyEmailCode(opts),
+    dstnPairMcp: (code, opts) => dstnRemote.dstnPairMcp(code, opts),
+    dstnListDirectory: (opts) => dstnRemote.dstnListDirectory(opts),
+    dshListMcpServices: (opts) => dstnRemote.dshListMcpServices(opts),
+    dshConnectMcpService: (opts) => dstnRemote.dshConnectMcpService(opts),
+    dshPairMcpService: (code) => dstnRemote.dshPairMcpService(code),
     openStream,
     pushStreamPcm,
+    skipStreamAudio,
     flushStream,
     closeStream,
     unloadModel,

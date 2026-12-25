@@ -67,6 +67,12 @@ const ICONS = Object.freeze({
   sync: 'M21 12a9 9 0 0 1-15.4 6.36M3 12a9 9 0 0 1 15.4-6.36M21 5v5h-5M3 19v-5h5',
   gear: 'M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z',
   check: 'M20 6L9 17l-5-5',
+  checklist: 'M3 6l2 2 3-4m4 2h9M3 13l2 2 3-4m4 2h9M4 20h2m6 0h9',
+  calendar: 'M5 5h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2zM7 3v4m10-4v4M3 10h18M8 15h2m4 0h2',
+  checked: 'M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0zM7 12l3.5 3.5L17 9',
+  pin: 'M15 3l6 6-4 1-4 5v4l-8-8h4l5-4zM9 15l-6 6',
+  more: 'M5 12a1 1 0 1 0 0 .01M12 12a1 1 0 1 0 0 .01M19 12a1 1 0 1 0 0 .01',
+  sliders: 'M3 7h4m4 0h10M3 17h10m4 0h4M11 7a2 2 0 1 1-4 0 2 2 0 1 1 4 0zM17 17a2 2 0 1 1-4 0 2 2 0 1 1 4 0z',
   quote: 'M10 11H6a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h3a1 1 0 0 1 1 1v6c0 2.5-1.5 4-4 4 M19 11h-4a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h3a1 1 0 0 1 1 1v6c0 2.5-1.5 4-4 4',
   locate: 'M4 6h16M4 12h10M4 18h14',
   layers: 'M12 2L2 7l10 5 10-5-10-5z M2 17l10 5 10-5 M2 12l10 5 10-5',
@@ -100,6 +106,15 @@ const ICONS = Object.freeze({
   chevronRight: 'M9 18l6-6-6-6',
   maximize: 'M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7',
 })
+
+const SOURCE_SECTIONS = [
+  ['overview', '来源概览', ICONS.layers],
+  ['audio', '听觉与转录', ICONS.mic],
+  ['voiceprint', '声纹确认', ICONS.user],
+  ['recordings', '录音与转写', ICONS.archive],
+  ['episodes', '整理记录', ICONS.clock],
+  ['infra', '算力与沙箱', ICONS.shield],
+]
 
 function el(tag, props = {}, ...children) {
   const node = document.createElement(tag)
@@ -155,6 +170,32 @@ function opId(prefix = 'op') {
 
 function arr(v) { return Array.isArray(v) ? v : [] }
 
+// 切换面板会重建 ShadowRoot。同一模块共享下载和解析结果，失败后允许重试。
+let workbenchSheetPromise
+function loadWorkbenchSheet(shadow) {
+  const href = new URL('./workbench.css?v=0.14.0-v20', import.meta.url).href
+  if (!('adoptedStyleSheets' in shadow)) {
+    return new Promise((resolve, reject) => {
+      const link = el('link', { rel: 'stylesheet', href })
+      link.addEventListener('load', () => resolve(null), { once: true })
+      link.addEventListener('error', () => { link.remove(); reject(new Error('样式加载失败')) }, { once: true })
+      shadow.append(link)
+    })
+  }
+  workbenchSheetPromise ??= fetch(href, { signal: AbortSignal.timeout?.(15_000) })
+    .then(async (response) => {
+      if (!response.ok) throw new Error(`HTTP ${response.status}`)
+      const sheet = await new CSSStyleSheet().replace(await response.text())
+      if (!sheet.cssRules.length) throw new Error('工作台样式表为空')
+      return sheet
+    })
+    .catch((error) => {
+      workbenchSheetPromise = null
+      throw error
+    })
+  return workbenchSheetPromise
+}
+
 export function mountWorkbench(element, options = {}) {
   if (!(element instanceof Element)) throw new TypeError('mountWorkbench 需要宿主元素')
   const openSession = typeof options.openSession === 'function' ? options.openSession : null
@@ -166,19 +207,6 @@ export function mountWorkbench(element, options = {}) {
   const host = document.createElement('div')
   host.style.cssText = 'display:block;width:100%;height:100%;min-width:0;min-height:420px;'
   const shadow = host.attachShadow({ mode: 'open' })
-
-  const link = document.createElement('link')
-  link.rel = 'stylesheet'
-  try {
-    link.href = new URL('./workbench.css?v=0.14.0-v17', import.meta.url).href
-  } catch (err) {
-    link.href = './workbench.css?v=0.14.0-v17'
-    void err
-  }
-  link.addEventListener?.('load', () => {
-    try { memoryGraphInstance?.refreshTheme?.() } catch (err) { void err }
-  })
-  shadow.append(link)
 
   // 同步 DSH 宿主真实主题（body[data-ds-dark-theme]），避免与系统 prefers-color-scheme 分叉
   const syncHostTheme = () => {
@@ -219,25 +247,31 @@ export function mountWorkbench(element, options = {}) {
     loading: true,
     loadError: '',
     page: 'today', // 'today' | 'attention' | 'tickets' | 'matters' | 'matter' | 'memory' | 'sources'
-    // 今日 Todo 三分区工作台状态
+    // 今日下一步工作台状态
     todoQuickTitle: '',
+    todoQuickCategory: 'auto', // 'auto' | 'work' | 'life'
     todoQuickPriority: 1,
     todoQuickAsTemplate: false,
+    todoActionsId: null,
+    todoDeleteId: null,
+    todoDispatch: null,
     todoEditingId: null,
-    todoEditDraft: { title: '', summary: '', priority: 1 },
+    todoEditDraft: { title: '', summary: '', priority: 1, category: 'work' },
     todoShowSnoozed: false,
     todoDoneExpanded: null, // null = 无未读新发现时默认折叠，有未读新发现时自动展开；boolean = 用户手动切换
+    todoBackgroundExpanded: false, // 方案 A：后台平稳运行中的项目会话/工单默认折叠，需介入项直接升格到「下一步建议」
+    todoSchedulePromptDismissed: false,
+    todoFeishuPromptDismissed: false,
     todoLastUnreadFindings: 0,
     todoShowAllDone: false,
-    todoProgressFilter: 'all', // 'all' | 'triage' | 'healthy'
-    todoProgressChannel: 'all', // 'all' | 'ticket' | 'session' | 'external'
+    todayFilter: 'all', // all | now | work | life | done
+    todoProgressChannel: 'all',
     todoProgressWorkspace: 'all',
     todoHealthyExpanded: false,
     todoCallbackOpenIds: new Set(),
     todoReportOpenIds: new Set(),
     todoQuickProgressOpen: false,
     todoQuickProgressDraft: { title: '', summary: '', externalRef: '' },
-    focusedTodoId: null,
     // 执行编排（高并发工单分诊）状态
     ticketFilter: 'triage', // 'triage' | 'healthy' | 'archived' | 'all'
     ticketWorkspace: 'all',
@@ -303,6 +337,10 @@ export function mountWorkbench(element, options = {}) {
     graphLoading: false,
     graphError: '',
     graphFocusNodeId: null,
+    sourcesSection: 'overview',
+    sourceSyncResult: null,
+    recordingLimit: 20,
+    memorySettings: null,
     // 弹窗与设置分页
     modal: null, // null | { kind: 'onboarding' | 'settings' | 'ops' | 'rsi' | 'binding' | 'editor' | 'graph' | 'preview', ... }
     settingsTab: 'workspace', // 'workspace' | 'voice' | 'model'
@@ -700,8 +738,33 @@ export function mountWorkbench(element, options = {}) {
   const toastEl = el('div', { class: 'wb-toast', hidden: true, attrs: { role: 'status', 'aria-live': 'polite' } })
 
   root.append(headerEl, searchPanelEl, mainEl, transcriptDrawerEl, overlayEl, selPopEl, toastEl)
-  shadow.append(root)
+  // Shadow DOM 的外链样式不阻塞首绘。数据照常并行加载，样式生效前只展示宿主主题的提示。
+  const styleStatus = el('div', { style: {
+    display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px', height: '100%',
+    fontSize: '13px', color: 'var(--dsw-alias-label-secondary, inherit)',
+  } })
+  async function applyStyles() {
+    styleStatus.setAttribute('role', 'status')
+    styleStatus.textContent = '正在加载小助理…'
+    try {
+      const sheet = await loadWorkbenchSheet(shadow)
+      if (state.disposed) return
+      if (sheet) shadow.adoptedStyleSheets = [sheet]
+    } catch (error) {
+      if (state.disposed) return
+      console.warn('[dsh-assistant] 工作台样式加载失败', error)
+      styleStatus.setAttribute('role', 'alert')
+      styleStatus.replaceChildren('小助理样式加载失败', el('button', { type: 'button', text: '重试', onClick: applyStyles }))
+      return
+    }
+    styleStatus.remove()
+    root.style.display = ''
+    try { memoryGraphInstance?.refreshTheme?.() } catch (err) { void err }
+  }
+  root.style.display = 'none'
+  shadow.append(styleStatus, root)
   element.replaceChildren(host)
+  void applyStyles()
 
   const tz = () => state.snapshot?.settings?.timezone || 'Asia/Shanghai'
   const settings = () => state.snapshot?.settings ?? {}
@@ -821,9 +884,15 @@ export function mountWorkbench(element, options = {}) {
       state.loading = false
       state.loadError = ''
       bridge?.setTicketsSnapshot?.(snap?.tickets ?? null)
+      if (Array.isArray(snap?.assistantSessions)) {
+        bridge?.setAssistantSessions?.(snap.assistantSessions)
+      }
       if (snap?.binding?.sessionId) {
         bridge?.setSessionId?.(snap.binding.sessionId)
-        if (snap.binding.cwd) bridge?.setSessionCwd?.(snap.binding.cwd)
+      }
+      const liveAssistantCwd = textOf(snap?.binding?.cwd || snap?.capabilities?.assistantWorkspacePath)
+      if (liveAssistantCwd) {
+        bridge?.setSessionCwd?.(liveAssistantCwd)
       }
       const serverDensity = snap?.settings?.uiDensity === 'compact' ? 'compact' : 'comfortable'
       if (prevRev === undefined || state.density !== serverDensity) {
@@ -943,8 +1012,22 @@ export function mountWorkbench(element, options = {}) {
           || audioKind === 'recording_refined'
         const isOralEvent = audioKind === 'audio_oral_todo'
 
+        if (audioChanged && audioKind === 'audio_live_partial' && res?.lastAudioEvent?.partial?.text) {
+          const incomingPartial = res.lastAudioEvent.partial
+          const lt = state.liveTranscript
+          const sid = textOf(incomingPartial.streamId || incomingPartial.sourceId)
+          const nextList = arr(lt.livePartials).filter((p) => textOf(p?.streamId || p?.sourceId) !== sid)
+          nextList.push(incomingPartial)
+          lt.livePartials = nextList
+          lt.isListeningLive = true
+          if (state.liveTranscriptOpen || state.page === 'sources') {
+            syncAllTranscriptViews({ incremental: true })
+          }
+        }
         if (audioChanged && (state.liveTranscriptOpen || state.page === 'sources' || liveNow || liveFlipped || isArbiterEvent || audioKind === 'audio_voiceprint_resolved')) {
-          void refreshLiveTranscript({ incremental: audioKind !== 'audio_voiceprint_resolved', force: audioKind === 'audio_voiceprint_resolved' })
+          if (audioKind !== 'audio_live_partial' || !res?.lastAudioEvent?.partial?.text) {
+            void refreshLiveTranscript({ incremental: audioKind !== 'audio_voiceprint_resolved', force: audioKind === 'audio_voiceprint_resolved' })
+          }
           const changedSrc = res?.lastAudioEvent?.sourceId
           if (changedSrc && state.expandedRecordingIds.has(changedSrc)) {
             void loadRecordingTranscript(changedSrc, { silent: true })
@@ -1581,7 +1664,7 @@ export function mountWorkbench(element, options = {}) {
           text: '来源页',
           onClick: () => {
             toggleLiveTranscriptDrawer(false)
-            navigateTo('sources')
+            navigateTo('sources', { sourcesSection: 'audio' })
           },
         })
         : el('button', {
@@ -2038,7 +2121,7 @@ export function mountWorkbench(element, options = {}) {
       const sourceName = primaryStream?.providerName || activeProvider?.name || '听觉中枢'
       const earLabel = describeActiveEarLabel(arbiter)
 
-      headBadgeSlot.replaceChildren(
+      headBadgeSlot.replaceChildren(...[
         isMuted
           ? el('span', { class: 'wb-pill', text: '已临时静音' })
           : isLive
@@ -2054,7 +2137,7 @@ export function mountWorkbench(element, options = {}) {
             text: earLabel,
           })
           : null,
-      )
+      ].filter(Boolean))
 
       const totalChunks = streams.reduce((n, s) => n + Number(s.chunksReceived ?? 0), 0)
       const totalGaps = streams.reduce((n, s) => n + Number(s.gapCount ?? 0), 0)
@@ -2072,11 +2155,11 @@ export function mountWorkbench(element, options = {}) {
           || (!isLive && macProv?.systemAudioFallbackReason ? macProv.systemAudioDetail : null)
           || (!isLive ? activeProvider?.detail : null))
 
-      statusLeftEl.replaceChildren(
+      statusLeftEl.replaceChildren(...[
         isLive ? el('span', { class: 'wb-live-dot', attrs: { 'aria-hidden': 'true' } }) : null,
         el('strong', { text: earLabel || sourceName }),
         subtleDetail ? el('span', { class: 'wb-hint', text: subtleDetail }) : null,
-      )
+      ].filter(Boolean))
 
       const progNode = renderSyncProgressEl(syncProg)
       if (progNode) {
@@ -2133,7 +2216,7 @@ export function mountWorkbench(element, options = {}) {
         }
       }
 
-      statusRightEl.replaceChildren(
+      statusRightEl.replaceChildren(...[
         isLive
           ? el('span', { class: 'wb-pill wb-num', text: `分片 ${totalChunks} · ${totalGaps} 丢包` })
           : el('span', { class: 'wb-hint wb-num', text: `近期 ${arr(lt.segments).length} 条` }),
@@ -2155,7 +2238,7 @@ export function mountWorkbench(element, options = {}) {
             text: asrLabel,
             attrs: asrTitleParts.length ? { title: asrTitleParts.join(' · ') } : undefined,
           }),
-      )
+      ].filter(Boolean))
 
       // 更新听觉源/活跃流筛选下拉（仅在选项变化时重建，不打断用户操作）
       const optDefs = [
@@ -2233,17 +2316,24 @@ export function mountWorkbench(element, options = {}) {
         return true
       })
 
-      const renderPartialRow = (p) => el('div', {
-        class: 'wb-transcript-row is-partial',
-        dataset: { livePartial: p.streamId || 'partial' },
-        style: { opacity: '0.82', fontStyle: 'italic' },
-      },
-        el('div', { class: 'wb-transcript-meta' },
-          el('span', { class: 'wb-pill is-brand', text: '快轨实时出字' }),
-          p.latencyMs != null ? el('span', { class: 'wb-hint wb-num', text: `${p.latencyMs}ms` }) : null,
-        ),
-        el('div', { class: 'wb-transcript-text', text: `${p.text}…` }),
-      )
+      const renderPartialRow = (p) => {
+        const srcBadge = p.captureMode === 'system_only' || p.mediaSource === 'system_audio'
+          ? 'Mac 系统音频'
+          : (p.providerId === 'a1-ble' ? '钉钉 A1' : (p.providerId === 'mac-audio' ? 'Mac 本机麦' : '实时快轨'))
+        return el('div', {
+          class: 'wb-transcript-row is-partial',
+          dataset: { livePartial: p.streamId || 'partial' },
+          style: { opacity: '0.82', fontStyle: 'italic' },
+        },
+          el('div', { class: 'wb-transcript-meta' },
+            el('span', { class: 'wb-pill is-brand', text: '快轨实时草稿' }),
+            el('span', { class: 'wb-pill', text: srcBadge }),
+            p.asrEngine ? el('span', { class: 'wb-hint', text: p.asrEngine }) : null,
+            p.latencyMs != null ? el('span', { class: 'wb-hint wb-num', text: `${p.latencyMs}ms` }) : null,
+          ),
+          el('div', { class: 'wb-transcript-text', text: `${p.text}…` }),
+        )
+      }
 
       const syncPartialNodes = () => {
         const kids = Array.isArray(feedEl.children) ? [...feedEl.children] : [...(feedEl.childNodes ?? [])]
@@ -2586,6 +2676,7 @@ export function mountWorkbench(element, options = {}) {
     state.busy[key] = true
     renderHeader()
     renderMain()
+    if (state.modal?.kind === 'todo_templates') renderModal()
     try {
       return await fn()
     } finally {
@@ -2593,6 +2684,7 @@ export function mountWorkbench(element, options = {}) {
       if (!state.disposed) {
         renderHeader()
         renderMain()
+        if (state.modal?.kind === 'todo_templates') renderModal()
       }
     }
   }
@@ -2627,27 +2719,53 @@ export function mountWorkbench(element, options = {}) {
     )
   }
 
-  function navigateTo(page, {
-    matterId = null,
-    highlightMatterId = null,
-    focusGraphNodeId = null,
-    ticketFilter = null,
-    ticketWorkspace = null,
-    ticketId = null,
-    todaySection = null,
-    todayProgressFilter = null,
-    todoId = null,
-    sourcesSection = null,
-  } = {}) {
+  function navigateTo(page, options = {}) {
+    const memory = state.memorySettings
+    if (state.page === 'memory-settings' && memory) {
+      if (page === state.page) return
+      if (!memory.tryLeave(page, options)) {
+        mainEl.querySelector?.('[data-memory-continue]')?.focus?.()
+        return
+      }
+      state.memorySettings = null
+    }
+    const {
+      matterId = null,
+      highlightMatterId = null,
+      focusGraphNodeId = null,
+      ticketFilter = null,
+      ticketWorkspace = null,
+      ticketId = null,
+      todaySection = null,
+      todayProgressFilter = null,
+      todoId = null,
+      sourcesSection = null,
+    } = options
     state.page = page === 'telemetry' ? 'sources' : page
+    if (state.page === 'sources') {
+      state.sourcesSection = SOURCE_SECTIONS.some(([id]) => id === sourcesSection) ? sourcesSection : 'overview'
+    }
     state.searchOpen = false
     searchPanelEl.hidden = true
     if (state.page === 'today') {
-      if (todayProgressFilter && ['all', 'triage', 'healthy'].includes(todayProgressFilter)) {
-        state.todoProgressFilter = todayProgressFilter
-        if (todayProgressFilter === 'healthy') state.todoHealthyExpanded = true
+      resetProgressFilters()
+      if (todaySection === 'done') state.todoDoneExpanded = true
+      if (todaySection === 'in_progress') state.todoBackgroundExpanded = true
+      if (todayProgressFilter === 'triage' || todayProgressFilter === 'now') state.todayFilter = 'now'
+      else if (todayProgressFilter === 'healthy') { state.todayFilter = 'all'; state.todoBackgroundExpanded = true }
+      else if (['work', 'life', 'done'].includes(todayProgressFilter)) state.todayFilter = todayProgressFilter
+      if (todoId) {
+        const today = state.snapshot?.dailyTodo
+        if (arr(today?.daily).some((t) => t.todoId === todoId && t.status === 'snoozed')) state.todoShowSnoozed = true
+        if (arr(today?.done).some((t) => t.todoId === todoId)) {
+          state.todoDoneExpanded = true
+          state.todoShowAllDone = true
+        }
+        if (arr(today?.inProgress).some((t) => t.todoId === todoId && !t.isTriage)) {
+          state.todoBackgroundExpanded = true
+        }
+        state.todoHealthyExpanded = true
       }
-      if (todoId) state.focusedTodoId = todoId
       if (ticketId) {
         state.focusedTicketId = ticketId
         state.expandedTickets.add(ticketId)
@@ -2713,16 +2831,13 @@ export function mountWorkbench(element, options = {}) {
       void refreshInfra({ refreshSync: true, render: true })
     }
     syncLivePollTimer()
-    if (state.page === 'today' && todaySection) {
+    if (state.page === 'today' && todoId) {
+      findFirstEl(mainEl, (n) => n.dataset?.wbTodoId === todoId)?.scrollIntoView?.({ block: 'center' })
+    } else if (state.page === 'today' && todaySection && state.todayFilter === 'all') {
       const esc = (v) => String(v ?? '').replace(/["\\]/g, '\\$&')
       const secEl = mainEl.querySelector?.(`[data-wb-today-section="${esc(todaySection)}"]`)
       if (secEl && typeof secEl.scrollIntoView === 'function') {
         secEl.scrollIntoView({ behavior: 'smooth', block: 'start' })
-      }
-    } else if (state.page === 'sources' && sourcesSection === 'voiceprint') {
-      const vpEl = findFirstEl(mainEl, (n) => n.dataset?.voiceprintCenter === 'true')
-      if (vpEl && typeof vpEl.scrollIntoView === 'function') {
-        vpEl.scrollIntoView({ behavior: 'smooth', block: 'start' })
       }
     } else {
       mainEl.scrollTop = 0
@@ -2827,8 +2942,9 @@ export function mountWorkbench(element, options = {}) {
         body: { audioSources: { remoteAsr: { enabled: false } } },
       })
       state.dismissedRemoteAsrAlertKey = ''
-      if (state.settingsDraft) {
+      if (state.modal?.kind === 'settings') {
         state.settingsDraft.remoteAsrEnabled = false
+        state.modal.baseline.audioSources.remoteAsr.enabled = false
       }
       await loadState({ silent: true })
       if (state.modal?.kind === 'settings') renderModal()
@@ -3052,26 +3168,17 @@ export function mountWorkbench(element, options = {}) {
           attrs: { title: '来源与同步', 'aria-label': '来源与同步', 'aria-pressed': String(state.page === 'sources') },
           onClick: () => navigateTo(state.page === 'sources' ? 'today' : 'sources'),
         }, svgIcon(ICONS.sync, 14)),
-        el('button', {
-          class: `wb-icon-btn is-outlined${(state.busy.refresh || state.busy.refreshTodos) ? ' wb-spin' : ''}`,
+        state.page !== 'today' ? el('button', {
+          class: `wb-icon-btn is-outlined${state.busy.refresh ? ' wb-spin' : ''}`,
           type: 'button',
-          disabled: Boolean(state.busy.refresh || state.busy.refreshTodos),
-          attrs: {
-            title: state.page === 'today' ? '立即整理今日待办' : '刷新简报',
-            'aria-label': state.page === 'today' ? '刷新今日待办' : '刷新简报',
-          },
-          onClick: () => {
-            if (state.page === 'today') {
-              void runRefreshDailyTodos()
-            } else {
-              void runBusy('refresh', async () => {
-                await api('/understanding/refresh', { method: 'POST', body: { force: true } })
-                await loadState({ silent: true })
-                toast('已刷新简报')
-              })
-            }
-          },
-        }, svgIcon(ICONS.sparkle, 14)),
+          disabled: Boolean(state.busy.refresh),
+          attrs: { title: '刷新简报', 'aria-label': '刷新简报' },
+          onClick: () => void runBusy('refresh', async () => {
+            await api('/understanding/refresh', { method: 'POST', body: { force: true } })
+            await loadState({ silent: true })
+            toast('已刷新简报')
+          }),
+        }, svgIcon(ICONS.sparkle, 14)) : null,
         el('button', {
           class: `wb-icon-btn is-outlined${breakerTripped ? ' is-alert' : ''}`,
           type: 'button',
@@ -3079,17 +3186,17 @@ export function mountWorkbench(element, options = {}) {
           onClick: () => openOpsModal(),
         }, svgIcon(ICONS.activity, 14)),
         bridge ? el('button', {
-          class: `wb-btn is-sm${state.railOpen ? ' is-primary' : ' is-subtle'}`,
+          class: `wb-btn is-sm wb-chat-entry${state.railOpen ? ' is-primary' : ' is-subtle'}`,
           type: 'button',
           attrs: { title: state.railOpen ? '收起右侧小助理对话' : '展开右侧小助理对话', 'aria-label': '小助理对话', 'aria-pressed': String(state.railOpen) },
           onClick: () => { state.railOpen = bridge.toggleRail(); renderHeader() },
-        }, svgIcon(ICONS.chat, 13), state.railOpen ? '收起小助理' : '小助理') : null,
+        }, svgIcon(ICONS.chat, 13), el('span', { text: state.railOpen ? '收起小助理' : '小助理' })) : null,
         el('button', {
-          class: 'wb-icon-btn is-outlined',
+          class: 'wb-btn is-sm wb-settings-entry',
           type: 'button',
           attrs: { title: '设置', 'aria-label': '设置' },
           onClick: () => openSettingsModal(),
-        }, svgIcon(ICONS.gear, 14)),
+        }, svgIcon(ICONS.gear, 14), el('span', { text: '设置' })),
       ),
     )
 
@@ -3121,12 +3228,14 @@ export function mountWorkbench(element, options = {}) {
         el('span', { text: t.label }),
         t.badge ? el('span', { class: `wb-tab-badge wb-num${t.alert ? ' is-alert' : ''}`, text: String(t.badge) }) : null,
       )),
-      (state.page === 'memory' || state.page === 'sources') ? el('button', {
-        type: 'button',
-        class: 'wb-nav-tab',
-        attrs: { 'aria-current': 'page' },
-        onClick: () => navigateTo('today'),
-      }, el('span', { text: state.page === 'memory' ? '记忆图谱' : '来源与同步' })) : null,
+      ['memory', 'sources', 'memory-settings'].includes(state.page)
+        ? el('div', { class: 'wb-config-links' },
+          ...[['sources', '来源与同步'], ['memory-settings', '记忆设置'], ['memory', '记忆图谱']].map(([id, label]) => el('button', {
+            type: 'button', class: 'wb-nav-tab', text: label, dataset: { wbOpenPage: id },
+            attrs: { 'aria-current': state.page === id ? 'page' : null },
+            onClick: () => { if (state.page !== id) navigateTo(id) },
+          })))
+        : null,
     )
 
     headerEl.replaceChildren(topbar, nav)
@@ -4226,14 +4335,14 @@ export function mountWorkbench(element, options = {}) {
   }
 
   function formatTodayHeading(dayStr) {
-    if (!dayStr) return '今日 Todo'
+    if (!dayStr) return ''
     const parts = String(dayStr).split('-').map(Number)
-    if (parts.length !== 3 || parts.some((n) => !Number.isFinite(n))) return `今日 Todo · ${dayStr}`
+    if (parts.length !== 3 || parts.some((n) => !Number.isFinite(n))) return dayStr
     const [y, m, d] = parts
     const dt = new Date(Date.UTC(y, m - 1, d, 12, 0, 0))
     const weekdays = ['周日', '周一', '周二', '周三', '周四', '周五', '周六']
     const wk = weekdays[dt.getUTCDay()] ?? ''
-    return `今日 Todo · ${m}月${d}日${wk ? ` ${wk}` : ''}`
+    return `${m}月${d}日 ${wk}`
   }
 
   function todoOriginMeta(item) {
@@ -4253,6 +4362,7 @@ export function mountWorkbench(element, options = {}) {
   function todoStatusMeta(item) {
     const st = item?.status ?? 'open'
     const wr = item?.waitReason ?? null
+    if (st === 'open' && item?.bucket === 'daily') return { label: '待办', pillCls: '', barCls: '' }
     if (st === 'waiting' || st === 'blocked') {
       const label = wr === 'approval' ? '等待审批'
         : wr === 'question' ? '需回答'
@@ -4267,9 +4377,215 @@ export function mountWorkbench(element, options = {}) {
     return { label: '推进中', pillCls: 'is-brand', barCls: '' }
   }
 
-  function nextMorningIso() {
-    const d = new Date(Date.now() + 18 * 3_600_000)
-    return d.toISOString()
+  function resetTodoActions(id = null) {
+    state.todoActionsId = id
+    state.todoDeleteId = null
+    state.todoDispatch = null
+    state.todoEditingId = null
+  }
+
+  function todoMoreButton(item) {
+    const expanded = state.todoActionsId === item.todoId
+    return el('button', {
+      class: `wb-icon-btn wb-todo-more${expanded ? ' is-active' : ''}`,
+      type: 'button',
+      dataset: { wbTodoMore: item.todoId, focusKey: `todo-more-${item.todoId}` },
+      attrs: { 'aria-label': `更多操作「${item.title}」`, 'aria-expanded': expanded, title: '更多操作' },
+      onClick: () => {
+        resetTodoActions(expanded ? null : item.todoId)
+        renderMain()
+      },
+    }, svgIcon(ICONS.more, 17))
+  }
+
+  function todoExtraActions(item, workspaces = []) {
+    if (state.todoActionsId !== item.todoId) return null
+    const daily = item.bucket === 'daily'
+    const busy = Boolean(state.busy[`todo:${item.todoId}`])
+    const action = (label, icon, onClick, kind = 'is-ghost') => el('button', {
+      class: `wb-btn is-sm ${kind}`,
+      type: 'button',
+      disabled: busy,
+      attrs: { 'aria-label': `${label}「${item.title}」` },
+      onClick,
+    }, svgIcon(icon, 13), label)
+    const cancel = () => {
+      resetTodoActions(item.todoId)
+      renderMain()
+      findFirstEl(mainEl, (n) => n.dataset?.wbTodoMore === item.todoId)?.focus?.({ preventScroll: true })
+    }
+    if (state.todoDeleteId === item.todoId) {
+      return el('div', { class: 'wb-todo-tools', attrs: { role: 'group', 'aria-label': '移除确认' } },
+        el('span', { text: daily ? '从今日待办中删除这条任务？' : '从推进列表中移除这条记录？' }),
+        action('取消', ICONS.close, cancel),
+        action('确认移除', ICONS.trash, () => void removeDailyTodo(item), 'is-danger'),
+      )
+    }
+    if (state.todoDispatch?.todoId === item.todoId) {
+      const draft = state.todoDispatch
+      const paths = [...new Set([item.workspacePath, ...workspaces].filter(Boolean))]
+      const target = paths.includes(draft.workspacePath) ? draft.workspacePath : ''
+      const confirm = action('确认派单', ICONS.send, () => void promoteDailyTodo(item, draft), 'is-primary')
+      confirm.disabled = busy || !target
+      const pathHint = el('span', { class: 'wb-hint', text: target || '请选择要执行任务的工作区' })
+      return el('div', { class: 'wb-todo-tools wb-todo-dispatch', attrs: { role: 'group', 'aria-label': '确认派单' } },
+        el('span', { text: '派单到' }),
+        el('select', {
+          class: 'wb-select-pill',
+          attrs: { 'aria-label': '派单工作区' },
+          disabled: busy,
+          onChange: (e) => {
+            draft.workspacePath = e.target.value
+            pathHint.textContent = draft.workspacePath
+            confirm.disabled = busy || !draft.workspacePath
+          },
+        }, !target ? el('option', { value: '', disabled: true, selected: true, text: '选择工作区' }) : null,
+        ...paths.map((path) => el('option', { value: path, selected: target === path, text: pathBase(path), attrs: { title: path } }))),
+        el('select', {
+          class: 'wb-select-pill',
+          attrs: { 'aria-label': '派单权限' },
+          disabled: busy,
+          onChange: (e) => { draft.writeIntent = e.target.value },
+        }, el('option', { value: 'write', selected: draft.writeIntent === 'write', text: '允许修改' }),
+        el('option', { value: 'readonly', selected: draft.writeIntent === 'readonly', text: '只读' })),
+        pathHint,
+        action('取消', ICONS.close, cancel), confirm,
+      )
+    }
+    return el('div', { class: 'wb-todo-tools', attrs: { role: 'group', 'aria-label': `${item.title}的操作` } },
+      daily ? action('编辑', ICONS.edit, () => {
+        state.todoEditingId = item.todoId
+        state.todoEditDraft = { title: item.title, summary: item.summary || '', priority: item.priority ?? 1, category: item.category === 'life' ? 'life' : 'work' }
+        renderMain()
+        mainEl.querySelector?.('[aria-label="编辑待办标题"]')?.focus?.()
+      }) : null,
+      daily ? action(item.pinned ? '取消置顶' : '置顶', ICONS.pin, () =>
+        void patchDailyTodo(item.todoId, { pinned: !item.pinned }, item.pinned ? '已取消置顶' : '已置顶')) : null,
+      daily && item.status !== 'snoozed' ? action('不急', ICONS.clock, () =>
+        void submitTodoFeedback(item.todoId, 'not_urgent', { title: item.title, successMsg: '已标为不急，自动降低优先级' })) : null,
+      daily && item.status !== 'snoozed' ? action('推到今晚', ICONS.clock, () =>
+        void submitTodoFeedback(item.todoId, 'defer_evening', { title: item.title, successMsg: '已推迟到今晚' })) : null,
+      daily && item.status !== 'snoozed' ? action('推到明天', ICONS.clock, () =>
+        void submitTodoFeedback(item.todoId, 'defer_tomorrow', { title: item.title, successMsg: '已推迟到明天' })) : null,
+      daily && item.status !== 'snoozed' ? action(workspaces.length || item.workspacePath ? '派单' : '设置派单工作区', ICONS.send, () => {
+        if (!workspaces.length && !item.workspacePath) return openSettingsModal('workspace')
+        const workspacePath = item.workspacePath || (workspaces.length === 1 ? workspaces[0] : '')
+        state.todoDispatch = { todoId: item.todoId, workspacePath, writeIntent: 'write' }
+        renderMain()
+        mainEl.querySelector?.('[aria-label="派单工作区"]')?.focus?.()
+      }) : null,
+      !daily && item.callbackKey ? action(state.todoCallbackOpenIds.has(item.todoId) ? '收起回调' : '查看回调', ICONS.link, () => {
+        if (!state.todoCallbackOpenIds.delete(item.todoId)) state.todoCallbackOpenIds.add(item.todoId)
+        renderMain()
+      }) : null,
+      bridge ? action('带入小助理', ICONS.chat, () => sendTodoToAssistant(item)) : null,
+      action(daily ? '删除' : '移除', ICONS.trash, () => { state.todoDeleteId = item.todoId; renderMain() }, 'is-ghost wb-remove'),
+    )
+  }
+
+  function sendRecommendationToAssistant(rec) {
+    if (rec?.todo?.todoId) return sendTodoToAssistant(rec.todo)
+    if (!rec?.title) return
+    addReference({
+      id: rec.recId || `rec:${Date.now()}`,
+      surfaceId: rec.recId || 'next-step',
+      type: 'todo',
+      title: rec.title,
+      label: rec.title,
+      text: `${rec.category === 'life' ? '生活' : '工作'} · ${rec.whyNow || ''}${rec.nextStep ? ` · 下一步：${rec.nextStep}` : ''}`,
+      snapshot: {
+        title: rec.title,
+        category: rec.category,
+        urgency: rec.urgency,
+        whyNow: rec.whyNow,
+        nextStep: rec.nextStep,
+        sessionId: rec.sessionId || null,
+        matterId: rec.matterId || null,
+      },
+    })
+  }
+
+  async function submitTodoFeedback(targetId, action, { title = '', note = '', successMsg = '' } = {}) {
+    if (!targetId) return
+    return runBusy(`todo:${targetId}`, async () => {
+      try {
+        await api(`/todos/${encodeURIComponent(targetId)}/feedback`, {
+          method: 'POST',
+          body: { action, title, note },
+        })
+        if (state.todoActionsId === targetId) resetTodoActions()
+        await loadState({ silent: true })
+        if (successMsg) toast(successMsg)
+      } catch (err) {
+        toast(`操作失败：${err.message}`)
+      }
+    })
+  }
+
+  async function authorizeAppleSchedule() {
+    return runBusy('authorizeSchedule', async () => {
+      try {
+        const res = await api('/todos/schedule/authorize', { method: 'POST', body: {} })
+        await loadState({ silent: true })
+        if (state.modal?.kind === 'settings') renderModal()
+        const cal = res?.schedule?.calendarStatus
+        const rem = res?.schedule?.remindersStatus
+        if (cal === 'authorized' || rem === 'authorized') {
+          toast('已同步本机日历与提醒事项')
+        } else if (cal === 'denied' || rem === 'denied') {
+          toast('系统未授予日历/提醒权限，可在「系统设置 → 隐私与安全性」中开启')
+        } else {
+          toast('已完成本机日程状态检查')
+        }
+      } catch (err) {
+        toast(`同步本机日程失败：${err.message}`)
+      }
+    })
+  }
+
+  async function startFeishuAuth() {
+    return runBusy('feishuAuth', async () => {
+      try {
+        const res = await api('/todos/feishu/auth/start', { method: 'POST', body: {} })
+        await loadState({ silent: true })
+        if (state.modal?.kind === 'settings') renderModal()
+        if (res?.ok && res.verificationUrl) {
+          try {
+            window.open(res.verificationUrl, '_blank', 'noopener,noreferrer')
+          } catch (openErr) {
+            void openErr
+          }
+          toast('已生成飞书授权页，浏览器确认后请点击「我已授权，立即同步」')
+        } else {
+          toast(`发起飞书授权失败：${res?.error || '请确认本机已安装并初始化 lark-cli'}`)
+        }
+      } catch (err) {
+        toast(`发起飞书授权失败：${err.message}`)
+      }
+    })
+  }
+
+  async function completeFeishuAuth() {
+    return runBusy('feishuAuth', async () => {
+      try {
+        const pendingCode = state.snapshot?.dailyTodo?.nextStepPlan?.feishuContext?.pendingAuth?.deviceCode || ''
+        const res = await api('/todos/feishu/auth/complete', {
+          method: 'POST',
+          body: pendingCode ? { deviceCode: pendingCode } : {},
+        })
+        await loadState({ silent: true })
+        if (state.modal?.kind === 'settings') renderModal()
+        if (res?.ok) {
+          const evCount = arr(res?.feishu?.events).length
+          const chatCount = arr(res?.feishu?.conversations).length
+          toast(`已同步飞书（日程 ${evCount} · 近期对话 ${chatCount}）`)
+        } else {
+          toast(res?.error ? `飞书授权未完成：${res.error}` : '尚未检测到飞书授权完成，请在浏览器确认后再试')
+        }
+      } catch (err) {
+        toast(`同步飞书失败：${err.message}`)
+      }
+    })
   }
 
   function sendTodoToAssistant(item) {
@@ -4307,9 +4623,9 @@ export function mountWorkbench(element, options = {}) {
       try {
         const res = await api('/todos/refresh', { method: 'POST', body: { force: true } })
         await loadState({ silent: true })
-        toast(res?.reused ? '内容无变化，已保持最新清单' : '已更新今日待办')
+        toast(res?.reused ? '当前态势无变化，已保持最新下一步建议' : '已重新评估下一步建议')
       } catch (err) {
-        toast(`整理失败：${err.message}`)
+        toast(`评估失败：${err.message}`)
       }
     })
   }
@@ -4321,7 +4637,7 @@ export function mountWorkbench(element, options = {}) {
           method: 'PATCH',
           body: patch,
         })
-        if (state.todoEditingId === todoId) state.todoEditingId = null
+        if (state.todoActionsId === todoId) resetTodoActions()
         await loadState({ silent: true })
         if (successMsg) toast(successMsg, undoOpts || {})
       } catch (err) {
@@ -4334,7 +4650,7 @@ export function mountWorkbench(element, options = {}) {
     return runBusy(`todo:${item.todoId}`, async () => {
       try {
         await api(`/todos/${encodeURIComponent(item.todoId)}`, { method: 'DELETE' })
-        if (state.todoEditingId === item.todoId) state.todoEditingId = null
+        if (state.todoActionsId === item.todoId) resetTodoActions()
         await loadState({ silent: true })
         toast(`已移除「${item.title}」`)
       } catch (err) {
@@ -4343,13 +4659,16 @@ export function mountWorkbench(element, options = {}) {
     })
   }
 
-  async function promoteDailyTodo(item) {
+  async function promoteDailyTodo(item, { workspacePath, writeIntent }) {
     return runBusy(`todo:${item.todoId}`, async () => {
       try {
         await api(`/todos/${encodeURIComponent(item.todoId)}/promote-ticket`, {
           method: 'POST',
-          body: item.workspacePath ? { workspacePath: item.workspacePath } : {},
+          body: { workspacePath, writeIntent },
         })
+        if (state.todoActionsId === item.todoId) resetTodoActions()
+        resetProgressFilters()
+        state.todoBackgroundExpanded = true
         await loadState({ silent: true })
         toast(`已派发工单推进「${item.title}」`)
       } catch (err) {
@@ -4366,7 +4685,9 @@ export function mountWorkbench(element, options = {}) {
     if (pct === null) return null
     const label = prog && Number(prog.total) > 0 ? `${prog.completed}/${prog.total}` : `${pct}%`
     const barCls = statusMeta.barCls || (pct >= 100 ? 'is-done' : '')
-    return el('span', { class: 'wb-mini-progress', attrs: { title: `进度 ${pct}%` } },
+    return el('span', { class: 'wb-mini-progress', attrs: {
+      title: `进度 ${pct}%`, role: 'progressbar', 'aria-valuenow': pct, 'aria-label': item.title,
+    } },
       el('span', { class: 'wb-mini-progress-track' },
         el('span', { class: `wb-mini-progress-bar${barCls ? ` ${barCls}` : ''}`, style: { width: `${pct}%` } }),
       ),
@@ -4400,14 +4721,121 @@ export function mountWorkbench(element, options = {}) {
     )
   }
 
-  function renderDailyTaskRow(item, workspaces) {
+  function urgencyMeta(urgency) {
+    if (urgency === 'now') return { label: '立刻处理', cls: 'is-urgency-now' }
+    if (urgency === 'next') return { label: '接下来做', cls: 'is-urgency-next' }
+    if (urgency === 'later') return { label: '可稍后', cls: 'is-urgency-later' }
+    return { label: '今日内', cls: 'is-urgency-today' }
+  }
+
+  function categoryMeta(category) {
+    return category === 'life'
+      ? { label: '生活', cls: 'is-cat-life' }
+      : { label: '工作', cls: 'is-cat-work' }
+  }
+
+  function sourceChannelLabel(rec) {
+    switch (rec?.sourceChannel) {
+      case 'session': return '项目会话'
+      case 'ticket': return '后台工单'
+      case 'calendar': return '本机日历'
+      case 'reminder': return '提醒事项'
+      case 'feishu_calendar': return '飞书日历'
+      case 'feishu_im': return '飞书对话'
+      case 'recording': return '听记/口头'
+      case 'plan': return '个人计划'
+      case 'routine': return '助理巡检'
+      case 'manual': return '手动'
+      default: return '记忆提炼'
+    }
+  }
+
+  function renderTodoEditBox(item, isBusy) {
+    const d = state.todoEditDraft
+    return el('div', { class: 'wb-todo-inline-edit' },
+      el('input', {
+        class: 'wb-input',
+        type: 'text',
+        value: d.title,
+        placeholder: '待办标题',
+        attrs: { 'aria-label': '编辑待办标题' },
+        onInput: (e) => { d.title = e.target.value },
+      }),
+      el('textarea', {
+        class: 'wb-textarea',
+        rows: '2',
+        value: d.summary,
+        placeholder: '补充要点或验收口径（可选）',
+        attrs: { 'aria-label': '编辑待办要点' },
+        onInput: (e) => { d.summary = e.target.value },
+      }),
+      el('div', { class: 'wb-section-head' },
+        el('div', { class: 'wb-action-row' },
+          el('select', {
+            class: 'wb-select',
+            style: { width: 'auto', height: '28px', fontSize: '12px' },
+            attrs: { 'aria-label': '编辑分类' },
+            onChange: (e) => { d.category = e.target.value },
+          },
+            el('option', { value: 'work', selected: d.category !== 'life', text: '工作' }),
+            el('option', { value: 'life', selected: d.category === 'life', text: '生活' }),
+          ),
+          el('select', {
+            class: 'wb-select',
+            style: { width: 'auto', height: '28px', fontSize: '12px' },
+            attrs: { 'aria-label': '编辑优先级' },
+            onChange: (e) => { d.priority = Number(e.target.value) },
+          },
+            el('option', { value: '1', selected: Number(d.priority) <= 1, text: '常规' }),
+            el('option', { value: '2', selected: Number(d.priority) === 2, text: '重要' }),
+            el('option', { value: '3', selected: Number(d.priority) >= 3, text: '紧急' }),
+          ),
+        ),
+        el('div', { class: 'wb-action-row' },
+          el('button', {
+            class: 'wb-btn is-ghost is-sm',
+            type: 'button',
+            text: '取消',
+            onClick: () => {
+              state.todoEditingId = null
+              renderMain()
+              findFirstEl(mainEl, (n) => n.dataset?.wbTodoMore === item.todoId)?.focus?.({ preventScroll: true })
+            },
+          }),
+          el('button', {
+            class: 'wb-btn is-primary is-sm',
+            type: 'button',
+            disabled: isBusy,
+            text: '保存',
+            onClick: () => {
+              const nextTitle = d.title.trim()
+              if (!nextTitle) { toast('标题不能为空'); return }
+              void patchDailyTodo(item.todoId, {
+                title: nextTitle,
+                summary: d.summary.trim(),
+                priority: Number(d.priority) || 1,
+                category: d.category === 'life' ? 'life' : 'work',
+              }, '已保存待办')
+            },
+          }),
+        ),
+      ),
+    )
+  }
+
+  function renderDailyTaskRow(item, workspaces, rec = null) {
     const origin = todoOriginMeta(item)
     const isBusy = Boolean(state.busy[`todo:${item.todoId}`])
     const isEditing = state.todoEditingId === item.todoId
     const isSnoozed = item.status === 'snoozed'
+    const cat = categoryMeta(rec?.category || item.category)
+    const urg = urgencyMeta(rec?.urgency || item.urgency)
+    const whyNowText = textOf(rec?.whyNow || item.whyNow || item.summary)
+    const nextStepText = textOf(rec?.nextStep || item.nextStep)
+    const linkedSessionId = rec?.sessionId || item.sessionId || item.metadata?.linkedSessionId || null
     const rowCls = [
       'wb-todo-row',
-      item.needsAttention ? 'is-attention' : '',
+      (item.needsAttention || rec?.urgency === 'now') ? 'is-attention' : '',
       item.pinned ? 'is-pinned' : '',
       isSnoozed ? 'is-snoozed' : '',
     ].filter(Boolean).join(' ')
@@ -4426,64 +4854,7 @@ export function mountWorkbench(element, options = {}) {
       )
     }
 
-    const editBox = isEditing ? (() => {
-      const d = state.todoEditDraft
-      const titleInput = el('input', {
-        class: 'wb-input',
-        type: 'text',
-        value: d.title,
-        placeholder: '待办标题',
-        attrs: { 'aria-label': '编辑待办标题' },
-        onInput: (e) => { d.title = e.target.value },
-      })
-      const sumInput = el('textarea', {
-        class: 'wb-textarea',
-        rows: '2',
-        value: d.summary,
-        placeholder: '补充要点或验收口径（可选）',
-        attrs: { 'aria-label': '编辑待办要点' },
-        onInput: (e) => { d.summary = e.target.value },
-      })
-      return el('div', { class: 'wb-todo-inline-edit' },
-        titleInput,
-        sumInput,
-        el('div', { class: 'wb-section-head' },
-          el('select', {
-            class: 'wb-select',
-            style: { width: 'auto', height: '28px', fontSize: '12px' },
-            attrs: { 'aria-label': '编辑优先级' },
-            onChange: (e) => { d.priority = Number(e.target.value) },
-          },
-            el('option', { value: '1', selected: Number(d.priority) <= 1, text: '常规' }),
-            el('option', { value: '2', selected: Number(d.priority) === 2, text: '重要' }),
-            el('option', { value: '3', selected: Number(d.priority) >= 3, text: '紧急' }),
-          ),
-          el('div', { class: 'wb-action-row' },
-            el('button', {
-              class: 'wb-btn is-ghost is-sm',
-              type: 'button',
-              text: '取消',
-              onClick: () => { state.todoEditingId = null; renderMain() },
-            }),
-            el('button', {
-              class: 'wb-btn is-primary is-sm',
-              type: 'button',
-              disabled: isBusy,
-              text: '保存',
-              onClick: () => {
-                const nextTitle = d.title.trim()
-                if (!nextTitle) { toast('标题不能为空'); return }
-                void patchDailyTodo(item.todoId, {
-                  title: nextTitle,
-                  summary: d.summary.trim(),
-                  priority: Number(d.priority) || 1,
-                }, '已保存待办')
-              },
-            }),
-          ),
-        ),
-      )
-    })() : null
+    const editBox = isEditing ? renderTodoEditBox(item, isBusy) : null
 
     return el('article', {
       class: rowCls,
@@ -4492,6 +4863,8 @@ export function mountWorkbench(element, options = {}) {
         wbTodoId: item.todoId,
         wbTodoBucket: 'daily',
         wbTodoOrigin: item.origin,
+        wbTodoCategory: rec?.category || item.category || 'work',
+        wbTodoUrgency: rec?.urgency || item.urgency || 'today',
         wbLabel: item.title,
       },
     },
@@ -4506,16 +4879,19 @@ export function mountWorkbench(element, options = {}) {
         }),
         el('div', { class: 'wb-todo-body' },
           el('div', { class: 'wb-todo-title-line' },
+            item.pinned ? el('span', { class: 'wb-todo-pin', attrs: { title: '已置顶', 'aria-label': '已置顶' } }, svgIcon(ICONS.pin, 14)) : null,
+            el('span', { class: 'wb-todo-title', text: item.title }),
+            el('span', { class: `wb-origin-tag ${cat.cls}`, text: cat.label }),
+            (rec?.urgency === 'now' || rec?.urgency === 'next' || item.priority >= 2) ? el('span', {
+              class: `wb-origin-tag ${urg.cls}`,
+              text: urg.label,
+            }) : null,
             el('span', { class: `wb-origin-tag ${origin.cls}`, text: origin.label }),
             item.metadata?.planDayLabel ? el('span', { class: 'wb-pill', text: item.metadata.planDayLabel }) : null,
             item.origin === 'plan_generated' && item.metadata?.templateTitle ? el('span', { class: 'wb-origin-tag', text: item.metadata.templateTitle }) : null,
-            item.priority >= 2 ? el('span', {
-              class: 'wb-origin-tag is-priority-high',
-              text: item.priority >= 3 ? '紧急' : '重要',
-            }) : null,
+            (rec?.timeWindow || item.timeWindow) ? el('span', { class: 'wb-origin-tag', text: rec?.timeWindow || item.timeWindow }) : null,
             item.metadata?.carriedOver ? el('span', { class: 'wb-origin-tag', text: '滚存' }) : null,
             isSnoozed ? el('span', { class: 'wb-origin-tag', text: '暂缓' }) : null,
-            el('span', { class: 'wb-todo-title', text: item.title }),
             arr(item.metadata?.checklist).length > 0 ? el('span', {
               class: 'wb-hint wb-num',
               text: `${arr(item.metadata.checklist).filter((s) => s.done).length}/${arr(item.metadata.checklist).length}`,
@@ -4528,7 +4904,8 @@ export function mountWorkbench(element, options = {}) {
             }) : null,
             item.workspaceName ? el('span', { class: 'wb-pill', text: item.workspaceName }) : null,
           ),
-          item.summary ? el('p', { class: 'wb-todo-summary', text: item.summary }) : null,
+          whyNowText ? el('p', { class: 'wb-todo-summary', text: whyNowText }) : null,
+          nextStepText && nextStepText !== whyNowText ? el('p', { class: 'wb-todo-nextstep', text: `下一步：${nextStepText}` }) : null,
           arr(item.metadata?.checklist).length > 0 ? el('div', { class: 'wb-todo-checklist', dataset: { wbTodoChecklist: item.todoId } },
             ...arr(item.metadata.checklist).map((step, stepIdx) => el('label', { class: `wb-todo-step${step.done ? ' is-done' : ''}` },
               el('input', {
@@ -4546,72 +4923,209 @@ export function mountWorkbench(element, options = {}) {
           ) : null,
         ),
         el('div', { class: 'wb-todo-actions' },
-          !isSnoozed ? el('button', {
+          linkedSessionId && openSession ? el('button', {
             class: 'wb-btn is-subtle is-sm',
             type: 'button',
-            disabled: isBusy,
-            attrs: { title: '移入正在推进区并生成实时回调键' },
-            text: '开始推进',
-            onClick: () => void patchDailyTodo(item.todoId, { bucket: 'in_progress', status: 'in_progress' }, `已移入推进区「${item.title}」`),
+            text: '会话 ↗',
+            onClick: () => openSession(linkedSessionId),
           }) : null,
-          !isSnoozed && (workspaces.length > 0 || item.workspacePath) ? el('button', {
-            class: 'wb-btn is-ghost is-sm',
+          isSnoozed ? el('button', {
+            class: 'wb-btn is-ghost is-sm wb-todo-start',
             type: 'button',
             disabled: isBusy,
-            attrs: { title: '创建受管工单并自动派发 Worker 会话执行' },
-            text: '派单',
-            onClick: () => void promoteDailyTodo(item),
-          }) : null,
-          el('button', {
-            class: `wb-pin-btn${item.pinned ? ' is-pinned' : ''}`,
-            type: 'button',
-            disabled: isBusy,
-            text: item.pinned ? '★' : '☆',
-            attrs: { title: item.pinned ? '取消置顶' : '置顶到今日最前', 'aria-label': `${item.pinned ? '取消置顶' : '置顶'}「${item.title}」` },
-            onClick: () => void patchDailyTodo(item.todoId, { pinned: !item.pinned }, item.pinned ? '已取消置顶' : '已置顶'),
-          }),
-          el('button', {
-            class: 'wb-icon-btn is-sm',
-            type: 'button',
-            disabled: isBusy,
-            attrs: { title: '编辑', 'aria-label': `编辑「${item.title}」` },
-            onClick: () => {
-              if (state.todoEditingId === item.todoId) {
-                state.todoEditingId = null
-              } else {
-                state.todoEditingId = item.todoId
-                state.todoEditDraft = { title: item.title, summary: item.summary || '', priority: item.priority ?? 1 }
-              }
-              renderMain()
-            },
-          }, svgIcon(ICONS.edit, 13)),
-          el('button', {
-            class: 'wb-btn is-ghost is-sm',
-            type: 'button',
-            disabled: isBusy,
-            text: isSnoozed ? '恢复' : '暂缓',
-            onClick: () => void patchDailyTodo(
-              item.todoId,
-              isSnoozed ? { snoozeUntil: null, status: 'open' } : { snoozeUntil: nextMorningIso() },
-              isSnoozed ? '已恢复到今日待办' : '已暂缓至明天',
-            ),
-          }),
-          bridge ? el('button', {
-            class: 'wb-icon-btn is-sm',
-            type: 'button',
-            attrs: { title: '带入右侧小助理聊', 'aria-label': `和小助理聊「${item.title}」` },
-            onClick: () => sendTodoToAssistant(item),
-          }, svgIcon(ICONS.chat, 13)) : null,
-          el('button', {
-            class: 'wb-icon-btn is-sm',
-            type: 'button',
-            disabled: isBusy,
-            attrs: { title: '删除', 'aria-label': `删除「${item.title}」` },
-            onClick: () => void removeDailyTodo(item),
-          }, svgIcon(ICONS.trash, 13)),
+            attrs: { title: '恢复到今日建议' },
+            onClick: () => void patchDailyTodo(item.todoId, { snoozeUntil: null, status: 'open' }, '已恢复到今日建议'),
+          }, svgIcon(ICONS.undo, 12), '恢复') : null,
+          todoMoreButton(item),
         ),
       ),
-      editBox,
+      editBox || todoExtraActions(item, workspaces),
+    )
+  }
+
+  function renderScheduleAdviceRow(rec) {
+    const targetId = rec.todoId || rec.recId
+    const isBusy = Boolean(state.busy[`todo:${targetId}`])
+    const cat = categoryMeta(rec.category)
+    const urg = urgencyMeta(rec.urgency)
+    return el('article', {
+      class: `wb-todo-row${rec.urgency === 'now' ? ' is-attention' : ''}`,
+      dataset: {
+        wbSurface: rec.recId,
+        wbTodoOrigin: rec.origin || rec.sourceChannel,
+        wbTodoCategory: rec.category || 'work',
+        wbTodoUrgency: rec.urgency || 'today',
+        wbLabel: rec.title,
+      },
+    },
+      el('div', { class: 'wb-todo-row-main' },
+        el('div', { class: 'wb-todo-body' },
+          el('div', { class: 'wb-todo-title-line' },
+            el('span', { class: 'wb-todo-title', text: rec.title }),
+            el('span', { class: `wb-origin-tag ${cat.cls}`, text: cat.label }),
+            el('span', { class: `wb-origin-tag ${urg.cls}`, text: urg.label }),
+            el('span', { class: 'wb-origin-tag', text: sourceChannelLabel(rec) }),
+            rec.timeWindow ? el('span', { class: 'wb-pill', text: rec.timeWindow }) : null,
+            rec.domainName ? el('span', { class: 'wb-pill', text: rec.domainName }) : null,
+          ),
+          rec.whyNow ? el('p', { class: 'wb-todo-summary', text: rec.whyNow }) : null,
+          rec.nextStep && rec.nextStep !== rec.whyNow ? el('p', { class: 'wb-todo-nextstep', text: `下一步：${rec.nextStep}` }) : null,
+        ),
+        el('div', { class: 'wb-todo-actions' },
+          rec.sessionId && openSession ? el('button', {
+            class: 'wb-btn is-subtle is-sm',
+            type: 'button',
+            text: '会话 ↗',
+            onClick: () => openSession(rec.sessionId),
+          }) : null,
+          bridge ? el('button', {
+            class: 'wb-btn is-ghost is-sm',
+            type: 'button',
+            text: '小助理',
+            onClick: () => sendRecommendationToAssistant(rec),
+          }) : null,
+          el('button', {
+            class: 'wb-btn is-ghost is-sm',
+            type: 'button',
+            disabled: isBusy,
+            text: '跳过',
+            onClick: () => void submitTodoFeedback(targetId, 'skip', { title: rec.title, successMsg: `已跳过「${rec.title}」` }),
+          }),
+        ),
+      ),
+    )
+  }
+
+  function renderNextStepHeroCard(rec, workspaces, timeContext) {
+    if (!rec) return null
+    const targetId = rec.todoId || rec.recId
+    const isBusy = Boolean(state.busy[`todo:${targetId}`])
+    const cat = categoryMeta(rec.category)
+    const urg = urgencyMeta(rec.urgency)
+    const hour = Number(timeContext?.hour ?? 12)
+    const deferAction = hour < 18 ? 'defer_evening' : 'defer_tomorrow'
+    const deferLabel = hour < 18 ? '推到今晚' : '推到明天'
+
+    const completeAction = rec.todoId
+      ? () => void patchDailyTodo(rec.todoId, { status: 'done', bucket: 'done' }, `已完成「${rec.title}」`, {
+        actionLabel: '撤销',
+        onAction: () => patchDailyTodo(rec.todoId, { status: rec.bucket === 'in_progress' ? 'in_progress' : 'open', bucket: rec.bucket || 'daily' }, `已恢复「${rec.title}」`),
+      })
+      : () => void submitTodoFeedback(targetId, 'skip', { title: rec.title, successMsg: `已处理「${rec.title}」` })
+
+    let primaryBtn
+    if (rec.sessionId && openSession) {
+      primaryBtn = el('button', {
+        class: 'wb-btn is-primary is-sm',
+        type: 'button',
+        text: rec.waitReason === 'approval' ? '去审批 ↗' : '进入会话 ↗',
+        onClick: () => openSession(rec.sessionId),
+      })
+    } else if (rec.ticketId && rec.ticket && rec.isTriage) {
+      primaryBtn = el('button', {
+        class: 'wb-btn is-primary is-sm',
+        type: 'button',
+        text: '处理工单',
+        onClick: () => navigateTo('tickets', { ticketId: rec.ticketId }),
+      })
+    } else if (rec.matterId && rec.actionKind === 'resolve_matter') {
+      primaryBtn = el('button', {
+        class: 'wb-btn is-primary is-sm',
+        type: 'button',
+        text: '查看并拍板',
+        onClick: () => navigateTo('matter', { matterId: rec.matterId }),
+      })
+    } else if (bridge && rec.actionKind === 'ask_assistant') {
+      primaryBtn = el('button', {
+        class: 'wb-btn is-primary is-sm',
+        type: 'button',
+        text: '带入小助理推进',
+        onClick: () => sendRecommendationToAssistant(rec),
+      })
+    } else {
+      primaryBtn = el('button', {
+        class: 'wb-btn is-primary is-sm',
+        type: 'button',
+        disabled: isBusy,
+        text: '已完成',
+        onClick: completeAction,
+      })
+    }
+
+    const showSecondaryComplete = Boolean(primaryBtn.textContent !== '已完成')
+    const checklist = arr(rec.todo?.metadata?.checklist)
+    const isEditing = Boolean(rec.todoId && state.todoEditingId === rec.todoId)
+
+    return el('section', {
+      class: `wb-next-hero${rec.urgency === 'now' ? ' is-now' : ''}${rec.category === 'life' ? ' is-life' : ''}`,
+      dataset: {
+        wbNextHero: 'true',
+        wbSurface: rec.todoId ? `todo:${rec.todoId}` : rec.recId,
+        wbTodoId: rec.todoId || '',
+        wbTodoCategory: rec.category || 'work',
+        wbTodoUrgency: rec.urgency || 'today',
+        wbLabel: rec.title,
+      },
+    },
+      el('div', { class: 'wb-next-hero-kicker' },
+        el('span', { class: 'wb-next-hero-label' }, svgIcon(ICONS.sparkle, 14), '此刻最建议先做'),
+        el('div', { class: 'wb-next-hero-tags' },
+          el('span', { class: `wb-origin-tag ${urg.cls}`, text: urg.label }),
+          el('span', { class: `wb-origin-tag ${cat.cls}`, text: cat.label }),
+          el('span', { class: 'wb-origin-tag', text: sourceChannelLabel(rec) }),
+          rec.workspaceName ? el('span', { class: 'wb-pill', text: rec.workspaceName }) : null,
+          !rec.workspaceName && rec.domainName ? el('span', { class: 'wb-pill', text: rec.domainName }) : null,
+          rec.timeWindow ? el('span', { class: 'wb-hint', text: rec.timeWindow }) : null,
+          rec.estimatedMinutes ? el('span', { class: 'wb-hint wb-num', text: `约 ${rec.estimatedMinutes} 分钟` }) : null,
+        ),
+      ),
+      el('h3', { class: 'wb-next-hero-title', text: rec.title }),
+      rec.whyNow ? el('p', { class: 'wb-next-hero-why', text: rec.whyNow }) : null,
+      rec.nextStep && rec.nextStep !== rec.whyNow
+        ? el('p', { class: 'wb-next-hero-step', text: `建议动作：${rec.nextStep}` })
+        : null,
+      checklist.length > 0 && rec.todoId ? el('div', { class: 'wb-todo-checklist', dataset: { wbTodoChecklist: rec.todoId } },
+        ...checklist.map((step, stepIdx) => el('label', { class: `wb-todo-step${step.done ? ' is-done' : ''}` },
+          el('input', {
+            type: 'checkbox',
+            checked: Boolean(step.done),
+            disabled: isBusy,
+            attrs: { 'aria-label': `步骤「${step.text}」` },
+            onChange: () => {
+              const nextList = checklist.map((s, i) => (i === stepIdx ? { text: s.text, done: !s.done } : { text: s.text, done: Boolean(s.done) }))
+              void patchDailyTodo(rec.todoId, { checklist: nextList })
+            },
+          }),
+          el('span', { text: step.text }),
+        )),
+      ) : null,
+      el('div', { class: 'wb-next-hero-actions' },
+        primaryBtn,
+        showSecondaryComplete ? el('button', {
+          class: 'wb-btn is-subtle is-sm',
+          type: 'button',
+          disabled: isBusy,
+          attrs: { 'aria-label': `完成「${rec.title}」` },
+          text: '标为完成',
+          onClick: completeAction,
+        }) : null,
+        el('button', {
+          class: 'wb-btn is-ghost is-sm',
+          type: 'button',
+          disabled: isBusy,
+          text: '不急',
+          onClick: () => void submitTodoFeedback(targetId, 'not_urgent', { title: rec.title, successMsg: '已标为不急，已切到下一条建议' }),
+        }),
+        el('button', {
+          class: 'wb-btn is-ghost is-sm',
+          type: 'button',
+          disabled: isBusy,
+          text: deferLabel,
+          onClick: () => void submitTodoFeedback(targetId, deferAction, { title: rec.title, successMsg: `已${deferLabel}` }),
+        }),
+        rec.todo ? todoMoreButton(rec.todo) : null,
+      ),
+      rec.todo ? (isEditing ? renderTodoEditBox(rec.todo, isBusy) : todoExtraActions(rec.todo, workspaces)) : null,
     )
   }
 
@@ -4650,10 +5164,10 @@ export function mountWorkbench(element, options = {}) {
       el('div', { class: 'wb-todo-row-main' },
         el('div', { class: 'wb-todo-body' },
           el('div', { class: 'wb-todo-title-line' },
-            el('span', { class: `wb-origin-tag ${origin.cls}`, text: origin.label }),
-            el('span', { class: `wb-pill ${stMeta.pillCls}`, text: stMeta.label }),
-            item.workspaceName ? el('span', { class: 'wb-pill', text: item.workspaceName }) : null,
             el('span', { class: 'wb-todo-title', text: item.title }),
+            el('span', { class: `wb-pill ${stMeta.pillCls}`, text: stMeta.label }),
+            el('span', { class: `wb-origin-tag ${origin.cls}`, text: origin.label }),
+            item.workspaceName ? el('span', { class: 'wb-pill', text: item.workspaceName }) : null,
             renderMiniProgress(item, stMeta),
             ageText ? el('span', { class: 'wb-hint wb-num', text: ageText }) : null,
           ),
@@ -4676,33 +5190,49 @@ export function mountWorkbench(element, options = {}) {
             text: '标为完成',
             onClick: markDone,
           }),
-          item.callbackKey ? el('button', {
-            class: `wb-btn is-ghost is-sm${showCallback ? ' is-subtle' : ''}`,
-            type: 'button',
-            text: '回调',
-            attrs: { title: '查看或复制实时进度回调命令' },
-            onClick: () => {
-              if (state.todoCallbackOpenIds.has(item.todoId)) state.todoCallbackOpenIds.delete(item.todoId)
-              else state.todoCallbackOpenIds.add(item.todoId)
-              renderMain()
-            },
-          }) : null,
-          bridge ? el('button', {
-            class: 'wb-icon-btn is-sm',
-            type: 'button',
-            attrs: { title: '带入小助理聊', 'aria-label': `和小助理聊「${item.title}」` },
-            onClick: () => sendTodoToAssistant(item),
-          }, svgIcon(ICONS.chat, 13)) : null,
-          el('button', {
-            class: 'wb-icon-btn is-sm',
-            type: 'button',
-            disabled: isBusy,
-            attrs: { title: '移除', 'aria-label': `移除「${item.title}」` },
-            onClick: () => void removeDailyTodo(item),
-          }, svgIcon(ICONS.trash, 13)),
+          todoMoreButton(item),
         ),
       ),
+      todoExtraActions(item),
       showCallback ? renderCallbackSnippet(item) : null,
+    )
+  }
+
+  function resetProgressFilters() {
+    state.todayFilter = 'all'
+    state.todoProgressChannel = 'all'
+    state.todoProgressWorkspace = 'all'
+    state.todoHealthyExpanded = false
+  }
+
+  function renderTodayFilters({ recommendations, done, counts }) {
+    const nowCount = recommendations.filter((r) => r.urgency === 'now').length
+    const workCount = recommendations.filter((r) => r.category !== 'life').length
+    const lifeCount = recommendations.filter((r) => r.category === 'life').length
+    const options = [
+      ['all', '全部', ICONS.layers, recommendations.length],
+      ['now', '立刻处理', ICONS.alert, nowCount],
+      ['work', '工作', ICONS.folder, workCount],
+      ['life', '生活', ICONS.calendar, lifeCount],
+      ['done', '已完成', ICONS.checked, done.length],
+    ]
+    return el('div', { class: 'wb-today-filters', attrs: { role: 'group', 'aria-label': '今日下一步筛选' } },
+      ...options.map(([id, label, icon, count]) => el('button', {
+        type: 'button',
+        class: `wb-today-filter${id === 'now' && count ? ' has-alert' : ''}`,
+        dataset: { wbTodayFilter: id, focusKey: `today-filter-${id}` },
+        attrs: { 'aria-pressed': state.todayFilter === id },
+        onClick: () => {
+          resetProgressFilters()
+          state.todayFilter = id
+          if (id === 'done') state.todoDoneExpanded = true
+          renderMain()
+          mainEl.scrollTop = 0
+        },
+      }, svgIcon(icon, 15), label,
+      count !== undefined ? el('span', { class: 'wb-num', text: count }) : null,
+      id === 'done' && counts.doneUnreadFindings > 0
+        ? el('span', { class: 'wb-dot is-stale', attrs: { 'aria-label': `${counts.doneUnreadFindings} 条未读发现` } }) : null)),
     )
   }
 
@@ -4715,6 +5245,7 @@ export function mountWorkbench(element, options = {}) {
       daily: [],
       inProgress: [],
       done: [],
+      nextStepPlan: null,
       templates: [],
       counts: {},
       workspaceCounts: {},
@@ -4727,7 +5258,7 @@ export function mountWorkbench(element, options = {}) {
 
     if (!cfg.provider || !cfg.model) {
       blocks.push(el('div', { class: 'wb-banner is-info' },
-        el('span', { text: '尚未配置后台模型，当前展示例行任务、手动待办与实时推进项' }),
+        el('span', { text: '尚未配置分析模型，当前基于实时会话、日历与已有待办给出确定性排序' }),
         el('button', { class: 'wb-btn is-primary is-sm', type: 'button', text: '去配置', onClick: () => openSettingsModal('model') }),
       ))
     }
@@ -4769,59 +5300,208 @@ export function mountWorkbench(element, options = {}) {
       ))
     }
 
-    // ── 顶部日期与每小时节奏头 ──
+    const allDaily = arr(dailySnap.daily)
+    const allInProgress = arr(dailySnap.inProgress)
+    const allDone = arr(dailySnap.done)
+    const plan = dailySnap.nextStepPlan ?? {
+      timeContext: null,
+      situationSummary: '',
+      recommendations: [],
+      backgroundActive: allInProgress.filter((t) => !t.isTriage),
+      scheduleContext: { supported: false, events: [], reminders: [] },
+    }
+    const allRecommendations = arr(plan.recommendations)
+    const backgroundActive = arr(plan.backgroundActive)
+    const scheduleCtx = plan.scheduleContext ?? { supported: false, events: [], reminders: [] }
+    const feishuCtx = plan.feishuContext ?? { available: false, status: 'not_installed', events: [], conversations: [], missingScopes: [], pendingAuth: null }
+    const mergedEvents = arr(plan.mergedCalendarEvents ?? scheduleCtx.events)
+    const timeCtx = plan.timeContext
+
+    const needsScheduleAuth = Boolean(
+      scheduleCtx.supported
+      && (sched.includeAppleCalendar !== false || sched.includeAppleReminders !== false)
+      && scheduleCtx.calendarStatus !== 'authorized'
+      && scheduleCtx.remindersStatus !== 'authorized'
+      && (scheduleCtx.calendarStatus === 'permission_required' || scheduleCtx.remindersStatus === 'permission_required')
+      && !state.todoSchedulePromptDismissed,
+    )
+    if (needsScheduleAuth) {
+      blocks.push(el('div', { class: 'wb-banner is-info', dataset: { wbScheduleAuthBanner: 'true' } },
+        el('span', { text: '接入本机 macOS 日历与提醒事项，可把今天日程与生活提醒纳入下一步建议排序' }),
+        el('div', { class: 'wb-action-row' },
+          el('button', {
+            class: 'wb-btn is-primary is-sm',
+            type: 'button',
+            disabled: Boolean(state.busy.authorizeSchedule),
+            text: state.busy.authorizeSchedule ? '授权同步中…' : '授权并同步',
+            onClick: () => void authorizeAppleSchedule(),
+          }),
+          el('button', {
+            class: 'wb-btn is-ghost is-sm',
+            type: 'button',
+            text: '暂不',
+            onClick: () => { state.todoSchedulePromptDismissed = true; renderMain() },
+          }),
+        ),
+      ))
+    }
+
+    const feishuHasPendingAuth = Boolean(feishuCtx.pendingAuth?.verificationUrl)
+    const feishuNeedsScope = feishuCtx.status === 'authorized' && arr(feishuCtx.missingScopes).length > 0
+    const needsFeishuAuth = Boolean(
+      feishuCtx.available
+      && (sched.includeFeishuCalendar !== false || sched.includeFeishuIm !== false)
+      && (feishuCtx.status === 'login_required' || feishuNeedsScope || feishuHasPendingAuth)
+      && !state.todoFeishuPromptDismissed,
+    )
+    if (needsFeishuAuth) {
+      blocks.push(el('div', { class: 'wb-banner is-info', dataset: { wbFeishuAuthBanner: 'true' } },
+        el('span', {
+          text: feishuHasPendingAuth
+            ? '请在浏览器中完成飞书只读授权，确认后点击右侧同步日历与对话'
+            : feishuNeedsScope
+              ? '飞书日历或对话缺少部分只读权限，补充授权后即可自动纳入排序'
+              : '接入飞书日历与近期重要对话，可将飞书会议和待回复单聊/@提及纳入下一步建议',
+        }),
+        el('div', { class: 'wb-action-row' },
+          feishuHasPendingAuth ? el('a', {
+            class: 'wb-btn is-subtle is-sm',
+            attrs: {
+              href: feishuCtx.pendingAuth.verificationUrl,
+              target: '_blank',
+              rel: 'noopener noreferrer',
+            },
+            text: '打开授权页 ↗',
+          }) : null,
+          feishuHasPendingAuth
+            ? el('button', {
+              class: 'wb-btn is-primary is-sm',
+              type: 'button',
+              disabled: Boolean(state.busy.feishuAuth),
+              text: state.busy.feishuAuth ? '同步中…' : '我已授权，立即同步',
+              onClick: () => void completeFeishuAuth(),
+            })
+            : el('button', {
+              class: 'wb-btn is-primary is-sm',
+              type: 'button',
+              disabled: Boolean(state.busy.feishuAuth),
+              text: state.busy.feishuAuth ? '正在生成授权…' : '飞书授权并同步',
+              onClick: () => void startFeishuAuth(),
+            }),
+          el('button', {
+            class: 'wb-btn is-ghost is-sm',
+            type: 'button',
+            text: '暂不',
+            onClick: () => { state.todoFeishuPromptDismissed = true; renderMain() },
+          }),
+        ),
+      ))
+    }
+
     const isRefreshing = Boolean(state.busy.refreshTodos || sched.running)
-    const syncMetaText = isRefreshing
-      ? '正在整理今日待办…'
-      : sched.enabled === false
-        ? '定时自动整理已关闭'
-        : sched.inQuietHours
-          ? `静默时段 · 下次 ${formatClockTime(sched.nextScheduledAt)}`
-          : [
-            sched.lastRunAt
-              ? `上次整理 ${formatClockTime(sched.lastRunAt)}${sched.lastRunStatus === 'reused' ? '（无变化）' : ''}`
-              : '每小时整点自动整理',
-            sched.nextScheduledAt ? `下次 ${formatClockTime(sched.nextScheduledAt)}` : '',
-          ].filter(Boolean).join(' · ')
+    const scheduleLabel = sched.intervalMinutes && sched.intervalMinutes !== 60
+      ? `每 ${sched.intervalMinutes} 分钟评估` : '每小时评估'
+    const syncMetaText = isRefreshing ? '正在评估下一步…'
+      : sched.enabled === false ? '自动评估已关闭'
+      : !cfg.model || !cfg.provider ? '自动评估需要分析模型'
+      : [
+        sched.backoffUntil ? '评估失败' : sched.inQuietHours ? '静默中' : scheduleLabel,
+        sched.nextScheduledAt ? `${sched.backoffUntil ? '重试' : '下次'} ${formatClockTime(sched.nextScheduledAt)}` : '',
+      ].filter(Boolean).join(' · ')
 
     blocks.push(el('div', { class: 'wb-today-head', dataset: { wbTodayHead: 'true' } },
       el('div', { class: 'wb-today-head-left' },
-        el('h2', { class: 'wb-today-date', text: formatTodayHeading(dailySnap.day) }),
-        el('span', { class: 'wb-today-sync-meta' },
-          el('span', { class: `wb-dot${isRefreshing ? ' is-running' : ''}` }),
-          el('span', { text: syncMetaText }),
+        el('div', { class: 'wb-today-heading' },
+          el('h2', { class: 'wb-today-date', text: '今日下一步' }),
+          dailySnap.day ? el('span', { class: 'wb-today-day' },
+            svgIcon(ICONS.calendar, 14),
+            [formatTodayHeading(dailySnap.day), timeCtx?.dayPartLabel ? `${timeCtx.dayPartLabel} ${timeCtx.clock || ''}`.trim() : ''].filter(Boolean).join(' · '),
+          ) : null,
         ),
+        el('button', {
+          class: 'wb-today-sync-meta',
+          type: 'button',
+          dataset: { wbTodoSettings: 'true' },
+          attrs: {
+            title: [sched.lastRunAt ? `上次评估 ${formatClockTime(sched.lastRunAt)}` : '', '设置个人节奏、日历与评估规则'].filter(Boolean).join(' · '),
+            'aria-label': `${syncMetaText}，设置个人节奏与评估规则`,
+          },
+          onClick: () => openSettingsModal('daily'),
+        }, svgIcon(ICONS.clock, 13), syncMetaText, svgIcon(ICONS.sliders, 13)),
       ),
       el('div', { class: 'wb-action-row' },
         el('button', {
-          class: 'wb-btn is-subtle is-sm',
+          class: 'wb-btn',
           type: 'button',
           attrs: { 'aria-label': '管理每日计划与助理代办' },
           dataset: { wbOpenPlansBtn: 'true' },
           onClick: () => openTodoTemplatesModal('user'),
-        }, svgIcon(ICONS.repeat, 12), `计划与代办${Number(counts.templatesEnabled ?? 0) > 0 ? ` (${counts.templatesEnabled})` : ''}`),
+        }, svgIcon(ICONS.repeat, 14), '计划与代办', counts.templatesEnabled ? el('span', { class: 'wb-num', text: counts.templatesEnabled }) : null),
         el('button', {
-          class: 'wb-btn is-subtle is-sm',
+          class: `wb-btn is-subtle${isRefreshing ? ' wb-spin' : ''}`,
           type: 'button',
+          attrs: { 'aria-label': '刷新今日待办' },
           disabled: isRefreshing,
           onClick: () => void runRefreshDailyTodos(),
-        }, svgIcon(ICONS.sync, 12), isRefreshing ? '整理中…' : '立即整理'),
+        }, svgIcon(isRefreshing ? ICONS.sync : ICONS.sparkle, 15), isRefreshing ? '评估中…' : '重新评估'),
       ),
     ))
 
-    // ── 分区 1：每日任务（今日待办） ──
-    const allDaily = arr(dailySnap.daily)
-    const visibleDaily = state.todoShowSnoozed ? allDaily : allDaily.filter((t) => t.status !== 'snoozed')
+    // 今日日程与提醒紧凑条（合并本机 macOS 日历 + 飞书日历 + 提醒事项）
+    const scheduleChips = [
+      ...mergedEvents.slice(0, 5).map((ev) => ({
+        kind: 'event',
+        urgent: ev.timingState === 'ongoing' || ev.timingState === 'starting_soon',
+        label: `${ev.source === 'feishu' ? '飞书 · ' : ''}${ev.isAllDay ? '全天' : (ev.startAt ? formatClockTime(ev.startAt) : '')} ${ev.title}`.trim(),
+      })),
+      ...arr(scheduleCtx.reminders).slice(0, 3).map((rem) => ({
+        kind: 'reminder',
+        urgent: rem.timingState === 'overdue' || rem.timingState === 'due_soon',
+        label: `提醒：${rem.title}`,
+      })),
+    ]
+    if (scheduleChips.length > 0 && state.todayFilter !== 'done') {
+      blocks.push(el('div', { class: 'wb-schedule-strip', dataset: { wbScheduleStrip: 'true' } },
+        el('span', { class: 'wb-schedule-strip-label' }, svgIcon(ICONS.calendar, 13), '今日日程'),
+        ...scheduleChips.map((c) => el('span', {
+          class: `wb-schedule-chip${c.urgent ? ' is-urgent' : ''}`,
+          text: c.label,
+        })),
+      ))
+    }
+
+    blocks.push(renderTodayFilters({ recommendations: allRecommendations, done: allDone, counts }))
+
+    const filter = ['all', 'now', 'work', 'life', 'done'].includes(state.todayFilter) ? state.todayFilter : 'all'
+    const filteredRecs = filter === 'done'
+      ? []
+      : allRecommendations.filter((rec) => {
+        if (filter === 'now') return rec.urgency === 'now'
+        if (filter === 'work') return rec.category !== 'life'
+        if (filter === 'life') return rec.category === 'life'
+        return true
+      })
+
+    const heroRec = filter !== 'done' && filteredRecs.length > 0 ? filteredRecs[0] : null
+    const restRecs = heroRec ? filteredRecs.slice(1) : []
+    const snoozedDaily = state.todoShowSnoozed ? allDaily.filter((t) => t.status === 'snoozed') : []
+
+    if (heroRec) {
+      blocks.push(renderNextStepHeroCard(heroRec, workspaces, timeCtx))
+    }
+
+    // 快速记一条（工作 / 生活）
     const submitQuickAdd = () => {
       const title = state.todoQuickTitle.trim()
       if (!title) return
       const priority = Number(state.todoQuickPriority) || 1
       const asTemplate = Boolean(state.todoQuickAsTemplate)
+      const category = ['work', 'life'].includes(state.todoQuickCategory) ? state.todoQuickCategory : undefined
       void runBusy('createTodo', async () => {
         try {
           await api('/todos', {
             method: 'POST',
-            body: { title, priority, asTemplate },
+            body: { title, priority, asTemplate, ...(category ? { category } : {}) },
           })
           state.todoQuickTitle = ''
           state.todoQuickPriority = 1
@@ -4834,13 +5514,24 @@ export function mountWorkbench(element, options = {}) {
       })
     }
 
+    const addButton = el('button', {
+      class: 'wb-btn is-primary is-sm',
+      type: 'button',
+      disabled: state.busy.createTodo || !state.todoQuickTitle.trim(),
+      text: state.busy.createTodo ? '添加中…' : '添加',
+      onClick: submitQuickAdd,
+    })
     const quickInput = el('input', {
       class: 'wb-todo-quick-input',
       type: 'text',
       value: state.todoQuickTitle,
-      placeholder: '添加今日任务，回车创建…',
+      placeholder: '随手记一条工作或生活事，回车加入',
+      readOnly: Boolean(state.busy.createTodo),
       attrs: { 'aria-label': '添加今日任务' },
-      onInput: (e) => { state.todoQuickTitle = e.target.value },
+      onInput: (e) => {
+        state.todoQuickTitle = e.target.value
+        addButton.disabled = !state.todoQuickTitle.trim()
+      },
       onKeydown: (e) => {
         if (e.key === 'Enter' && !e.isComposing) {
           e.preventDefault?.()
@@ -4849,11 +5540,33 @@ export function mountWorkbench(element, options = {}) {
       },
     })
 
-    const dailySection = el('section', { class: 'wb-today-section', dataset: { wbTodaySection: 'daily' } },
+    const renderRecRow = (rec) => {
+      if (rec.origin === 'ticket' && rec.ticket && rec.isTriage) {
+        return renderTicketEntry(rec.ticket, { compactRow: state.density === 'compact' })
+      }
+      if (rec.todo && rec.bucket === 'in_progress') {
+        return renderProgressTodoRow(rec.todo, { isTriage: Boolean(rec.isTriage) })
+      }
+      if (rec.todo && rec.bucket === 'daily') {
+        return renderDailyTaskRow(rec.todo, workspaces, rec)
+      }
+      return renderScheduleAdviceRow(rec)
+    }
+
+    const listTitle = filter === 'now' ? '其余立刻处理'
+      : filter === 'work' ? '接下来工作建议'
+      : filter === 'life' ? '接下来生活建议'
+      : '接下来建议'
+
+    const visibleTicketsInRecs = filteredRecs.map((r) => r.ticket).filter(Boolean)
+    const triageBatchBar = filter !== 'done' && renderTicketBatchBar(ticketItems(), visibleTicketsInRecs)
+
+    const dailySection = filter !== 'done' && el('section', { class: 'wb-today-section', dataset: { wbTodaySection: 'daily' } },
       el('div', { class: 'wb-today-section-head' },
         el('h3', { class: 'wb-today-section-title' },
-          el('span', { text: '每日任务' }),
-          el('span', { class: 'wb-today-count wb-num', text: String(counts.daily ?? visibleDaily.length) }),
+          svgIcon(ICONS.checklist, 17),
+          el('span', { text: listTitle }),
+          el('span', { class: 'wb-today-count wb-num', text: String(restRecs.length) }),
         ),
         el('div', { class: 'wb-action-row' },
           Number(counts.dailySnoozed ?? 0) > 0 ? el('button', {
@@ -4866,8 +5579,17 @@ export function mountWorkbench(element, options = {}) {
         ),
       ),
       el('div', { class: 'wb-todo-quick-add', dataset: { wbTodoQuickAdd: 'true' } },
-        quickInput,
+        el('div', { class: 'wb-todo-quick-entry' }, svgIcon(ICONS.plus, 17), quickInput),
         el('div', { class: 'wb-todo-quick-controls' },
+          el('select', {
+            class: 'wb-select-pill',
+            attrs: { 'aria-label': '新任务分类' },
+            onChange: (e) => { state.todoQuickCategory = e.target.value || 'auto' },
+          },
+            el('option', { value: 'auto', selected: state.todoQuickCategory === 'auto', text: '自动分类' }),
+            el('option', { value: 'work', selected: state.todoQuickCategory === 'work', text: '工作' }),
+            el('option', { value: 'life', selected: state.todoQuickCategory === 'life', text: '生活' }),
+          ),
           el('select', {
             class: 'wb-select-pill',
             attrs: { 'aria-label': '新任务优先级' },
@@ -4880,235 +5602,223 @@ export function mountWorkbench(element, options = {}) {
           el('button', {
             class: 'wb-chip',
             type: 'button',
-            text: '设为例行',
-            attrs: { 'aria-pressed': String(state.todoQuickAsTemplate), title: '勾选后每天自动生成此任务' },
-            onClick: () => { state.todoQuickAsTemplate = !state.todoQuickAsTemplate; renderMain() },
-          }),
-          el('button', {
-            class: 'wb-btn is-primary is-sm',
-            type: 'button',
-            disabled: Boolean(state.busy.createTodo),
-            text: state.busy.createTodo ? '添加中…' : '添加',
-            onClick: submitQuickAdd,
-          }),
+            attrs: { 'aria-pressed': state.todoQuickAsTemplate, 'aria-label': '设为例行', title: '每天自动生成此任务' },
+            onClick: () => {
+              state.todoQuickAsTemplate = !state.todoQuickAsTemplate
+              renderMain()
+              mainEl.querySelector?.('.wb-todo-quick-input')?.focus?.()
+            },
+          }, svgIcon(ICONS.repeat, 13), state.todoQuickAsTemplate ? '每日重复' : '设为例行'),
+          addButton,
         ),
       ),
-      visibleDaily.length
+      triageBatchBar,
+      (restRecs.length || snoozedDaily.length)
         ? el('div', { class: 'wb-todo-list', dataset: { wbTodoDailyList: 'true' } },
-          ...visibleDaily.map((item) => renderDailyTaskRow(item, workspaces)),
+          ...restRecs.map(renderRecRow),
+          ...snoozedDaily.map((item) => renderDailyTaskRow(item, workspaces)),
         )
-        : el('div', { class: 'wb-empty' },
-          el('strong', { style: { color: 'var(--wb-ink)' }, text: '今日暂无待办任务' }),
-          el('span', { class: 'wb-hint', text: '上方回车可快速记录，或点击「立即整理」从近期会议与工作脉络中提炼' }),
+        : el('div', { class: 'wb-today-empty', dataset: { wbTodoDailyList: 'true' } },
+          svgIcon(ICONS.checklist, 22),
+          el('span', {
+            text: heroRec
+              ? '其余事项已清空，先专注上面这条即可'
+              : (counts.dailySnoozed ? '当前任务均已暂缓' : '暂无待处理建议，随手记一条或点「重新评估」'),
+          }),
         ),
     )
-    blocks.push(dailySection)
 
-    // ── 分区 2：正在推进的工作（三通道实时回调：受管工单 + 手开会话 + 外部回调） ──
-    const allInProgress = arr(dailySnap.inProgress)
-    const wsEntries = Object.entries(dailySnap.workspaceCounts ?? {}).sort((a, b) => b[1] - a[1])
-    let filteredProgress = allInProgress
-    if (state.todoProgressFilter === 'triage') {
-      filteredProgress = filteredProgress.filter((t) => t.isTriage)
-    } else if (state.todoProgressFilter === 'healthy') {
-      filteredProgress = filteredProgress.filter((t) => !t.isTriage)
-    }
-    if (state.todoProgressChannel !== 'all') {
-      filteredProgress = filteredProgress.filter((t) => t.origin === state.todoProgressChannel)
-    }
-    if (state.todoProgressWorkspace !== 'all') {
-      filteredProgress = filteredProgress.filter((t) => t.workspaceName === state.todoProgressWorkspace)
-    }
+    if (dailySection) blocks.push(dailySection)
 
-    const triageProgress = filteredProgress.filter((t) => t.isTriage)
-    const healthyProgress = filteredProgress.filter((t) => !t.isTriage)
-    const byOrigin = counts.inProgressByOrigin ?? {}
-    const activeOriginKinds = [
-      ['assistant_routine', `助理代办 ${byOrigin.assistant_routine ?? 0}`, Number(byOrigin.assistant_routine ?? 0)],
-      ['ticket', `工单 ${byOrigin.ticket ?? 0}`, Number(byOrigin.ticket ?? 0)],
-      ['session', `会话 ${byOrigin.session ?? 0}`, Number(byOrigin.session ?? 0)],
-      ['external', `回调 ${byOrigin.external ?? 0}`, Number(byOrigin.external ?? 0)],
-    ].filter((x) => x[2] > 0)
-
-    const progressBlocks = []
-    if (state.todoQuickProgressOpen) {
-      const pd = state.todoQuickProgressDraft
-      progressBlocks.push(el('div', { class: 'wb-ticket-create-box' },
-        el('div', { class: 'wb-form-row-2' },
-          el('input', {
-            class: 'wb-input',
-            type: 'text',
-            value: pd.title,
-            placeholder: '推进中任务名称（如：发布流水线 / 外部脚本）',
-            attrs: { 'aria-label': '外部推进任务名称' },
-            onInput: (e) => { pd.title = e.target.value },
-          }),
-          el('input', {
-            class: 'wb-input is-mono',
-            type: 'text',
-            value: pd.externalRef,
-            placeholder: '外部标识 externalRef（可选，如 pr:123）',
-            attrs: { 'aria-label': '外部回调标识' },
-            onInput: (e) => { pd.externalRef = e.target.value },
-          }),
-        ),
-        el('input', {
-          class: 'wb-input',
-          type: 'text',
-          value: pd.summary,
-          placeholder: '当前阶段或目标说明（可选）',
-          onInput: (e) => { pd.summary = e.target.value },
-        }),
-        el('div', { class: 'wb-action-row', style: { justifyContent: 'flex-end' } },
-          el('button', {
-            class: 'wb-btn is-ghost is-sm',
-            type: 'button',
-            text: '取消',
-            onClick: () => { state.todoQuickProgressOpen = false; renderMain() },
-          }),
-          el('button', {
-            class: 'wb-btn is-primary is-sm',
-            type: 'button',
-            disabled: Boolean(state.busy.createProgress),
-            text: '创建并获取回调键',
-            onClick: () => void runBusy('createProgress', async () => {
-              const title = pd.title.trim()
-              if (!title) { toast('请填写任务名称'); return }
-              try {
-                const res = await api('/todos', {
-                  method: 'POST',
-                  body: {
-                    title,
-                    summary: pd.summary.trim(),
-                    bucket: 'in_progress',
-                    externalRef: pd.externalRef.trim() || undefined,
-                  },
-                })
-                state.todoQuickProgressOpen = false
-                state.todoQuickProgressDraft = { title: '', summary: '', externalRef: '' }
-                if (res?.todo?.todoId) state.todoCallbackOpenIds.add(res.todo.todoId)
-                await loadState({ silent: true })
-                toast(`已创建推进项「${title}」`)
-              } catch (err) {
-                toast(`创建失败：${err.message}`)
-              }
-            }),
-          }),
-        ),
-      ))
-    }
-
-    const visibleTickets = filteredProgress.map((t) => t.ticket).filter(Boolean)
-    const progressBatchBar = renderTicketBatchBar(ticketItems(), visibleTickets)
-    if (progressBatchBar) progressBlocks.push(progressBatchBar)
-
-    if (triageProgress.length > 0) {
-      progressBlocks.push(el('div', { class: 'wb-progress-subhead' },
-        el('span', { text: `需你处理 · ${triageProgress.length}` }),
-        el('span', { class: 'wb-hint', text: '拍板 · 审批 · 异常' }),
-      ))
-      progressBlocks.push(el('div', { class: 'wb-todo-list', dataset: { wbTodoProgressTriage: 'true' } },
-        ...triageProgress.map((item) => (
-          item.origin === 'ticket' && item.ticket
-            ? renderTicketEntry(item.ticket, { compactRow: state.density === 'compact' })
-            : renderProgressTodoRow(item, { isTriage: true })
-        )),
-      ))
-    }
-
-    if (healthyProgress.length > 0) {
-      const shouldCollapse = healthyProgress.length > 6 && triageProgress.length > 0 && state.todoProgressFilter !== 'healthy'
-      const shownHealthy = shouldCollapse && !state.todoHealthyExpanded ? healthyProgress.slice(0, 4) : healthyProgress
-      if (triageProgress.length > 0) {
-        progressBlocks.push(el('div', { class: 'wb-progress-subhead' },
-          el('span', { text: `正在推进 · ${healthyProgress.length}` }),
-          shouldCollapse ? el('button', {
-            class: 'wb-btn is-ghost is-sm',
-            type: 'button',
-            text: state.todoHealthyExpanded ? '收起 ▴' : `展开全部 ${healthyProgress.length} 项 ▾`,
-            onClick: () => { state.todoHealthyExpanded = !state.todoHealthyExpanded; renderMain() },
-          }) : null,
-        ))
+    // 方案 A：后台平稳推进中的项目会话 / 工单 / 外部任务默认收拢为底部一行摘要，需介入项已直接升格进上方下一步建议
+    if (filter !== 'done') {
+      const bgOpen = Boolean(state.todoBackgroundExpanded || state.todoQuickProgressOpen)
+      const bgOrigins = new Map()
+      const bgWorkspaces = new Map()
+      for (const item of backgroundActive) {
+        bgOrigins.set(item.origin, (bgOrigins.get(item.origin) || 0) + 1)
+        if (item.workspaceName) bgWorkspaces.set(item.workspaceName, (bgWorkspaces.get(item.workspaceName) || 0) + 1)
       }
-      progressBlocks.push(el('div', { class: 'wb-todo-list', dataset: { wbTodoProgressHealthy: 'true' } },
-        ...shownHealthy.map((item) => (
-          item.origin === 'ticket' && item.ticket
-            ? renderTicketEntry(item.ticket, { compactRow: true })
-            : renderProgressTodoRow(item, { isTriage: false })
-        )),
-      ))
-    }
+      if (!bgOrigins.has(state.todoProgressChannel)) state.todoProgressChannel = 'all'
+      if (!bgWorkspaces.has(state.todoProgressWorkspace)) state.todoProgressWorkspace = 'all'
+      const hasBgFilters = state.todoProgressChannel !== 'all' || state.todoProgressWorkspace !== 'all'
+      const filteredBg = backgroundActive.filter((item) =>
+        (state.todoProgressChannel === 'all' || item.origin === state.todoProgressChannel)
+        && (state.todoProgressWorkspace === 'all' || item.workspaceName === state.todoProgressWorkspace))
 
-    if (!filteredProgress.length) {
-      progressBlocks.push(el('div', { class: 'wb-empty' },
-        el('strong', { style: { color: 'var(--wb-ink)' }, text: allInProgress.length ? '当前筛选下无推进项' : '当前没有正在推进的工作' }),
-        el('span', { class: 'wb-hint', text: '派发受管工单、开启活跃工作会话、运行助理代办或接入实时回调后，进度会秒级同步到这里' }),
-      ))
-    }
+      const bgSummaryParts = [
+        bgOrigins.get('session') ? `会话 ${bgOrigins.get('session')}` : '',
+        bgOrigins.get('ticket') ? `工单 ${bgOrigins.get('ticket')}` : '',
+        bgOrigins.get('assistant_routine') ? `助理代办 ${bgOrigins.get('assistant_routine')}` : '',
+        bgOrigins.get('external') ? `外部 ${bgOrigins.get('external')}` : '',
+      ].filter(Boolean).join(' · ')
 
-    const progressSection = el('section', { class: 'wb-today-section', dataset: { wbTodaySection: 'in_progress' } },
-      el('div', { class: 'wb-today-section-head' },
-        el('div', { class: 'wb-meta-row' },
-          el('h3', { class: 'wb-today-section-title' },
-            el('span', { text: '正在推进的工作' }),
-            el('span', { class: 'wb-today-count wb-num', text: String(counts.inProgress ?? allInProgress.length) }),
-          ),
-          allInProgress.length > 0 ? el('div', { class: 'wb-segmented', attrs: { role: 'group', 'aria-label': '推进项状态筛选' } },
-            ...[
-              ['all', `全部 ${counts.inProgress ?? allInProgress.length}`],
-              ['triage', `需处理 ${counts.inProgressTriage ?? 0}`],
-              ['healthy', `进行中 ${counts.inProgressHealthy ?? 0}`],
-            ].map(([val, label]) => el('button', {
+      const progressSelect = (label, key, choices, getLabel) => el('select', {
+        class: `wb-select-pill${state[key] === 'all' ? '' : ' is-filtered'}`,
+        attrs: { 'aria-label': `推进项${label}` },
+        onChange: (e) => { state[key] = e.target.value; renderMain() },
+      },
+        el('option', { value: 'all', text: `全部${label}`, selected: state[key] === 'all' }),
+        ...[...choices].map(([id, count]) => el('option', { value: id, text: `${getLabel(id)} · ${count}`, selected: state[key] === id })),
+      )
+
+      const bgBodyBlocks = []
+      if (bgOpen) {
+        bgBodyBlocks.push(el('div', { class: 'wb-action-row wb-todo-filters', style: { justifyContent: 'space-between' } },
+          el('div', { class: 'wb-action-row' },
+            bgOrigins.size > 1 || state.todoProgressChannel !== 'all'
+              ? progressSelect('来源', 'todoProgressChannel', bgOrigins, (origin) => todoOriginMeta({ origin }).label) : null,
+            bgWorkspaces.size ? progressSelect('工作区', 'todoProgressWorkspace', bgWorkspaces, (name) => name) : null,
+            hasBgFilters ? el('button', {
               type: 'button',
-              text: label,
-              attrs: { 'aria-pressed': String(state.todoProgressFilter === val) },
-              onClick: () => { state.todoProgressFilter = val; renderMain() },
-            })),
-          ) : null,
-        ),
-        el('div', { class: 'wb-action-row' },
-          ...activeOriginKinds.map(([kind, label]) => el('button', {
-            class: 'wb-chip',
-            type: 'button',
-            text: label,
-            attrs: { 'aria-pressed': String(state.todoProgressChannel === kind) },
-            onClick: () => {
-              state.todoProgressChannel = state.todoProgressChannel === kind ? 'all' : kind
-              renderMain()
-            },
-          })),
-          ...wsEntries.slice(0, 4).map(([wsName, n]) => el('button', {
-            class: 'wb-chip',
-            type: 'button',
-            text: `${wsName} ${n}`,
-            attrs: { 'aria-pressed': String(state.todoProgressWorkspace === wsName) },
-            onClick: () => {
-              state.todoProgressWorkspace = state.todoProgressWorkspace === wsName ? 'all' : wsName
-              renderMain()
-            },
-          })),
+              class: 'wb-btn is-sm is-ghost',
+              text: '清除筛选',
+              onClick: () => { state.todoProgressChannel = 'all'; state.todoProgressWorkspace = 'all'; renderMain() },
+            }) : null,
+          ),
           el('button', {
-            class: `wb-btn is-sm${state.todoQuickProgressOpen ? ' is-primary' : ' is-ghost'}`,
+            class: 'wb-btn is-ghost is-sm',
             type: 'button',
-            text: state.todoQuickProgressOpen ? '收起' : '+ 外部推进',
-            onClick: () => { state.todoQuickProgressOpen = !state.todoQuickProgressOpen; renderMain() },
-          }),
-        ),
-      ),
-      ...progressBlocks,
-    )
-    blocks.push(progressSection)
+            attrs: { 'aria-expanded': state.todoQuickProgressOpen, 'aria-label': '外部推进' },
+            onClick: () => {
+              state.todoQuickProgressOpen = !state.todoQuickProgressOpen
+              renderMain()
+              if (state.todoQuickProgressOpen) mainEl.querySelector?.('[aria-label="外部推进任务名称"]')?.focus?.()
+            },
+          }, svgIcon(state.todoQuickProgressOpen ? ICONS.close : ICONS.plus, 13), state.todoQuickProgressOpen ? '收起' : '外部推进'),
+        ))
 
-    // ── 分区 3：今天已完成的工作（默认折叠、低噪免操作，始终置于页面最下方） ──
-    const allDone = arr(dailySnap.done)
+        if (state.todoQuickProgressOpen) {
+          const pd = state.todoQuickProgressDraft
+          bgBodyBlocks.push(el('div', { class: 'wb-ticket-create-box' },
+            el('div', { class: 'wb-form-row-2' },
+              el('input', {
+                class: 'wb-input',
+                type: 'text',
+                value: pd.title,
+                placeholder: '推进中任务名称（如：发布流水线 / 外部脚本）',
+                attrs: { 'aria-label': '外部推进任务名称' },
+                onInput: (e) => { pd.title = e.target.value },
+              }),
+              el('input', {
+                class: 'wb-input is-mono',
+                type: 'text',
+                value: pd.externalRef,
+                placeholder: '外部标识 externalRef（可选，如 pr:123）',
+                attrs: { 'aria-label': '外部回调标识' },
+                onInput: (e) => { pd.externalRef = e.target.value },
+              }),
+            ),
+            el('input', {
+              class: 'wb-input',
+              type: 'text',
+              value: pd.summary,
+              placeholder: '当前阶段或目标说明（可选）',
+              onInput: (e) => { pd.summary = e.target.value },
+            }),
+            el('div', { class: 'wb-action-row', style: { justifyContent: 'flex-end' } },
+              el('button', {
+                class: 'wb-btn is-ghost is-sm',
+                type: 'button',
+                text: '取消',
+                onClick: () => { state.todoQuickProgressOpen = false; renderMain() },
+              }),
+              el('button', {
+                class: 'wb-btn is-primary is-sm',
+                type: 'button',
+                disabled: Boolean(state.busy.createProgress),
+                text: '创建并获取回调键',
+                onClick: () => void runBusy('createProgress', async () => {
+                  const title = pd.title.trim()
+                  if (!title) { toast('请填写任务名称'); return }
+                  try {
+                    const res = await api('/todos', {
+                      method: 'POST',
+                      body: {
+                        title,
+                        summary: pd.summary.trim(),
+                        bucket: 'in_progress',
+                        externalRef: pd.externalRef.trim() || undefined,
+                      },
+                    })
+                    state.todoQuickProgressOpen = false
+                    state.todoQuickProgressDraft = { title: '', summary: '', externalRef: '' }
+                    resetProgressFilters()
+                    state.todoBackgroundExpanded = true
+                    if (res?.todo?.todoId) state.todoCallbackOpenIds.add(res.todo.todoId)
+                    await loadState({ silent: true })
+                    toast(`已创建推进项「${title}」`)
+                  } catch (err) {
+                    toast(`创建失败：${err.message}`)
+                  }
+                }),
+              }),
+            ),
+          ))
+        }
+
+        if (filteredBg.length > 0) {
+          bgBodyBlocks.push(el('div', { class: 'wb-todo-list', dataset: { wbTodoProgressHealthy: 'true' } },
+            ...filteredBg.map((item) => (
+              item.origin === 'ticket' && item.ticket
+                ? renderTicketEntry(item.ticket, { compactRow: true })
+                : renderProgressTodoRow(item, { isTriage: false })
+            )),
+          ))
+        } else if (!state.todoQuickProgressOpen) {
+          bgBodyBlocks.push(el('div', { class: 'wb-today-empty' },
+            svgIcon(ICONS.activity, 20),
+            el('span', { text: hasBgFilters ? '没有符合筛选条件的后台任务' : '当前没有后台运行中的会话或外部任务' }),
+          ))
+        }
+      }
+
+      const bgToggle = el('button', {
+        class: `wb-done-toggle wb-bg-toggle${bgOpen ? ' is-open' : ''}`,
+        type: 'button',
+        dataset: { wbTodoBgToggle: 'true' },
+        attrs: {
+          'aria-expanded': String(bgOpen),
+          'aria-label': bgOpen ? `收起后台运行中（${backgroundActive.length} 项）` : `展开后台运行中（${backgroundActive.length} 项）`,
+        },
+        onClick: () => {
+          state.todoBackgroundExpanded = !bgOpen
+          if (!state.todoBackgroundExpanded) state.todoQuickProgressOpen = false
+          renderMain()
+        },
+      },
+        el('span', { class: 'wb-done-toggle-left' },
+          svgIcon(ICONS.activity, 16),
+          el('span', { class: 'wb-done-toggle-title', text: `后台运行中 · ${backgroundActive.length}` }),
+          backgroundActive.length > 0 ? el('span', { class: 'wb-origin-tag', text: '暂无需介入' }) : null,
+        ),
+        el('span', { class: 'wb-done-toggle-right' },
+          bgSummaryParts ? el('span', { class: 'wb-done-toggle-meta', text: bgSummaryParts }) : null,
+          svgIcon(bgOpen ? ICONS.chevronDown : ICONS.chevronRight, 16),
+        ),
+      )
+
+      blocks.push(el('section', {
+        class: `wb-today-section wb-done-section wb-bg-section${bgOpen ? ' is-open' : ' is-collapsed'}`,
+        dataset: { wbTodaySection: 'in_progress', wbBackgroundExpanded: String(bgOpen) },
+      },
+        bgToggle,
+        ...bgBodyBlocks,
+      ))
+    }
+
+    // 已完成工作收在最下方，新发现出现时自动展开。
     const doneCount = Number(counts.done ?? allDone.length)
     const unreadFindingsCount = Number(counts.doneUnreadFindings ?? 0)
     if (unreadFindingsCount > state.todoLastUnreadFindings) {
       state.todoDoneExpanded = true
     }
     state.todoLastUnreadFindings = unreadFindingsCount
+    if (filter !== 'all' && filter !== 'done') return blocks
     const doneOpen = state.todoDoneExpanded !== null ? state.todoDoneExpanded : unreadFindingsCount > 0
-    const shownDone = state.todoShowAllDone ? allDone : allDone.slice(0, 12)
+    const unread = (item) => item.metadata?.hasNewFindings && !item.metadata.findingsRead
+    const orderedDone = unreadFindingsCount ? [...allDone.filter(unread), ...allDone.filter((item) => !unread(item))] : allDone
+    const shownDone = state.todoShowAllDone ? orderedDone : orderedDone.slice(0, Math.max(12, unreadFindingsCount))
     const doneSessionCount = allDone.filter((t) => t.origin === 'session').length
     const doneExternalCount = allDone.filter((t) => t.origin === 'external').length
     const doneBreakdown = [
@@ -5152,11 +5862,13 @@ export function mountWorkbench(element, options = {}) {
         'aria-label': doneOpen ? `收起今天已完成的工作（${doneCount} 项）` : `展开今天已完成的工作（${doneCount} 项）`,
       },
       onClick: () => {
+        if (state.todayFilter === 'done') state.todayFilter = 'all'
         state.todoDoneExpanded = !doneOpen
         renderMain()
       },
     },
       el('span', { class: 'wb-done-toggle-left' },
+        svgIcon(ICONS.checked, 17),
         el('span', { class: 'wb-done-toggle-title', text: `今天已完成的工作 · ${doneCount}` }),
         unreadFindingsCount > 0 ? el('span', {
           class: 'wb-origin-tag is-new-finding',
@@ -5165,7 +5877,7 @@ export function mountWorkbench(element, options = {}) {
       ),
       el('span', { class: 'wb-done-toggle-right' },
         doneBreakdown ? el('span', { class: 'wb-done-toggle-meta', text: doneBreakdown }) : null,
-        el('span', { class: 'wb-done-toggle-arrow', attrs: { 'aria-hidden': 'true' }, text: doneOpen ? '▴' : '▾' }),
+        svgIcon(doneOpen ? ICONS.chevronDown : ICONS.chevronRight, 16),
       ),
     )
 
@@ -5189,6 +5901,7 @@ export function mountWorkbench(element, options = {}) {
               const rowCore = el('div', {
                 class: 'wb-done-row',
                 dataset: {
+                  wbSurface: `todo:${item.todoId}`,
                   wbTodoId: item.todoId,
                   wbTodoBucket: 'done',
                   wbTodoOrigin: item.origin,
@@ -5266,7 +5979,7 @@ export function mountWorkbench(element, options = {}) {
                 reportOpen ? renderRoutineReportPanel(item) : null,
               )
             }),
-            allDone.length > 12 ? el('button', {
+            allDone.length > Math.max(12, unreadFindingsCount) ? el('button', {
               class: 'wb-done-link',
               type: 'button',
               style: { alignSelf: 'flex-start', paddingLeft: '10px' },
@@ -5300,6 +6013,19 @@ export function mountWorkbench(element, options = {}) {
     const activeTab = m.tab === 'assistant' ? 'assistant' : 'user'
     const userMode = m.generationMode === 'plan_generated' ? 'plan_generated' : 'static'
 
+    const mode = activeTab === 'assistant' ? 'assistant' : userMode
+    const draft = m.drafts[mode]
+    const changeTemplateView = (tab, generationMode = userMode) => {
+      if (m.saving) return
+      m.tab = tab
+      m.generationMode = generationMode
+      m.error = ''
+      m.deleteTemplateId = null
+      renderModal({ resetScroll: true })
+      const selected = tab !== activeTab ? `[data-wb-tpl-tab="${tab}"]` : `[data-wb-plan-mode="${generationMode}"]`
+      overlayEl.querySelector?.(selected)?.focus?.({ preventScroll: true })
+    }
+
     const schedulePresetToDays = (preset) => {
       if (preset === 'weekdays') return ['mon', 'tue', 'wed', 'thu', 'fri']
       if (preset === 'weekends') return ['sat', 'sun']
@@ -5307,85 +6033,60 @@ export function mountWorkbench(element, options = {}) {
     }
 
     const addTemplate = async () => {
-      const title = textOf(m.title).trim()
-      if (!title) {
-        m.error = activeTab === 'assistant' ? '请输入助理代办标题' : '请输入计划或例行标题'
+      if (m.saving) return
+      const title = draft.title.trim()
+      const invalid = (message, selector) => {
+        m.error = message
         renderModal()
-        return
+        overlayEl.querySelector?.(`.wb-tpl-form ${selector}`)?.focus?.()
       }
-      if (activeTab === 'assistant' && !textOf(m.executionPrompt).trim()) {
-        m.error = '请填写助理每天要执行的具体目标与口径'
-        renderModal()
-        return
+      if (!title) return invalid(mode === 'assistant' ? '请输入助理代办标题' : '请输入计划或例行标题', 'input[type="text"]')
+      if (mode === 'assistant' && !draft.executionPrompt.trim()) return invalid('请填写助理代办执行指令', 'textarea')
+      if (mode === 'assistant' && !draft.scheduleTime) return invalid('请选择每日执行时间', 'input[type="time"]')
+      if (mode === 'plan_generated') {
+        if (!draft.planGoal.trim()) return invalid('请填写计划目标与规则', 'textarea')
+        const days = Number(draft.cycleDays)
+        if (!Number.isInteger(days) || days < 1 || days > 365) return invalid('周期天数应为 1 到 365 之间的整数', 'input[type="number"]')
       }
-      if (activeTab === 'user' && userMode === 'plan_generated' && !textOf(m.planGoal).trim()) {
-        m.error = '请填写长期计划目标与排期说明'
-        renderModal()
-        return
-      }
-      m.saving = true
+
       m.error = ''
+      m.saving = true
       renderModal()
       try {
-        const body = activeTab === 'assistant'
-          ? {
-            owner: 'assistant',
-            generationMode: 'assistant_routine',
-            title,
-            executionPrompt: textOf(m.executionPrompt).trim(),
-            scheduleTime: textOf(m.scheduleTime).trim() || '09:00',
-            scheduleDays: schedulePresetToDays(m.schedulePreset || 'daily'),
-            notifyPolicy: m.notifyPolicy === 'always' ? 'always' : 'only_on_new_findings',
-            priority: Number(m.priority) || 2,
-            enabled: true,
-          }
-          : userMode === 'plan_generated'
-            ? {
-              owner: 'user',
-              generationMode: 'plan_generated',
-              title,
-              notes: textOf(m.notes).trim(),
-              planSpec: {
-                goal: textOf(m.planGoal).trim(),
-                cycleDays: Math.max(1, Number(m.cycleDays) || 30),
-                itemsPerDay: Math.max(1, Math.min(5, Number(m.itemsPerDay) || 2)),
-              },
-              scheduleTime: '00:00',
-              scheduleDays: schedulePresetToDays(m.schedulePreset || 'daily'),
-              priority: Number(m.priority) || 2,
-              enabled: true,
-            }
-            : {
-              owner: 'user',
-              generationMode: 'static',
-              title,
-              notes: textOf(m.notes).trim(),
-              scheduleDays: schedulePresetToDays(m.schedulePreset || 'daily'),
-              priority: Number(m.priority) || 1,
-              enabled: true,
-            }
-
-        const created = await api('/todo-templates', { method: 'POST', body })
-        if (state.modal?.kind === 'todo_templates') {
-          state.modal.title = ''
-          state.modal.notes = ''
-          state.modal.planGoal = ''
-          state.modal.executionPrompt = ''
-          state.modal.priority = activeTab === 'assistant' ? 2 : 1
-          state.modal.saving = false
+        const body = {
+          owner: activeTab,
+          generationMode: mode === 'assistant' ? 'assistant_routine' : mode,
+          title,
+          scheduleDays: schedulePresetToDays(draft.schedulePreset),
+          priority: draft.priority,
+          enabled: true,
         }
+        if (mode === 'assistant') {
+          body.executionPrompt = draft.executionPrompt.trim()
+          body.scheduleTime = draft.scheduleTime
+          body.notifyPolicy = draft.notifyPolicy
+        } else if (mode === 'plan_generated') {
+          body.planSpec = { goal: draft.planGoal.trim(), cycleDays: Number(draft.cycleDays), itemsPerDay: draft.itemsPerDay }
+          body.scheduleTime = '00:00'
+        } else {
+          body.notes = draft.notes.trim()
+        }
+        await api('/todo-templates', { method: 'POST', body })
+        draft.title = ''
+        if (mode === 'assistant') draft.executionPrompt = ''
+        else if (mode === 'plan_generated') draft.planGoal = ''
+        else draft.notes = ''
+        m.saving = false
         await loadState({ silent: true })
         toast(
           activeTab === 'assistant'
             ? `已新增助理每日代办「${title}」`
             : (userMode === 'plan_generated' ? `已创建动态计划「${title}」，点击「生成今日项」立即排期` : `已新增每日例行「${title}」`),
         )
-        // 若是动态计划且新建成功，保留弹窗便于一键点「生成今日项」
-        void created
       } catch (err) {
-        if (state.modal?.kind === 'todo_templates') {
-          state.modal.saving = false
-          state.modal.error = err.message
+        if (state.modal === m) {
+          m.saving = false
+          m.error = err.message
           renderModal()
         }
       }
@@ -5400,6 +6101,7 @@ export function mountWorkbench(element, options = {}) {
         await loadState({ silent: true })
         toast(enabled ? `已启用「${tpl.title}」` : `已停用「${tpl.title}」`)
       } catch (err) {
+        if (state.modal === m) renderModal()
         toast(`操作失败：${err.message}`)
       }
     }
@@ -5472,161 +6174,74 @@ export function mountWorkbench(element, options = {}) {
       }
     }
 
-    const scheduleSelect = el('select', {
+    const isAssistant = mode === 'assistant'
+    const isPlan = mode === 'plan_generated'
+    const field = (label, control) => el('label', { class: 'wb-field' },
+      el('span', { class: 'wb-field-label', text: label }), control)
+    const choice = (key, label, options) => field(label, el('select', {
       class: 'wb-select',
-      style: { width: 'auto' },
-      attrs: { 'aria-label': '执行频率' },
-      onChange: (e) => { m.schedulePreset = e.target.value },
-    },
-      el('option', { value: 'daily', selected: (m.schedulePreset || 'daily') === 'daily', text: '每天' }),
-      el('option', { value: 'weekdays', selected: m.schedulePreset === 'weekdays', text: '工作日' }),
-      el('option', { value: 'weekends', selected: m.schedulePreset === 'weekends', text: '周末' }),
-    )
-
-    const prioritySelect = el('select', {
-      class: 'wb-select',
-      style: { width: 'auto' },
-      attrs: { 'aria-label': '优先级' },
-      onChange: (e) => { m.priority = Number(e.target.value) || 1 },
-    },
-      el('option', { value: '1', selected: Number(m.priority) <= 1, text: '常规' }),
-      el('option', { value: '2', selected: Number(m.priority) === 2, text: '重要' }),
-      el('option', { value: '3', selected: Number(m.priority) >= 3, text: '紧急' }),
-    )
-
-    const formBlock = activeTab === 'user'
-      ? el('div', { class: 'wb-form-group' },
-        el('div', { class: 'wb-meta-row' },
-          el('div', { class: 'wb-segmented', attrs: { role: 'group', 'aria-label': '计划类型' } },
-            el('button', {
-              type: 'button',
-              text: '固定例行',
-              dataset: { wbPlanMode: 'static' },
-              attrs: { 'aria-pressed': String(userMode === 'static') },
-              onClick: () => { m.generationMode = 'static'; m.error = ''; renderModal() },
-            }),
-            el('button', {
-              type: 'button',
-              text: '动态计划',
-              dataset: { wbPlanMode: 'plan_generated' },
-              attrs: { 'aria-pressed': String(userMode === 'plan_generated') },
-              onClick: () => { m.generationMode = 'plan_generated'; m.error = ''; renderModal() },
-            }),
-          ),
-          scheduleSelect,
-          prioritySelect,
-        ),
-        el('div', { class: 'wb-meta-row' },
-          el('input', {
-            class: 'wb-input',
-            style: { flex: '1 1 220px' },
-            type: 'text',
-            value: m.title || '',
-            placeholder: userMode === 'plan_generated' ? '计划名称（如：8 周体能与阅读计划）' : '例行任务标题（如：晨间复盘日程）',
-            attrs: { 'aria-label': '例行任务标题' },
-            onInput: (e) => { m.title = e.target.value },
-            onKeydown: (e) => { if (e.key === 'Enter' && !e.isComposing && userMode === 'static') { e.preventDefault?.(); void addTemplate() } },
-          }),
-          el('button', {
-            class: 'wb-btn is-primary is-sm',
-            type: 'button',
-            disabled: m.saving,
-            text: m.saving ? '保存中…' : (userMode === 'plan_generated' ? '+ 创建动态计划' : '+ 新增例行'),
-            onClick: () => void addTemplate(),
-          }),
-        ),
-        userMode === 'plan_generated'
-          ? el('div', { class: 'wb-form-group' },
-            el('textarea', {
-              class: 'wb-textarea',
-              rows: '2',
-              value: m.planGoal || '',
-              placeholder: '计划目标与排期规则（如：每周 5 次有氧与力量交替训练，每次 30–45 分钟，周日拉伸恢复）',
-              attrs: { 'aria-label': '计划目标与规则' },
-              onInput: (e) => { m.planGoal = e.target.value },
-            }),
-            el('div', { class: 'wb-meta-row' },
-              el('label', { class: 'wb-hint', text: '周期天数' }),
-              el('input', {
-                class: 'wb-input',
-                style: { width: '74px' },
-                type: 'number',
-                min: '1',
-                max: '365',
-                value: String(m.cycleDays || 30),
-                attrs: { 'aria-label': '计划周期天数' },
-                onInput: (e) => { m.cycleDays = Math.max(1, Math.min(365, Number(e.target.value) || 30)) },
-              }),
-              el('label', { class: 'wb-hint', text: '每日生成项数' }),
-              el('select', {
-                class: 'wb-select',
-                style: { width: 'auto' },
-                attrs: { 'aria-label': '每日生成项数' },
-                onChange: (e) => { m.itemsPerDay = Number(e.target.value) || 2 },
-              },
-                ...[1, 2, 3, 4].map((n) => el('option', { value: String(n), selected: Number(m.itemsPerDay || 2) === n, text: `${n} 项` })),
-              ),
-            ),
-          )
-          : el('input', {
-            class: 'wb-input',
-            type: 'text',
-            value: m.notes || '',
-            placeholder: '备注或检查要点（可选）',
-            attrs: { 'aria-label': '例行任务备注' },
-            onInput: (e) => { m.notes = e.target.value },
-          }),
-      )
-      : el('div', { class: 'wb-form-group' },
-        el('div', { class: 'wb-meta-row' },
-          el('input', {
-            class: 'wb-input',
-            style: { flex: '1 1 220px' },
-            type: 'text',
-            value: m.title || '',
-            placeholder: '代办名称（如：每日追踪关注领域的最新动态与发布）',
-            attrs: { 'aria-label': '助理代办标题' },
-            onInput: (e) => { m.title = e.target.value },
-          }),
-          el('button', {
-            class: 'wb-btn is-primary is-sm',
-            type: 'button',
-            disabled: m.saving,
-            text: m.saving ? '保存中…' : '+ 新增助理代办',
-            onClick: () => void addTemplate(),
-          }),
-        ),
-        el('textarea', {
+      attrs: { 'aria-label': label },
+      onChange: (e) => { draft[key] = typeof draft[key] === 'number' ? Number(e.target.value) : e.target.value },
+    }, ...options.map(([value, text]) => el('option', { value: String(value), selected: draft[key] === value, text }))))
+    const formBlock = el('div', { class: 'wb-form-group wb-tpl-form', inert: m.saving },
+      !isAssistant ? el('div', { class: 'wb-segmented', attrs: { role: 'group', 'aria-label': '计划类型' } },
+        ...[['static', '固定例行'], ['plan_generated', '动态计划']].map(([id, text]) => el('button', {
+          type: 'button',
+          text,
+          dataset: { wbPlanMode: id },
+          attrs: { 'aria-pressed': userMode === id },
+          onClick: () => changeTemplateView('user', id),
+        })),
+      ) : null,
+      field(isAssistant ? '代办名称' : isPlan ? '计划名称' : '任务名称', el('input', {
+        class: 'wb-input',
+        type: 'text',
+        value: draft.title,
+        placeholder: isAssistant ? '跟踪关注项目的版本发布' : isPlan ? '8 周体能训练' : '复核昨日服务告警',
+        attrs: { 'aria-label': isAssistant ? '助理代办标题' : '例行任务标题' },
+        onInput: (e) => { draft.title = e.target.value },
+        onKeydown: (e) => { if (e.key === 'Enter' && !e.isComposing && mode === 'static') { e.preventDefault?.(); void addTemplate() } },
+      })),
+      isAssistant || isPlan
+        ? field(isAssistant ? '执行指令' : '计划目标与规则', el('textarea', {
           class: 'wb-textarea',
           rows: '3',
-          value: m.executionPrompt || '',
-          placeholder: '助理执行指令：写清每天要查的范围、筛选标准、去重要求与汇报格式…',
-          attrs: { 'aria-label': '助理代办执行指令' },
-          onInput: (e) => { m.executionPrompt = e.target.value },
+          value: isAssistant ? draft.executionPrompt : draft.planGoal,
+          placeholder: isAssistant ? '写明检查范围、筛选条件和汇报格式' : '例如每周训练 5 次，交替安排有氧和力量训练，周日休息',
+          attrs: { 'aria-label': isAssistant ? '助理代办执行指令' : '计划目标与规则' },
+          onInput: (e) => { draft[isAssistant ? 'executionPrompt' : 'planGoal'] = e.target.value },
+        }))
+        : el('input', {
+          class: 'wb-input', type: 'text', value: draft.notes, placeholder: '备注或检查要点（可选）',
+          attrs: { 'aria-label': '例行任务备注' }, onInput: (e) => { draft.notes = e.target.value },
         }),
-        el('div', { class: 'wb-meta-row' },
-          el('label', { class: 'wb-hint', text: '每日时间' }),
-          el('input', {
-            class: 'wb-input',
-            style: { width: '96px' },
-            type: 'time',
-            value: m.scheduleTime || '09:00',
-            attrs: { 'aria-label': '每日执行时间' },
-            onInput: (e) => { m.scheduleTime = e.target.value || '09:00' },
-          }),
-          scheduleSelect,
-          el('select', {
-            class: 'wb-select',
-            style: { width: 'auto' },
-            attrs: { 'aria-label': '提醒策略' },
-            onChange: (e) => { m.notifyPolicy = e.target.value },
-          },
-            el('option', { value: 'only_on_new_findings', selected: (m.notifyPolicy || 'only_on_new_findings') === 'only_on_new_findings', text: '仅新发现提醒' }),
-            el('option', { value: 'always', selected: m.notifyPolicy === 'always', text: '每次都提醒' }),
-          ),
-          prioritySelect,
-        ),
-      )
+      el('div', { class: 'wb-tpl-options' },
+        choice('schedulePreset', '执行频率', [['daily', '每天'], ['weekdays', '工作日'], ['weekends', '周末']]),
+        isAssistant ? field('执行时间', el('input', {
+          class: 'wb-input', type: 'time', value: draft.scheduleTime,
+          attrs: { 'aria-label': '每日执行时间' },
+          onInput: (e) => { draft.scheduleTime = e.target.value },
+        })) : null,
+        isAssistant ? choice('notifyPolicy', '提醒策略', [['only_on_new_findings', '仅新发现提醒'], ['always', '每次都提醒']]) : null,
+        isPlan ? field('周期天数', el('input', {
+          class: 'wb-input', type: 'number', min: '1', max: '365', value: String(draft.cycleDays),
+          attrs: { 'aria-label': '计划周期天数' },
+          onInput: (e) => { draft.cycleDays = e.target.value },
+        })) : null,
+        isPlan ? choice('itemsPerDay', '每日生成项数', [1, 2, 3, 4, 5].map((n) => [n, `${n} 项`])) : null,
+        choice('priority', '优先级', [[1, '常规'], [2, '重要'], [3, '紧急']]),
+      ),
+      el('div', { class: 'wb-tpl-submit' },
+        el('span', { class: 'wb-hint', text: isAssistant ? '小助理按时执行，报告归入今日已完成。'
+          : isPlan ? '结合近 7 天的打卡记录生成每日任务。' : '按所选频率添加到每日任务。' }),
+        el('button', {
+          class: 'wb-btn is-primary',
+          type: 'button',
+          disabled: m.saving,
+          onClick: () => void addTemplate(),
+        }, svgIcon(ICONS.plus, 14), m.saving ? '保存中…' : isAssistant ? '新增助理代办' : isPlan ? '创建动态计划' : '新增例行'),
+      ),
+    )
 
     const currentList = activeTab === 'assistant' ? assistantTemplates : userTemplates
     const listBlock = currentList.length
@@ -5650,7 +6265,7 @@ export function mountWorkbench(element, options = {}) {
                   }),
                   el('span', {
                     class: `wb-origin-tag ${isRoutine ? 'is-routine' : (isPlan ? 'is-plan' : 'is-recurring')}`,
-                    text: isRoutine ? `每日 ${tpl.scheduleTime || '09:00'}` : (isPlan ? '动态计划' : '固定例行'),
+                    text: isRoutine ? tpl.scheduleTime || '09:00' : (isPlan ? '动态计划' : '固定例行'),
                   }),
                   el('span', { class: 'wb-pill', text: formatScheduleDaysLabel(tpl.scheduleDays) }),
                   isRoutine ? el('span', {
@@ -5694,10 +6309,15 @@ export function mountWorkbench(element, options = {}) {
                   class: 'wb-icon-btn is-sm',
                   type: 'button',
                   attrs: { title: '删除', 'aria-label': `删除模板「${tpl.title}」` },
-                  onClick: () => void deleteTemplate(tpl),
+                  onClick: () => { m.deleteTemplateId = tpl.templateId; renderModal() },
                 }, svgIcon(ICONS.trash, 13)),
               ),
             ),
+            m.deleteTemplateId === tpl.templateId ? el('div', { class: 'wb-todo-tools' },
+              el('span', { text: '删除后将停止自动生成或执行。' }),
+              el('button', { class: 'wb-btn is-ghost is-sm', type: 'button', text: '取消', onClick: () => { m.deleteTemplateId = null; renderModal() } }),
+              el('button', { class: 'wb-btn is-danger is-sm', type: 'button', text: '确认删除', onClick: () => void deleteTemplate(tpl) }),
+            ) : null,
             showHist ? el('div', { class: 'wb-tpl-runs', dataset: { wbTplRuns: tpl.templateId } },
               m.historyLoading
                 ? el('span', { class: 'wb-hint', text: '加载历史记录…' })
@@ -5714,15 +6334,15 @@ export function mountWorkbench(element, options = {}) {
       : el('p', {
         class: 'wb-hint',
         text: activeTab === 'assistant'
-          ? '暂无助理每日代办，新增后小助理将每天到点自动巡检并去重汇报'
-          : '暂无我的每日计划或例行，新增后会每天自动生成到「每日任务」中',
+          ? '暂无助理代办'
+          : '暂无个人计划',
       })
 
     return el('div', { class: 'wb-dialog is-wide', attrs: { role: 'dialog', 'aria-label': '每日计划与助理代办' }, dataset: { wbTodoTemplatesModal: 'true' } },
       el('div', { class: 'wb-dialog-head' },
         el('div', { class: 'wb-meta-row' },
           svgIcon(ICONS.repeat, 15),
-          el('h2', { class: 'wb-dialog-title', text: '每日计划 & 助理代办' }),
+          el('h2', { class: 'wb-dialog-title', text: '计划与代办' }),
         ),
         el('button', { class: 'wb-icon-btn is-sm', type: 'button', attrs: { 'aria-label': '关闭' }, onClick: closeModal }, svgIcon(ICONS.close, 14)),
       ),
@@ -5734,7 +6354,7 @@ export function mountWorkbench(element, options = {}) {
             dataset: { wbTplTab: 'user' },
             attrs: { role: 'tab', 'aria-selected': String(activeTab === 'user') },
             text: `我的每日计划 (${userTemplates.length})`,
-            onClick: () => { m.tab = 'user'; m.error = ''; renderModal() },
+            onClick: () => changeTemplateView('user'),
           }),
           el('button', {
             class: 'wb-modal-tab',
@@ -5742,20 +6362,19 @@ export function mountWorkbench(element, options = {}) {
             dataset: { wbTplTab: 'assistant' },
             attrs: { role: 'tab', 'aria-selected': String(activeTab === 'assistant') },
             text: `助理每日代办 (${assistantTemplates.length})`,
-            onClick: () => { m.tab = 'assistant'; m.error = ''; renderModal() },
+            onClick: () => changeTemplateView('assistant'),
           }),
         ),
         formBlock,
+        el('h3', { class: 'wb-settings-section-title', text: isAssistant ? '已设置的代办' : '已设置的计划' }),
         listBlock,
       ),
       el('div', { class: 'wb-dialog-foot' },
         m.error
-          ? el('span', { class: 'wb-hint', style: { color: 'var(--wb-danger)' }, text: m.error })
+          ? el('span', { class: 'wb-hint', attrs: { role: 'alert' }, style: { color: 'var(--wb-danger)' }, text: m.error })
           : el('span', {
             class: 'wb-hint',
-            text: activeTab === 'assistant'
-              ? '助理代办在隔离空间自动执行，进度实时显示在「正在推进的工作」'
-              : '动态计划会结合近 7 天打卡记录生成今日具体项目，绝不覆盖已勾选内容',
+            text: `已启用 ${currentList.filter((tpl) => tpl.enabled).length} 项 · ${tz()}`,
           }),
         el('button', { class: 'wb-btn', type: 'button', text: '关闭', onClick: closeModal }),
       ),
@@ -7264,6 +7883,7 @@ export function mountWorkbench(element, options = {}) {
 
   async function refreshInfra({ refreshSync = false, render = true } = {}) {
     state.infraLoading = true
+    state.infraError = ''
     try {
       const data = await api(`/infra${refreshSync ? '?refreshSync=1' : ''}`)
       if (state.disposed) return null
@@ -7271,7 +7891,7 @@ export function mountWorkbench(element, options = {}) {
       if (state.snapshot) state.snapshot.infra = data
       return data
     } catch (err) {
-      void err
+      state.infraError = err.message
       return null
     } finally {
       state.infraLoading = false
@@ -7281,12 +7901,84 @@ export function mountWorkbench(element, options = {}) {
 
   // ── 视图 4：来源与同步（持久化分槽更新：严禁销毁播放中的音频、输入框焦点与实时转录） ──
 
+  function configHeading(title, description, ...actions) {
+    return el('div', { class: 'wb-config-heading' },
+      el('div', {}, el('h2', { text: title }), el('p', { text: description })),
+      el('div', { class: 'wb-action-row' }, ...actions),
+    )
+  }
+
+  function configNavItem([id, title, icon], active, onClick) {
+    return el('button', {
+      type: 'button', class: 'wb-config-nav-item', dataset: { configSection: id, focusKey: `config-${id}` },
+      attrs: { 'aria-current': active ? 'page' : null }, onClick,
+    }, svgIcon(icon, 16), el('span', { text: title }))
+  }
+
+  function selectSourceSection(id) {
+    const shell = ensureSourcesShell()
+    state.sourcesSection = id
+    // 分区始终挂载，切换只改变可见性，不重新创建音频、逐字稿或声纹草稿。
+    for (const [key, pane] of Object.entries(shell.panes)) {
+      pane.hidden = key !== id
+      if (key === id) shell.buttons[key].setAttribute('aria-current', 'page')
+      else shell.buttons[key].removeAttribute?.('aria-current')
+    }
+    mainEl.scrollTop = 0
+    shell.buttons[id].focus?.({ preventScroll: true })
+    if (id === 'audio') embeddedTranscriptView?.syncJump()
+  }
+
+  function sourceSyncButton(target, label, className) {
+    const key = { all: 'sync', sessions: 'syncSess', recordings: 'syncRec' }[target]
+    return el('button', {
+      class: `wb-btn ${className}`, type: 'button', dataset: { sourceSync: target },
+      disabled: Boolean(state.busy.sync || state.busy.syncSess || state.busy.syncRec),
+      onClick: () => void runBusy(key, async () => {
+        try {
+          const response = target === 'recordings'
+            ? await api('/recordings/sync', { method: 'POST', body: {} })
+            : await api('/sync', { method: 'POST', body: { source: target } })
+          const { sessions, recordings } = target === 'recordings' ? { recordings: response } : response?.captured ?? {}
+          const messages = []
+          let problem = false
+          for (const [kind, name, result] of [['sessions', '会话', sessions], ['recordings', '录音', recordings]]) {
+            if (target !== 'all' && target !== kind) continue
+            if (!result || result.ok === false || result.error) {
+              const detail = result ? result.error?.message || '来源暂不可用' : '未返回结果'
+              messages.push(`${name}同步失败（${detail}）`)
+              problem = true
+            } else if (result.skipped) {
+              messages.push(`${name}${result.skipped === 'disabled' ? '未开启' : '已跳过'}`)
+            } else if (kind === 'sessions') {
+              messages.push(`读取 ${result.read ?? 0} 条会话`)
+              if (result.failed > 0) { messages.push(`${result.failed} 条读取失败`); problem = true }
+            } else {
+              messages.push(`归档 ${result.archived ?? 0} 条录音，${result.queuedForAsr ?? 0} 条待转写`)
+              // 听觉中枢在任一来源处理成功时就会返回 ok，其他来源仍可能有错误。
+              for (const [providerId, provider] of Object.entries(result.providers ?? {})) {
+                if (provider?.ok !== false && !provider?.error) continue
+                messages.push(`${transcriptSourceLabel({ providerId })}同步失败（${provider?.error?.message || '来源暂不可用'}）`)
+                problem = true
+              }
+            }
+          }
+          state.sourceSyncResult = { problem, text: messages.join(' · ') }
+          await loadState({ silent: true })
+        } catch (error) {
+          state.sourceSyncResult = { problem: true, text: `同步失败。${error.message}` }
+        }
+      }),
+    }, svgIcon(ICONS.sync, 13), state.busy[key] ? '同步中…' : label)
+  }
+
   function ensureSourcesShell() {
     if (sourcesShell) return sourcesShell
     const makeSlot = (name) => el('div', { class: 'wb-slot-contents', dataset: { sourcesSlot: name } })
-    const containerEl = el('div', { class: 'wb-container', dataset: { wbPage: 'sources' } })
+    const containerEl = el('div', { class: 'wb-container wb-config-page wb-sources', dataset: { wbPage: 'sources' } })
     const slots = {
       health: makeSlot('health'),
+      overview: makeSlot('overview'),
       workspace: makeSlot('workspace'),
       infra: makeSlot('infra'),
       audioHub: makeSlot('audioHub'),
@@ -7295,16 +7987,24 @@ export function mountWorkbench(element, options = {}) {
       recordings: makeSlot('recordings'),
       episodes: makeSlot('episodes'),
     }
-    containerEl.append(
-      slots.health,
-      slots.workspace,
-      slots.infra,
-      slots.audioHub,
-      slots.liveTranscript,
-      slots.voiceprint,
-      slots.recordings,
-      slots.episodes,
-    )
+    const panes = {}
+    const buttons = {}
+    const menu = el('nav', { class: 'wb-config-nav', attrs: { 'aria-label': '来源分类' } })
+    const content = el('div', { class: 'wb-config-content' })
+    for (const item of SOURCE_SECTIONS) {
+      const [id, name] = item
+      buttons[id] = configNavItem(item, false, () => selectSourceSection(id))
+      menu.append(buttons[id])
+      panes[id] = el('section', { class: 'wb-config-pane', dataset: { sourcesPane: id }, attrs: { 'aria-label': name } })
+      if (id === 'overview') panes[id].append(slots.workspace, slots.overview)
+      else if (id === 'audio') panes[id].append(slots.audioHub, slots.liveTranscript)
+      else panes[id].append(slots[id])
+      content.append(panes[id])
+    }
+    const vpBadge = el('span', { class: 'wb-tab-badge is-alert wb-num' })
+    buttons.voiceprint.append(vpBadge)
+    const heading = makeSlot('heading')
+    containerEl.append(heading, slots.health, el('div', { class: 'wb-config-layout' }, menu, content))
     const scheduleFlushProtected = () => {
       setTimeout(() => {
         if (state.disposed || state.page !== 'sources') return
@@ -7323,7 +8023,7 @@ export function mountWorkbench(element, options = {}) {
     slots.voiceprint.addEventListener('ended', scheduleFlushProtected, true)
     slots.recordings.addEventListener('pause', scheduleFlushProtected, true)
     slots.recordings.addEventListener('ended', scheduleFlushProtected, true)
-    sourcesShell = { containerEl, slots, vpSig: '' }
+    sourcesShell = { containerEl, slots, heading, buttons, panes, vpBadge, vpSig: '' }
     return sourcesShell
   }
 
@@ -7335,25 +8035,68 @@ export function mountWorkbench(element, options = {}) {
     const health = snap?.capabilities?.assistantWorkspaceHealth
     const audioConn = snap?.connectionStatus?.audio ?? snap?.connectionStatus?.capture?.audio ?? null
     const want = (name) => !onlySlot || onlySlot === name
+    const capture = snap?.connectionStatus?.capture ?? {}
+    const pending = pendingVoiceprintCount()
+    const sources = arr(snap?.sources)
+    const sessionSources = sources.filter((s) => s.kind === 'session')
+    const recSources = sources.filter((s) => s.kind === 'recording')
+    const workspaceList = arr(cfg.workspacePaths)
+
+    if (!onlySlot) {
+      if (shell.panes[state.sourcesSection].hidden || !shell.initialized) {
+        selectSourceSection(state.sourcesSection)
+        shell.initialized = true
+      }
+      shell.vpBadge.hidden = !pending
+      shell.vpBadge.textContent = String(pending)
+      shell.heading.replaceChildren(configHeading('来源与同步', '管理工作区会话、收音设备和录音的同步。云端备份可在「算力与沙箱」中操作。',
+        sourceSyncButton('all', '同步会话和录音', 'is-primary')))
+    }
 
     if (want('health')) {
-      if (health && health.ok === false) {
-        shell.slots.health.replaceChildren(el('div', { class: 'wb-banner is-danger' },
-          el('span', { text: `小助理隐藏目录不可写（${health.dir || '默认路径'}）：${health.error || '权限不足'}。请检查系统目录权限或安全软件拦截。` }),
+      const result = state.sourceSyncResult
+      shell.slots.health.replaceChildren()
+      if (health?.ok === false) {
+        const isDetached = health.code === 'SCIVERSE_PROJECT_DETACHED'
+        shell.slots.health.append(el('div', { class: 'wb-banner is-danger' },
+          el('span', {
+            text: isDetached
+              ? `小助理会话目录在星河启智中处于已解绑状态（${health.dir || '默认路径'}），对话会触发 PROJECT_NOT_FOUND。`
+              : `小助理会话目录不可写（${health.dir || '默认路径'}）：${health.error || '权限不足'}。请检查系统目录权限或安全软件拦截。`,
+          }),
+          isDetached ? el('button', {
+            class: 'wb-btn is-sm',
+            type: 'button',
+            disabled: Boolean(state.busy.repairAssistantWs),
+            text: state.busy.repairAssistantWs ? '修复中…' : '一键修复',
+            onClick: () => void runBusy('repairAssistantWs', async () => {
+              try {
+                await api('/assistant-workspace/repair', { method: 'POST', body: {} })
+                await loadState({ silent: true })
+                toast('已备份失效的解绑元数据并恢复小助理会话')
+              } catch (err) {
+                toast(`修复失败：${err.message}`)
+              }
+            }),
+          }) : null,
         ))
-      } else {
-        shell.slots.health.replaceChildren()
+      }
+      if (result && !(state.busy.sync || state.busy.syncSess || state.busy.syncRec)) {
+        shell.slots.health.append(el('div', {
+          class: `wb-banner${result.problem ? ' is-danger' : ''}`, attrs: { role: result.problem ? 'alert' : 'status' }, dataset: { syncResult: 'true' },
+        }, el('span', { text: result.text }), el('button', {
+          class: 'wb-icon-btn', type: 'button', attrs: { 'aria-label': '关闭同步结果' },
+          onClick: () => { state.sourceSyncResult = null; syncSourcesPage({ onlySlot: 'health' }) },
+        }, svgIcon(ICONS.close))))
       }
     }
 
     if (want('workspace')) {
-      const sessionSources = arr(snap?.sources).filter((s) => s.kind === 'session')
-      const workspaceList = arr(cfg.workspacePaths)
       const workspaceCard = el('section', { class: 'wb-card' },
         el('div', { class: 'wb-section-head' },
           el('div', { class: 'wb-meta-row' },
             svgIcon(ICONS.folder, 14),
-            el('h3', { class: 'wb-section-title', text: `工作区会话 · ${workspaceList.length} 个目录` }),
+            el('h3', { class: 'wb-section-title', text: '工作区会话' }),
             el('span', { class: `wb-pill${cfg.sessionEnabled ? ' is-verified' : ''}`, text: cfg.sessionEnabled ? `已收录 ${sessionSources.length} 条会话` : '未开启' }),
           ),
           el('div', { class: 'wb-action-row' },
@@ -7363,25 +8106,76 @@ export function mountWorkbench(element, options = {}) {
               text: '配置数据源',
               onClick: () => openSettingsModal('workspace'),
             }),
-            el('button', {
-              class: 'wb-btn is-subtle is-sm',
-              type: 'button',
-              disabled: Boolean(state.busy.syncSess),
-              onClick: () => void runBusy('syncSess', async () => {
-                await api('/sync', { method: 'POST', body: { source: 'sessions' } })
-                await loadState({ silent: true })
-                toast('已同步工作区会话')
-              }),
-            }, svgIcon(ICONS.sync, 12), state.busy.syncSess ? '同步中…' : '同步会话'),
+            sourceSyncButton('sessions', '同步会话', 'is-subtle is-sm'),
           ),
         ),
+        el('div', { class: 'wb-meta-row' },
+          el('span', { text: `${workspaceList.length} 个目录` }),
+          capture.sessions?.lastCaptureAt ? el('span', { text: `· 最近采集 ${formatDateTime(capture.sessions.lastCaptureAt, tz())}` }) : null,
+          capture.sessions?.lastError || capture.sessions?.failedCount > 0 ? el('span', {
+            class: 'wb-source-error', text: capture.sessions.lastError?.message || `${capture.sessions.failedCount} 条读取失败`,
+          }) : null,
+        ),
         workspaceList.length
-          ? el('div', { class: 'wb-toolbar-group' },
-            ...workspaceList.map((p) => el('span', { class: 'wb-pill', attrs: { title: p }, text: pathBase(p) || p })),
+          ? el('div', { class: 'wb-source-dirs' },
+            ...workspaceList.map((p) => el('span', { attrs: { title: p } }, svgIcon(ICONS.folder, 13), pathBase(p) || p)),
           )
           : el('p', { class: 'wb-hint', text: '尚未勾选业务工作区。点击右上角「配置数据源」选择需要整理的工作项目。' }),
       )
       shell.slots.workspace.replaceChildren(workspaceCard)
+    }
+
+    if (want('overview')) {
+      const devices = arr(audioConn?.providers)
+      const active = devices.filter((device) => device.enabled)
+      const deviceErrors = active.filter((device) => device.lastError || ['error', 'degraded'].includes(device.state))
+      const muted = Boolean(audioConn?.arbiter?.muted || audioConn?.arbiter?.state === 'MUTED')
+      const streams = arr(audioConn?.activeStreams).length
+      const asrAlert = resolveRemoteAsrAlert(snap)
+      const failed = recSources.filter((source) => source.metadata?.asrStatus === 'failed').length
+      const queue = cov.queue?.byType?.audio_transcribe
+      const processing = Number(queue?.queued ?? 0) + Number(queue?.claimed ?? 0)
+      const cloud = (state.infra ?? snap?.infra)?.cloudSync ?? snap?.connectionStatus?.cloudSync
+      const recent = arr(snap?.episodes)
+      const sourceRow = (id, name, detail, status, tone = '') => el('button', {
+        class: 'wb-source-row', type: 'button', dataset: { sourceLink: id, focusKey: `source-${id}` },
+        onClick: () => selectSourceSection(id),
+      }, el('span', { class: 'wb-source-mark' }, svgIcon(SOURCE_SECTIONS.find(([key]) => key === id)[2], 17)),
+      el('span', { class: 'wb-source-detail' }, el('strong', { text: name }), el('span', { text: detail })),
+      el('span', { class: `wb-pill ${tone}`, text: status }), svgIcon(ICONS.chevronRight))
+
+      shell.slots.overview.replaceChildren(
+        el('section', { class: 'wb-card wb-source-list' },
+          el('h3', { class: 'wb-section-title', text: '设备与同步状态' }),
+          sourceRow('audio', '听觉与实时转录',
+            asrAlert?.detail || deviceErrors[0]?.lastError?.message || active.map((p) => p.name || p.id).join('、') || '在听觉设置中配置收音设备',
+            asrAlert || deviceErrors.length ? '需检查' : muted ? '已静音' : streams ? `${streams} 路收音中` : active.length ? `${active.length} 个已开启` : '未开启',
+            asrAlert || deviceErrors.length ? 'is-contested' : streams && !muted ? 'is-verified' : ''),
+          sourceRow('voiceprint', '声纹与说话人',
+            state.voiceprints.error || (pending ? '试听新声音并标记说话人' : '确认说话人，管理已建声纹档案'),
+            state.voiceprints.error ? '加载失败' : pending ? `${pending} 段待确认` : state.voiceprints.loaded ? '暂无待确认' : '读取中…',
+            state.voiceprints.error ? 'is-contested' : pending ? 'is-waiting' : ''),
+          sourceRow('recordings', '录音与转写',
+            capture.recordings?.lastError?.message || `已收录 ${recSources.length} 条录音${capture.recordings?.lastCaptureAt ? ` · 最近采集 ${formatDateTime(capture.recordings.lastCaptureAt, tz())}` : ''}`,
+            capture.recordings?.lastError ? '同步异常' : failed ? `${failed} 条失败` : processing ? `${processing} 条处理中` : '查看录音',
+            failed || capture.recordings?.lastError ? 'is-contested' : processing ? 'is-brand' : ''),
+          sourceRow('infra', '算力与沙箱', '查看算力、存储与备份，管理同步和自检',
+            state.infraError ? '读取失败' : cloud?.ready ? cloud.mode === 'local_mirror' ? '本地镜像就绪' : '云端已连接'
+              : cloud?.state === 'needs_oauth' ? '待授权' : cloud ? '待配置' : '查看状态',
+            state.infraError ? 'is-contested' : cloud?.ready ? 'is-verified' : cloud ? 'is-waiting' : ''),
+        ),
+        el('section', { class: 'wb-card wb-source-recent' },
+          el('div', { class: 'wb-section-head' },
+            el('h3', { class: 'wb-section-title', text: '最近整理' }),
+            el('button', { class: 'wb-btn is-sm is-ghost', type: 'button', text: '全部记录', onClick: () => selectSourceSection('episodes') }),
+          ),
+          recent.length ? recent.slice(0, 3).map((ep) => el('div', { class: 'wb-source-episode' },
+            svgIcon(['meeting', 'voice_memo'].includes(ep.episodeKind) ? ICONS.mic : ICONS.chat),
+            el('span', { text: ep.title || ep.sourceId }),
+            el('span', { class: 'wb-hint wb-num', text: formatDateTime(ep.endedAt || ep.createdAt, tz()) }),
+          )) : el('p', { class: 'wb-hint', text: '会话和录音整理后会显示在这里。' }),
+        ),
+      )
     }
 
     // 算力与沙箱（四层资源抽象底座 + v1 自保护沙箱 + 加密云存储双区状态）
@@ -7607,6 +8401,13 @@ export function mountWorkbench(element, options = {}) {
       } else {
         shell.slots.infra.replaceChildren()
       }
+      if (!infraData || state.infraError) {
+        shell.slots.infra.append(el('div', { class: 'wb-banner' },
+          el('span', { text: state.infraLoading ? '正在读取算力与存储状态…' : state.infraError || '暂无算力与存储状态' }),
+          el('button', { class: 'wb-btn is-sm', type: 'button', text: '重新读取', disabled: state.infraLoading,
+            onClick: () => void refreshInfra({ refreshSync: true }) }),
+        ))
+      }
     }
 
     // 听觉中枢（多源实时收音与离线同步状态 + 独立开关）
@@ -7767,7 +8568,11 @@ export function mountWorkbench(element, options = {}) {
       )
         shell.slots.audioHub.replaceChildren(audioHubCard)
       } else {
-        shell.slots.audioHub.replaceChildren()
+        shell.slots.audioHub.replaceChildren(el('div', { class: 'wb-card' },
+          el('div', { class: 'wb-section-head' }, el('h3', { class: 'wb-section-title', text: '听觉源' }),
+            el('button', { class: 'wb-btn is-sm', type: 'button', text: '听觉设置', onClick: () => openSettingsModal('voice') })),
+          el('span', { class: 'wb-hint', text: '尚未检测到收音设备。请在听觉设置中检查设备和连接。' }),
+          renderRemoteAsrAlertBanner(snap, { surface: 'sources' })))
       }
     }
 
@@ -8047,7 +8852,6 @@ export function mountWorkbench(element, options = {}) {
       if (reason === 'background' && hasMountedRec && isContainerAudioPlaying(shell.slots.recordings)) {
         recordingsDirty = true
       } else {
-        const recSources = arr(snap?.sources).filter((s) => s.kind === 'recording')
         const recConn = snap?.connectionStatus?.capture?.recordings ?? {}
         const audioQueue = cov.queue?.byType?.audio_transcribe ?? { queued: 0, claimed: 0, done: 0, failed: 0 }
         const sourceBadgeLabel = (m) => {
@@ -8073,20 +8877,11 @@ export function mountWorkbench(element, options = {}) {
               ? el('span', { class: 'wb-pill is-brand', text: `慢轨排队 ${cov.queue.byType.audio_refine.queued}` })
               : null),
         ),
-        el('button', {
-          class: 'wb-btn is-subtle is-sm',
-          type: 'button',
-          disabled: Boolean(state.busy.syncRec),
-          onClick: () => void runBusy('syncRec', async () => {
-            const r = await api('/recordings/sync', { method: 'POST', body: {} })
-            await loadState({ silent: true })
-            toast(`归档 ${r?.archived ?? 0} 条 · 入队 ${r?.queuedForAsr ?? 0} 条`)
-          }),
-        }, svgIcon(ICONS.sync, 12), state.busy.syncRec ? '同步中…' : '同步录音'),
+        sourceSyncButton('recordings', '同步录音', 'is-subtle is-sm'),
       ),
       recSources.length
         ? el('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
-          ...recSources.slice(0, 20).map((s) => {
+          ...recSources.slice(0, state.recordingLimit).map((s) => {
             const m = s.metadata ?? {}
             const asrState = m.asrStatus || (s.status === 'ready' ? 'completed' : 'pending')
             const taskUuid = m.taskUuid || s.id.replace(/^recording:/, '')
@@ -8223,6 +9018,13 @@ export function mountWorkbench(element, options = {}) {
           !cfg.recordingEnabled ? el('button', { class: 'wb-btn is-ghost is-sm', type: 'button', text: '在设置中开启', onClick: () => openSettingsModal('voice') }) : null,
         ),
         )
+        if (recSources.length > state.recordingLimit) {
+          recordingCard.append(el('button', {
+            type: 'button', class: 'wb-btn is-ghost', text: `显示更多录音（剩余 ${recSources.length - state.recordingLimit} 条）`,
+            dataset: { recordingMore: 'true' },
+            onClick: () => { state.recordingLimit += 20; syncSourcesPage({ onlySlot: 'recordings' }) },
+          }))
+        }
         shell.slots.recordings.replaceChildren(recordingCard)
         recordingsDirty = false
       }
@@ -8265,6 +9067,403 @@ export function mountWorkbench(element, options = {}) {
     return shell.containerEl
   }
 
+  // 记忆设置随主视图加载，兼容启动时已经固定静态资源清单的宿主。
+  function createMemorySettings() {
+    const MODES = [
+      ['builtin', '仅用内置记忆', '由小助理整理和检索，暂停与 novaMemory 的联动。'],
+      ['auto', '自动并行', '插件可用时开启影子验证，否则使用内置记忆。'],
+      ['novamemory_shadow', '影子验证', '同时写入两套记忆，仍由内置记忆提供检索结果。'],
+      ['novamemory_primary', '长期记忆优先', '检索时优先用 novaMemory 还原相关场景。'],
+    ]
+
+    const ROUTES = {
+      auto: '自动选择',
+      dsh_host_deepshare_mcp: 'DeepShare MCP',
+      openai_compatible: 'OpenAI 兼容网关',
+      dsh_host_llm: '宿主默认模型',
+    }
+
+    function readConfig() {
+      const snapshot = state.snapshot ?? {}
+      const runtime = snapshot.novaMemory ?? {}
+      const config = snapshot.settings?.novaMemory ?? runtime
+      const models = runtime.pluginConfig?.models ?? {}
+      const mcp = models.mcp ?? {}
+      const openai = models.openai ?? {}
+      // 白名单取值，避免把服务端脱敏字段带回更新请求。
+      return {
+        preferences: {
+          mode: config.mode || 'builtin',
+          bridgeRecordings: config.bridgeRecordings === true,
+          includeWorkspacesInQuery: config.includeWorkspacesInQuery === true,
+        },
+        models: {
+          route: models.route || 'auto',
+          fallbackToHostLlm: models.fallbackToHostLlm !== false,
+          mcp: {
+            enabled: mcp.enabled === true,
+            serviceId: textOf(mcp.serviceId), integrationId: textOf(mcp.integrationId),
+            l2Model: textOf(mcp.l2Model), l3Model: textOf(mcp.l3Model),
+          },
+          openai: {
+            enabled: openai.enabled === true,
+            l2BaseUrl: textOf(openai.l2BaseUrl), l2Model: textOf(openai.l2Model),
+            l3BaseUrl: textOf(openai.l3BaseUrl), l3Model: textOf(openai.l3Model),
+          },
+        },
+      }
+    }
+
+    let baseline = readConfig()
+    let draft = structuredClone(baseline)
+    let section = 'mode'
+    let busy = ''
+    let error = ''
+    let pairCode = ''
+    let pairNotice = ''
+    let exit = null
+    const sections = [
+      ['mode', '模式与范围', ICONS.layers],
+      ['models', '模型服务', ICONS.sliders],
+      ['status', '运行状态', ICONS.activity],
+    ]
+
+    function changes() {
+      const { preferences, models } = draft
+      const builtin = preferences.mode === 'builtin'
+      // 旧配置可能在内置模式下保留联动偏好。只有主动切回内置模式时才清除这两项。
+      const next = builtin
+        ? { mode: 'builtin', bridgeRecordings: false, includeWorkspacesInQuery: false }
+        : preferences
+      const updates = builtin && baseline.preferences.mode === 'builtin' ? {} : changedSettings(next, baseline.preferences)
+      const modelPatch = changedSettings(models, baseline.models)
+      const changedModels = Object.keys(modelPatch).length > 0
+      const canSave = Object.keys(updates).length > 0 || (!builtin && changedModels)
+      return { updates, modelPatch, changedModels, canSave, dirty: canSave || changedModels || Boolean(pairCode) }
+    }
+
+    function reset() {
+      // PATCH 已成功但随后的状态请求失败时，保留刚刚确认写入的值。
+      if (!state.loadError) baseline = readConfig()
+      draft = structuredClone(baseline)
+      pairCode = ''
+      pairNotice = ''
+      error = ''
+      exit = null
+    }
+
+    function tryLeave(page, options) {
+      if (busy) return false
+      if (!changes().dirty) return true
+      exit = { page, options }
+      renderMain()
+      return false
+    }
+
+    function show(id) {
+      section = id
+      renderMain({ resetScroll: true })
+    }
+
+    function updateStatus(root) {
+      const { canSave, dirty, changedModels } = changes()
+      const status = root.querySelector?.('[data-memory-status]')
+      if (!status) return
+      const builtin = draft.preferences.mode === 'builtin'
+      status.dataset.dirty = String(dirty)
+      status.className = error ? 'wb-memory-error' : 'wb-hint'
+      status.setAttribute('role', error ? 'alert' : 'status')
+      status.textContent = error || busy || (builtin && changedModels
+        ? '模型修改仍是草稿，切换记忆模式后可保存。'
+        : pairCode ? '配对码需单独兑换。' : dirty ? '有未保存的修改' : '暂无修改')
+      root.querySelector('[data-memory-save]').disabled = !!busy || !canSave
+      root.querySelector('[data-memory-reset]').disabled = !!busy || !dirty
+    }
+
+    async function save() {
+      const { updates, modelPatch, changedModels, canSave } = changes()
+      if (busy || !canSave) return
+      const updateModels = draft.preferences.mode !== 'builtin' && changedModels
+      let savedPreferences = false
+      error = ''
+      busy = '正在保存…'
+      renderMain()
+      try {
+        if (Object.keys(updates).length) {
+          const response = await api('/settings', { method: 'PATCH', body: { novaMemory: updates } })
+          if (response?.ok === false) throw new Error(response.error?.message || '工作台未能保存记忆偏好')
+          Object.assign(baseline.preferences, updates)
+          savedPreferences = true
+        }
+        if (updateModels) {
+          const response = await api('/memory/novamem/config', { method: 'PATCH', body: { models: modelPatch } })
+          if (response?.ok !== true) throw new Error(response?.error?.message || '记忆模型服务暂不可用')
+          baseline.models = structuredClone(draft.models)
+        }
+        await loadState({ silent: true })
+        if (!state.loadError) baseline = readConfig()
+        draft.preferences = { ...baseline.preferences }
+        if (updateModels || !changedModels) draft.models = structuredClone(baseline.models)
+        toast('已保存记忆设置')
+      } catch (err) {
+        error = savedPreferences ? `记忆偏好已保存，模型设置未保存。${err.message}` : `保存失败。${err.message}`
+        if (savedPreferences) {
+          section = 'models'
+          await loadState({ silent: true })
+        }
+      } finally {
+        busy = ''
+        renderMain()
+      }
+    }
+
+    async function pair() {
+      if (!pairCode.trim() || busy) return
+      const mcp = draft.models.mcp
+      busy = '正在兑换配对码…'
+      error = ''
+      pairNotice = ''
+      renderMain()
+      try {
+        const res = await api('/memory/novamem/mcp/pair', {
+          method: 'POST',
+          body: {
+            code: pairCode.trim(), serviceId: mcp.serviceId || undefined,
+            l2Model: mcp.l2Model || undefined, l3Model: mcp.l3Model || undefined, activate: true,
+          },
+        })
+        const active = res?.config?.models?.mcp
+        const integrationId = active?.integrationId || res?.paired?.integrationId
+        if (!res?.ok || !integrationId) throw new Error(res?.error?.message || '服务未返回连接标识')
+        pairCode = ''
+        pairNotice = '已绑定 DeepShare MCP 服务。'
+        // 配对接口会立即保存 MCP 连接，其余通道、路由与记忆范围仍然是草稿。
+        Object.assign(mcp, {
+          enabled: true, integrationId, serviceId: active?.serviceId || res.paired?.serviceId || mcp.serviceId,
+          l2Model: active?.l2Model ?? mcp.l2Model, l3Model: active?.l3Model ?? mcp.l3Model,
+        })
+        baseline.models.mcp = { ...mcp }
+        await loadState({ silent: true })
+      } catch (err) {
+        error = `配对失败。${err.message}`
+      } finally {
+        busy = ''
+        renderMain()
+      }
+    }
+
+    function heading(icon, title) {
+      return el('h3', { class: 'wb-section-title' }, svgIcon(icon, 16), title)
+    }
+
+    function hint(text) {
+      return el('p', { class: 'wb-hint', text })
+    }
+
+    function setting(obj, key, id, label, explanation = '', disabled = false) {
+      return el('label', { class: 'wb-memory-switch' },
+        el('span', {}, el('strong', { text: label }), explanation ? hint(explanation) : null),
+        el('input', {
+          class: 'wb-switch', type: 'checkbox', checked: !disabled && obj[key], disabled,
+          dataset: { focusKey: `set-novamem-${id}` },
+          onChange: (e) => { obj[key] = e.target.checked; error = ''; renderMain() },
+        }),
+      )
+    }
+
+    function renderMode(runtime) {
+      const p = draft.preferences
+      const builtin = p.mode === 'builtin'
+      const paused = runtime.pluginEnabled === false || runtime.pluginConfig?.enabled === false
+      return [
+        el('section', { class: 'wb-card', dataset: { settingsSection: 'novamemory' } },
+          heading(ICONS.layers, '记忆模式'),
+          el('div', { class: 'wb-memory-modes', attrs: { role: 'radiogroup', 'aria-label': '记忆模式' } },
+            ...MODES.map(([key, label, detail]) => el('label', { class: `wb-memory-mode${key === p.mode ? ' is-selected' : ''}` },
+              el('input', {
+                type: 'radio', name: 'memory-mode', value: key, checked: key === p.mode,
+                dataset: { focusKey: `set-novamem-mode-${key}`, memoryMode: key },
+                onChange: () => { p.mode = key; error = ''; renderMain() },
+              }),
+              el('span', {}, el('strong', { text: label }), hint(detail)),
+            ))),
+          !runtime.available || paused ? el('div', { class: 'wb-memory-note' },
+            svgIcon(ICONS.alert, 15),
+            `${runtime.available ? 'novaMemory 已暂停' : '未检测到 novaMemory 插件'}，当前使用内置记忆。${builtin ? '' : '保存的长期记忆偏好会在插件可用后生效。'}`) : null,
+        ),
+        el('section', { class: 'wb-card' },
+          heading(ICONS.sliders, '同步与检索范围'),
+          builtin ? hint('使用内置记忆时，以下两项均关闭。选择其他模式后可分别开启。') : null,
+          setting(p, 'bridgeRecordings', 'bridge-recordings', '同步精修录音和说话人信息',
+            '将精修后的转写内容及声纹归属写入 novaMemory。', builtin),
+          setting(p, 'includeWorkspacesInQuery', 'include-ws', '同时检索代码工作区记忆',
+            '查询小助理记忆时，也查找代码项目中的相关会话。', builtin),
+        ),
+      ]
+    }
+
+    function renderModels(runtime) {
+      const { models, preferences } = draft
+      const { mcp, openai } = models
+      if (preferences.mode === 'builtin' || !runtime.available) {
+        return [el('section', { class: 'wb-card' },
+          heading(ICONS.sliders, '记忆模型服务'),
+          hint(preferences.mode === 'builtin'
+            ? '仅用内置记忆时无需配置额外模型。选择其他模式后，可为 novaMemory 配置建模和场景重建服务。'
+            : '未检测到 novaMemory。插件可用后，可在这里选择记忆模型服务。'),
+          el('div', { class: 'wb-action-row' },
+            el('button', { type: 'button', class: 'wb-btn is-subtle', text: '查看记忆模式', onClick: () => show('mode') })),
+        )]
+      }
+      const field = (group, key, id, label, placeholder) => el('label', { class: 'wb-field' },
+        el('span', { class: 'wb-field-label', text: label }),
+        el('input', {
+          class: 'wb-input', value: group[key], placeholder, dataset: { focusKey: `set-novamem-${id}` },
+          onInput: (e) => { group[key] = e.target.value; error = '' },
+        }),
+      )
+      const fields = (...items) => el('div', { class: 'wb-form-row-2' }, ...items)
+      const pairButton = el('button', {
+        type: 'button', class: 'wb-btn', disabled: !pairCode.trim() || !!busy, text: '兑换配对码',
+        dataset: { memoryPair: 'true' }, onClick: () => void pair(),
+      })
+      return [
+        el('section', { class: 'wb-card' },
+          heading(ICONS.sliders, '记忆模型服务'),
+          el('label', { class: 'wb-field' },
+            el('span', { class: 'wb-field-label', text: '模型选择策略' }),
+            el('select', {
+              class: 'wb-select', dataset: { focusKey: 'set-novamem-route' },
+              onChange: (e) => { models.route = e.target.value; error = ''; renderMain() },
+            }, ...Object.entries(ROUTES).map(([value, label]) =>
+              el('option', { value, selected: models.route === value, text: label }))),
+          ),
+          models.route === 'auto' ? hint('优先使用已启用的 DeepShare MCP，其次使用 OpenAI 兼容网关。') : null,
+          models.route !== 'dsh_host_llm'
+            ? setting(models, 'fallbackToHostLlm', 'fallback-host', '远端不可用时使用宿主默认模型') : null,
+        ),
+        el('section', { class: 'wb-card' },
+          setting(mcp, 'enabled', 'mcp-enabled', 'DeepShare MCP', '使用已配对的服务进行滚动建模和场景重建。'),
+          mcp.enabled ? [
+            fields(field(mcp, 'serviceId', 'mcp-service', '服务 ID', '例如 nova-memory'),
+              field(mcp, 'integrationId', 'mcp-integration', '连接 ID', '留空自动匹配')),
+            fields(field(mcp, 'l2Model', 'mcp-l2', '滚动建模模型', '例如 v22-16k'),
+              field(mcp, 'l3Model', 'mcp-l3', '场景重建模型', '例如 l3-24k')),
+            el('div', { class: 'wb-memory-pair' },
+              el('input', {
+                type: 'password', class: 'wb-input', value: pairCode, placeholder: '粘贴配对码（可选）',
+                attrs: { 'aria-label': '记忆模型配对码', autocomplete: 'off' }, dataset: { focusKey: 'set-novamem-mcp-pair' },
+                onInput: (e) => { pairCode = e.target.value; pairButton.disabled = !pairCode.trim(); error = '' },
+              }), pairButton),
+            hint(pairNotice || '兑换后立即绑定当前服务和模型，放弃页面修改不会撤销绑定。'),
+          ] : null,
+        ),
+        el('section', { class: 'wb-card' },
+          setting(openai, 'enabled', 'openai-enabled', 'OpenAI 兼容网关', '分别指定建模和重建使用的接口。'),
+          openai.enabled ? [
+            fields(field(openai, 'l2BaseUrl', 'oai-l2-url', '建模接口地址', 'http://127.0.0.1:8000'),
+              field(openai, 'l2Model', 'oai-l2-model', '建模模型', '留空使用默认模型')),
+            fields(field(openai, 'l3BaseUrl', 'oai-l3-url', '重建接口地址', '留空复用建模地址'),
+              field(openai, 'l3Model', 'oai-l3-model', '重建模型', '留空复用建模模型')),
+          ] : null,
+        ),
+      ]
+    }
+
+    function renderStatus(runtime) {
+      const health = runtime.health ?? {}
+      const stats = runtime.stats ?? {}
+      const routes = (list) => list?.length ? list.map((key) => ROUTES[key] || key).join(' → ') : '未配置'
+      const row = (key, value) => el('div', { class: 'wb-memory-metric' },
+        el('span', { text: key }), el('strong', { class: 'wb-num', text: value ?? '暂无数据' }))
+      return [
+        el('section', { class: 'wb-card' },
+          el('div', { class: 'wb-section-head' },
+            heading(ICONS.activity, '长期记忆状态'),
+            el('button', {
+              type: 'button', class: 'wb-btn is-sm', text: '刷新状态', dataset: { memoryRefresh: 'true' },
+              onClick: async () => {
+                busy = '正在刷新…'
+                renderMain()
+                await loadState({ silent: true })
+                if (!changes().dirty) reset()
+                busy = ''
+                renderMain()
+              },
+            }),
+          ),
+          row('novaMemory', !runtime.available ? '未检测到插件' : runtime.pluginEnabled === false || runtime.pluginConfig?.enabled === false
+            ? '插件已暂停' : runtime.effectiveMode === 'builtin' ? '小助理未启用联动' : '已接入'),
+          runtime.available ? [
+            row('当前记忆空间', runtime.namespace),
+            row('记忆空间总数', health.namespaceCount),
+            row('当前空间建模轮次', health.rolling?.round_index),
+            row('本次运行已同步录音', stats.bridgedRecordingsTotal),
+            row('最近同步录音', formatDateTime(stats.lastBridgedAt, state.snapshot?.settings?.timezone) || '暂无记录'),
+            stats.lastError ? el('span', { class: 'wb-memory-error', text: stats.lastError }) : null,
+          ] : hint('内置记忆可以正常使用。接入 novaMemory 后，这里会显示建模与同步进度。'),
+        ),
+        runtime.available ? el('section', { class: 'wb-card' },
+          heading(ICONS.layers, '插件模型调用顺序'),
+          row('滚动建模', routes(health.models?.l2Routes)),
+          row('场景重建', routes(health.models?.l3Routes)),
+        ) : null,
+      ]
+    }
+
+    function renderPage() {
+      const rt = state.snapshot?.novaMemory ?? {}
+      const effective = rt.available && rt.pluginEnabled !== false && rt.pluginConfig?.enabled !== false
+        ? rt.effectiveMode : 'builtin'
+      const mode = MODES.find(([key]) => key === effective)?.[1] || '仅用内置记忆'
+      const root = el('div', {
+        class: 'wb-config-page wb-memory-settings', dataset: { wbPage: 'memory-settings' },
+        onInput: (e) => updateStatus(e.currentTarget),
+      },
+        configHeading('记忆设置', '选择小助理如何整理和检索记忆，管理长期记忆使用的模型。',
+          el('span', { class: 'wb-memory-current', dataset: { memoryEffective: effective } },
+            svgIcon(ICONS.layers, 15), `${state.loadError ? '上次确认' : '当前生效'} · ${mode}`)),
+        state.loadError ? el('div', { class: 'wb-banner is-danger', attrs: { role: 'alert' } },
+          el('span', { text: '未能获取最新记忆状态，可在「运行状态」中重新刷新。' })) : null,
+        el('div', { class: 'wb-config-layout', inert: !!busy || !!exit },
+          el('nav', { class: 'wb-config-nav', attrs: { 'aria-label': '记忆设置分类' } },
+            ...sections.map((item) => configNavItem(item, section === item[0], () => show(item[0])))),
+          el('div', { class: 'wb-config-content' },
+            section === 'mode' ? renderMode(rt) : section === 'models' ? renderModels(rt) : renderStatus(rt)),
+        ),
+        el('div', { class: 'wb-memory-footer' },
+          exit ? [
+            el('span', { attrs: { role: 'alert' }, text: '放弃未保存的记忆设置并离开？' }),
+            el('div', { class: 'wb-action-row' },
+              el('button', { class: 'wb-btn', type: 'button', text: '继续编辑', dataset: { memoryContinue: 'true' },
+                onClick: () => { exit = null; renderMain() } }),
+              el('button', { class: 'wb-btn is-danger', type: 'button', text: '放弃修改', dataset: { memoryDiscard: 'true' },
+                onClick: () => { const target = exit; reset(); navigateTo(target.page, target.options) } }),
+            ),
+          ] : [
+            el('span', { dataset: { memoryStatus: 'true' }, attrs: { role: 'status' } }),
+            el('div', { class: 'wb-action-row' },
+              el('button', { class: 'wb-btn', type: 'button', text: '撤销修改', dataset: { memoryReset: 'true' },
+                onClick: () => { reset(); renderMain() } }),
+              el('button', { class: 'wb-btn is-primary', type: 'button', text: '保存记忆设置', dataset: { memorySave: 'true' },
+                onClick: () => void save() }),
+            ),
+          ],
+        ),
+      )
+      updateStatus(root)
+      return root
+    }
+
+    function backgroundUpdate(editing) {
+      if (busy || editing || exit) return false
+      if (!changes().dirty) reset()
+      return true
+    }
+
+    return { renderPage, tryLeave, backgroundUpdate }
+  }
+
   // ── 主区域分发（同页刷新严格保留 scrollTop 与输入焦点，仅主动跨页导航归零） ──
 
   function renderMain({ resetScroll = false, reason = 'user' } = {}) {
@@ -8285,6 +9484,8 @@ export function mountWorkbench(element, options = {}) {
 
     const pageKey = state.page === 'telemetry' ? 'sources' : state.page
     const samePage = Boolean(!resetScroll && lastRenderedPage && lastRenderedPage === pageKey)
+    if (samePage && pageKey === 'memory-settings' && reason === 'background'
+      && !state.memorySettings?.backgroundUpdate(isContainerInputFocused(mainEl))) return
     const savedMainScrollTop = samePage ? Number(mainEl.scrollTop || 0) : 0
     const savedMainScrollLeft = samePage ? Number(mainEl.scrollLeft || 0) : 0
     const savedInnerScrolls = samePage ? captureScrollPositions(mainEl) : []
@@ -8321,6 +9522,10 @@ export function mountWorkbench(element, options = {}) {
     else if (pageKey === 'matters') nodes = renderMattersPage()
     else if (pageKey === 'matter') nodes = renderMatterDossier()
     else if (pageKey === 'memory') nodes = renderMemoryPage()
+    else if (pageKey === 'memory-settings') {
+      state.memorySettings ??= createMemorySettings()
+      nodes = [state.memorySettings.renderPage()]
+    }
 
     if (isGraphMode) {
       mainEl.replaceChildren(...nodes)
@@ -8337,6 +9542,9 @@ export function mountWorkbench(element, options = {}) {
       mainEl.scrollTop = savedMainScrollTop
     } else if (resetScroll) {
       mainEl.scrollTop = 0
+      if (pageKey === 'memory-settings' && reason === 'user') {
+        mainEl.querySelector?.('[data-config-section][aria-current="page"]')?.focus?.({ preventScroll: true })
+      }
     }
   }
 
@@ -8346,9 +9554,11 @@ export function mountWorkbench(element, options = {}) {
 
   function closeModal() {
     const wasSettings = state.modal?.kind === 'settings'
+    if (wasSettings) state.settingsDraft = null
     const needsDeferred = Boolean(state.settingsDeferredRefresh)
     state.settingsDeferredRefresh = false
     renderSettingsDshSlotFn = null
+    renderSettingsMeshSlotFn = null
     disposePickers()
     state.modal = null
     lastModalViewKey = ''
@@ -8577,11 +9787,7 @@ export function mountWorkbench(element, options = {}) {
       d.remoteAsrDshLoaded = true
       d.remoteAsrDshError = ''
       const matched = findMatchedDshService(services, d.remoteAsrDstnServiceId, d.remoteAsrDstnSupplyId, d.remoteAsrDstnIntegrationId)
-      if (matched) {
-        d.remoteAsrDstnServiceId = matched.id
-        d.remoteAsrDstnSupplyId = matched.supplyId
-        if (matched.integrationId) d.remoteAsrDstnIntegrationId = matched.integrationId
-      }
+      // 后台发现的候选只用于展示和探测。选择服务或一键接入时才修改配置。
       // 手动点击「刷新匹配」且远端供给刚恢复在线时，自动复测后端健康以立即消除顶部旧断连横幅
       const remoteRt = state.snapshot?.connectionStatus?.audio?.asrWorker?.remote
       if (!silent && matched?.integrationId && matched.online && remoteRt?.enabled && remoteRt?.lastHealthOk !== true) {
@@ -8601,6 +9807,18 @@ export function mountWorkbench(element, options = {}) {
   }
 
   function openSettingsModal(initialTab = 'workspace') {
+    if (['memory', 'memory-settings', 'sources'].includes(initialTab)) {
+      const page = initialTab === 'sources' ? 'sources' : 'memory-settings'
+      if (state.modal?.kind === 'settings') requestSettingsExit(page)
+      else navigateTo(page)
+      return
+    }
+    if (state.modal?.kind === 'settings') {
+      if (state.modal.saving || state.modal.exitIntent) return
+      overlayEl.querySelector?.(`[data-settings-tab="${normalizeSettingsTab(initialTab)}"]`)?.click?.()
+      if (initialTab === 'daily') focusDailySettings()
+      return
+    }
     const cur = settings()
     const audioCfg = cur.audioSources ?? {}
     const a1Cfg = audioCfg.a1Ble ?? {}
@@ -8630,14 +9848,77 @@ export function mountWorkbench(element, options = {}) {
         initialTransport = hasDshMcpChannel() ? 'dsh_host_mcp' : 'direct_http'
       }
     }
+    const directRuntime = remoteAsrRuntime?.direct ?? {}
+    const dstnRuntime = remoteAsrRuntime?.dstn ?? {}
+    const initialDirectEnabled = typeof remoteAsrCfg.directEnabled === 'boolean'
+      ? remoteAsrCfg.directEnabled
+      : (typeof directRuntime.enabled === 'boolean'
+        ? directRuntime.enabled
+        : Boolean(remoteAsrCfg.enabled === true && (initialTransport === 'direct_http' || initialTransport === 'mcp_http')))
+    const initialDstnEnabled = typeof remoteAsrCfg.dstnEnabled === 'boolean'
+      ? remoteAsrCfg.dstnEnabled
+      : (typeof dstnRuntime.enabled === 'boolean'
+        ? dstnRuntime.enabled
+        : Boolean(remoteAsrCfg.enabled === true && (initialTransport === 'dsh_host_mcp' || initialTransport === 'dstn_mcp')))
+    const rawStreamOrder = Array.isArray(speechCfg.routes?.stream_asr) && speechCfg.routes.stream_asr.length
+      ? speechCfg.routes.stream_asr
+      : ['direct_h20', 'local_edge', 'dstn_mcp']
+    const normalizedStreamOrder = rawStreamOrder
+      .map((id) => {
+        const k = textOf(id).toLowerCase()
+        if (k === 'remote_service' || k === 'remote_h20') return 'direct_h20'
+        if (k === 'local_mlx') return 'local_edge'
+        return k
+      })
+      .filter((k) => ['direct_h20', 'dstn_mcp', 'local_edge'].includes(k))
+    for (const defId of ['direct_h20', 'local_edge', 'dstn_mcp']) {
+      if (!normalizedStreamOrder.includes(defId)) normalizedStreamOrder.push(defId)
+    }
+    const initialStreamAsrOrder = normalizedStreamOrder.join(',')
+
+    const macAudioCfg = audioCfg.macAudio ?? {}
+    const fastTrackCfg = audioCfg.fastTrack ?? {}
+    const defaultExcludedMusicApps = [
+      'com.apple.Music',
+      'com.spotify.client',
+      'com.netease.163music',
+      'com.tencent.QQMusicMac',
+      'com.kugou.mac',
+      'com.kugou.KugouMusic',
+      'com.kuwo.mac',
+      'com.kuwo.KuwoMusic',
+      'com.bytedance.luna.music',
+      'com.soda.music',
+      'com.tidal.desktop',
+      'com.amazon.music',
+    ]
+    const initialExcludedMusicApps = Array.isArray(macAudioCfg.excludedSystemAudioApps)
+      ? macAudioCfg.excludedSystemAudioApps.map((s) => textOf(s)).filter(Boolean)
+      : defaultExcludedMusicApps
     const mappedTab = normalizeSettingsTab(initialTab)
     state.settingsTab = mappedTab
     state.settingsAdvancedOpen = false
     state.settingsDeferredRefresh = false
+    const dt = cur.dailyTodo ?? {}
     state.settingsDraft = {
+      dailyTodoEnabled: dt.enabled !== false,
+      dailyTodoInterval: Number(dt.intervalMinutes ?? 60),
+      dailyTodoQuietStart: dt.quietHoursStart === null || dt.quietHoursStart === undefined ? '' : String(dt.quietHoursStart),
+      dailyTodoQuietEnd: dt.quietHoursEnd === null || dt.quietHoursEnd === undefined ? '' : String(dt.quietHoursEnd),
+      dailyTodoCarryOver: dt.carryOverManual !== false,
+      dailyTodoTrackSessions: dt.trackActiveSessions !== false,
+      dailyTodoLifeContext: textOf(dt.lifeContext),
+      dailyTodoAppleCalendar: dt.includeAppleCalendar !== false,
+      dailyTodoAppleReminders: dt.includeAppleReminders !== false,
+      dailyTodoFeishuCalendar: dt.includeFeishuCalendar !== false,
+      dailyTodoFeishuIm: dt.includeFeishuIm !== false,
+      cloudAutoDeviceSync: cur.cloudSync?.autoDeviceSync !== false,
+      dailyTodoAlertPet: dt.alertUrgentViaPet !== false,
+      dailyTodoAutoEvents: dt.autoRefreshOnEvents !== false,
       provider: textOf(cur.provider),
       model: textOf(cur.model),
       reasoningEffort: textOf(cur.reasoningEffort) || 'max',
+      assistantWorkspacePath: textOf(cur.assistantWorkspacePath),
       sessionEnabled: cur.sessionEnabled === true,
       workspacePaths: arr(cur.workspacePaths).join('\n'),
       recordingEnabled: cur.recordingEnabled === true,
@@ -8649,9 +9930,17 @@ export function mountWorkbench(element, options = {}) {
       a1AutoDiscover: a1Cfg.autoDiscoverDefaultConfig !== false,
       a1SyncOffline: a1Cfg.syncOfflineOnConnect !== false,
       a1DevicePaths: arr(a1Cfg.devices).map((d) => textOf(d?.configPath)).filter(Boolean).join('\n'),
+      macExcludeMusicApps: macAudioCfg.excludeMusicApps !== false,
+      macExcludedSystemAudioApps: initialExcludedMusicApps.join('\n'),
+      fastTrackMaxBacklogSec: fastTrackCfg.maxBacklogMs === 0 ? 0 : Math.round(Number(fastTrackCfg.maxBacklogMs ?? 20_000) / 1000),
+      fastTrackMaxUtteranceSec: Number(fastTrackCfg.maxUtteranceSec ?? 5.5),
+      fastTrackPartialIntervalMs: Number(fastTrackCfg.partialIntervalMs ?? 1200),
       pushIngestEnabled: audioCfg.pushIngest?.enabled !== false,
       asrIdleUnloadSeconds: Number(audioCfg.asrIdleUnloadSeconds ?? 180),
-      remoteAsrEnabled: remoteAsrCfg.enabled === true,
+      remoteAsrEnabled: remoteAsrCfg.enabled === true || initialDirectEnabled || initialDstnEnabled,
+      directH20Enabled: initialDirectEnabled,
+      dstnMcpEnabled: initialDstnEnabled,
+      streamAsrOrder: initialStreamAsrOrder,
       remoteAsrDisplayName: textOf(remoteAsrCfg.displayName || speechCfg.remoteServiceLabel) || '',
       remoteAsrMode: textOf(remoteAsrCfg.mode) || 'auto',
       remoteAsrTransport: initialTransport,
@@ -8700,8 +9989,9 @@ export function mountWorkbench(element, options = {}) {
       remoteAsrProbeResult: null,
       remoteAsrProbing: false,
     }
-    state.modal = { kind: 'settings', saving: false, error: '' }
+    state.modal = { kind: 'settings', saving: false, error: '', baseline: settingsPayload(state.settingsDraft) }
     renderModal({ resetScroll: true })
+    if (initialTab === 'daily') focusDailySettings()
     if (state.settingsDraft.remoteAsrEnabled && state.settingsDraft.remoteAsrTransport === 'dsh_host_mcp' && hasDshMcpChannel()) {
       void refreshDshMcpServices({ silent: true })
     }
@@ -8710,21 +10000,19 @@ export function mountWorkbench(element, options = {}) {
     }
   }
 
+  function focusDailySettings() {
+    overlayEl.querySelector?.('[data-focus-key="set-daily-enabled"]')?.focus?.({ preventScroll: true })
+    overlayEl.querySelector?.('[data-settings-section="daily"]')?.scrollIntoView?.({ block: 'start' })
+  }
+
   function openOpsModal() {
     const cur = settings()
-    const dt = cur.dailyTodo ?? {}
     state.opsDraft = {
       dailyTokenBudget: Number(cur.dailyTokenBudget ?? 0),
       sessionIdleMinutes: Number(cur.sessionIdleMinutes ?? 15),
       localAsrGapSplitMinutes: Number(cur.localAsrGapSplitMinutes ?? 10),
       sessionInterval: Number(cur.syncPolicies?.sessions?.intervalMinutes ?? 30),
       recordingInterval: Number(cur.syncPolicies?.recordings?.intervalMinutes ?? 20),
-      dailyTodoEnabled: dt.enabled !== false,
-      dailyTodoInterval: Number(dt.intervalMinutes ?? 60),
-      dailyTodoQuietStart: dt.quietHoursStart === null || dt.quietHoursStart === undefined ? '' : String(dt.quietHoursStart),
-      dailyTodoQuietEnd: dt.quietHoursEnd === null || dt.quietHoursEnd === undefined ? '' : String(dt.quietHoursEnd),
-      dailyTodoCarryOver: dt.carryOverManual !== false,
-      dailyTodoTrackSessions: dt.trackActiveSessions !== false,
     }
     state.modal = { kind: 'ops', saving: false, error: '' }
     renderModal()
@@ -8735,16 +10023,12 @@ export function mountWorkbench(element, options = {}) {
       kind: 'todo_templates',
       tab: tab === 'assistant' ? 'assistant' : 'user',
       generationMode: 'static',
-      title: '',
-      notes: '',
-      planGoal: '',
-      cycleDays: 30,
-      itemsPerDay: 2,
-      executionPrompt: '',
-      scheduleTime: '09:00',
-      schedulePreset: 'daily',
-      notifyPolicy: 'only_on_new_findings',
-      priority: tab === 'assistant' ? 2 : 1,
+      drafts: {
+        static: { title: '', notes: '', schedulePreset: 'daily', priority: 1 },
+        plan_generated: { title: '', planGoal: '', cycleDays: 30, itemsPerDay: 2, schedulePreset: 'daily', priority: 1 },
+        assistant: { title: '', executionPrompt: '', scheduleTime: '09:00', schedulePreset: 'daily', notifyPolicy: 'only_on_new_findings', priority: 2 },
+      },
+      deleteTemplateId: null,
       historyTemplateId: null,
       historyRuns: [],
       historyLoading: false,
@@ -8841,6 +10125,7 @@ export function mountWorkbench(element, options = {}) {
             draft.provider = textOf(next?.provider)
             draft.model = textOf(next?.model)
             if (next?.reasoningEffort) draft.reasoningEffort = textOf(next.reasoningEffort)
+            if (draft === state.settingsDraft) syncSettingsStatus()
           },
         })
         if (handle) mountedPickers.push(handle)
@@ -8983,57 +10268,535 @@ export function mountWorkbench(element, options = {}) {
     renderModal()
   }
 
+  function settingsPayload(d) {
+    const a1Devices = String(d.a1DevicePaths || '')
+      .split('\n')
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .map((configPath, idx) => ({ id: `a1-custom-${idx + 1}`, configPath, enabled: true }))
+    const patch = {
+      provider: d.provider.trim(),
+      model: d.model.trim(),
+      reasoningEffort: d.reasoningEffort || 'max',
+      assistantWorkspacePath: textOf(d.assistantWorkspacePath),
+      sessionEnabled: d.sessionEnabled,
+      workspacePaths: d.workspacePaths.split('\n').map((s) => s.trim()).filter(Boolean),
+      recordingEnabled: d.recordingEnabled,
+      dwsProfile: d.dwsProfile.trim() || 'default',
+      recordingTranscriptMode: d.recordingTranscriptMode,
+      localAsrModel: d.localAsrModel,
+      archiveAudio: d.archiveAudio,
+      audioSources: {
+        a1Ble: {
+          enabled: d.a1BleEnabled,
+          autoDiscoverDefaultConfig: d.a1AutoDiscover,
+          syncOfflineOnConnect: d.a1SyncOffline,
+          devices: a1Devices,
+        },
+        macAudio: {
+          excludeMusicApps: d.macExcludeMusicApps !== false,
+          excludedSystemAudioApps: String(d.macExcludedSystemAudioApps ?? '')
+            .split(/[\n,;，；]+/u)
+            .map((s) => s.trim())
+            .filter(Boolean),
+        },
+        fastTrack: {
+          maxBacklogMs: Number(d.fastTrackMaxBacklogSec) === 0
+            ? 0
+            : Math.max(2, Math.min(300, Math.round(Number(d.fastTrackMaxBacklogSec) || 20))) * 1000,
+          maxUtteranceSec: Number(Math.max(2.5, Math.min(20, Number(d.fastTrackMaxUtteranceSec) || 5.5)).toFixed(1)),
+          partialIntervalMs: Math.max(400, Math.min(5000, Math.round(Number(d.fastTrackPartialIntervalMs) || 1200))),
+        },
+        dingtalkDws: {
+          enabled: d.recordingEnabled,
+        },
+        pushIngest: {
+          enabled: d.pushIngestEnabled,
+        },
+        remoteAsr: {
+          enabled: d.remoteAsrEnabled,
+          directEnabled: Boolean(d.remoteAsrEnabled && d.directH20Enabled),
+          dstnEnabled: Boolean(d.remoteAsrEnabled && d.dstnMcpEnabled),
+          displayName: d.remoteAsrDisplayName.trim(),
+          mode: d.remoteAsrMode || 'auto',
+          transport: d.remoteAsrTransport || (hasDshMcpChannel() ? 'dsh_host_mcp' : 'direct_http'),
+          baseUrl: d.remoteAsrBaseUrl.trim() || 'http://127.0.0.1:18100',
+          mcpUrl: d.remoteAsrMcpUrl.trim(),
+          dstnPlatformUrl: d.remoteAsrDstnPlatformUrl.trim(),
+          dstnIntegrationId: textOf(d.remoteAsrDstnIntegrationId),
+          dstnSupplyId: d.remoteAsrDstnSupplyId.trim(),
+          dstnServiceId: d.remoteAsrDstnServiceId.trim() || 'h20-ear-asr',
+          fastTimeoutMs: Math.max(300, Number(d.remoteAsrFastTimeoutMs) || 1500),
+          slowRefineEnabled: d.remoteAsrSlowRefineEnabled,
+        },
+        speech: {
+          remoteServiceLabel: d.remoteAsrDisplayName.trim(),
+          routes: {
+            stream_asr: String(d.streamAsrOrder || 'direct_h20,local_edge,dstn_mcp')
+              .split(',')
+              .map((s) => s.trim())
+              .filter(Boolean),
+          },
+          computeMesh: {
+            enabled: d.speechMeshEnabled,
+            preferForBatchRefine: d.speechMeshPreferBatch,
+            preferForVoiceprintMigration: d.speechMeshPreferVoiceprint,
+            workerMode: d.speechMeshWorkerMode || 'auto',
+            workerEndpointUrl: d.speechMeshWorkerEndpointUrl.trim(),
+            workerEnvFile: d.speechMeshWorkerEnvFile.trim(),
+            workerCommand: d.speechMeshWorkerCommand.trim(),
+            requirements: {
+              requireGpu: d.speechMeshRequireGpu,
+              minGpuMemoryMb: Math.max(0, Number(d.speechMeshMinGpuMemMb) || 0),
+              preferredMachineId: d.speechMeshPreferredMachineId.trim(),
+            },
+          },
+        },
+        asrIdleUnloadSeconds: Math.max(30, Number(d.asrIdleUnloadSeconds) || 180),
+      },
+      ...(d.remoteAsrTokenInput.trim() ? { remoteAsrToken: d.remoteAsrTokenInput.trim() } : {}),
+      ...(d.remoteAsrHmacInput.trim() ? { remoteAsrHmacSecret: d.remoteAsrHmacInput.trim() } : {}),
+      ...(d.remoteAsrDstnTokenInput.trim() ? { remoteAsrDstnToken: d.remoteAsrDstnTokenInput.trim() } : {}),
+      dailyTodo: {
+        enabled: d.dailyTodoEnabled !== false,
+        intervalMinutes: Number(d.dailyTodoInterval),
+        quietHoursStart: d.dailyTodoQuietStart === '' ? null : Number(d.dailyTodoQuietStart),
+        quietHoursEnd: d.dailyTodoQuietEnd === '' ? null : Number(d.dailyTodoQuietEnd),
+        carryOverManual: d.dailyTodoCarryOver !== false,
+        trackActiveSessions: d.dailyTodoTrackSessions !== false,
+        lifeContext: String(d.dailyTodoLifeContext ?? '').trim(),
+        includeAppleCalendar: d.dailyTodoAppleCalendar !== false,
+        includeAppleReminders: d.dailyTodoAppleReminders !== false,
+        includeFeishuCalendar: d.dailyTodoFeishuCalendar !== false,
+        includeFeishuIm: d.dailyTodoFeishuIm !== false,
+        alertUrgentViaPet: d.dailyTodoAlertPet !== false,
+        autoRefreshOnEvents: d.dailyTodoAutoEvents !== false,
+      },
+      cloudSync: {
+        autoDeviceSync: d.cloudAutoDeviceSync !== false,
+      },
+    }
+    return patch
+  }
+
+  // /settings 逐字段合并嵌套对象，目录和设备列表则整体替换。
+  function changedSettings(next, previous) {
+    const updates = {}
+    for (const [key, value] of Object.entries(next)) {
+      if (value && typeof value === 'object' && !Array.isArray(value)) {
+        const nested = changedSettings(value, previous?.[key])
+        if (Object.keys(nested).length) updates[key] = nested
+      } else if (JSON.stringify(value) !== JSON.stringify(previous?.[key])) {
+        updates[key] = value
+      }
+    }
+    return updates
+  }
+
+  function settingsChanges() {
+    const updates = changedSettings(settingsPayload(state.settingsDraft), state.modal.baseline)
+    return { updates, dirty: Object.keys(updates).length > 0 }
+  }
+
+  function syncSettingsStatus(event) {
+    const m = state.modal
+    if (m?.kind !== 'settings') return
+    if (m.invalidDaily && event?.target?.closest?.('[data-settings-section="daily"]')) {
+      overlayEl.querySelector?.(m.invalidDaily)?.removeAttribute?.('aria-invalid')
+      m.invalidDaily = null
+      m.error = ''
+    }
+    const d = state.settingsDraft
+    const labels = {
+      workspace: d.sessionEnabled ? `${d.workspacePaths.split('\n').filter((p) => p.trim()).length} 个目录` : '会话采集已关闭',
+      voice: !d.remoteAsrEnabled || ['local_mlx', 'local_edge'].includes(d.remoteAsrMode)
+        ? '本机转写' : d.remoteAsrMode === 'auto' ? '远端优先' : '仅远端转写',
+      model: d.provider.trim() && d.model.trim() ? d.model.trim() : '未选择模型',
+    }
+    for (const [id, label] of Object.entries(labels)) {
+      const node = overlayEl.querySelector?.(`[data-settings-caption="${id}"]`)
+      if (node) { node.textContent = label; node.title = label }
+    }
+    const status = overlayEl.querySelector?.('[data-settings-status]')
+    if (status) {
+      const { dirty } = settingsChanges()
+      status.dataset.dirty = String(dirty)
+      status.className = `wb-hint ${m.error ? 'wb-settings-error' : 'wb-settings-status'}`
+      status.setAttribute('role', m.error ? 'alert' : 'status')
+      const message = m.error || (m.saving ? '正在保存…' : dirty ? '有未保存的修改' : '暂无修改')
+      if (status.textContent !== message) status.textContent = message
+      if (m.invalidDaily) overlayEl.querySelector?.(m.invalidDaily)?.setAttribute?.('aria-invalid', 'true')
+      const save = overlayEl.querySelector?.('[data-settings-save]')
+      if (save) save.disabled = Boolean(m.saving || (!dirty && settings().onboardingCompleted))
+      const resetDefault = overlayEl.querySelector?.('[data-assistant-reset-default]')
+      if (resetDefault) resetDefault.disabled = Boolean(!textOf(d.assistantWorkspacePath) || m.saving)
+    }
+  }
+
+  function settingsHeading(icon, title) {
+    return el('h3', { class: 'wb-settings-section-title' }, svgIcon(icon, 16), title)
+  }
+
+  function renderDailySettings(d) {
+    const hourSelect = (key, label) => el('select', {
+      class: 'wb-select',
+      attrs: { 'aria-label': label },
+      onChange: (e) => {
+        d[key] = e.target.value
+        if (d[key] === '') {
+          d.dailyTodoQuietStart = ''
+          d.dailyTodoQuietEnd = ''
+          renderModal()
+        }
+      },
+    },
+      el('option', { value: '', selected: d[key] === '', text: '关闭' }),
+      ...Array.from({ length: 24 }, (_, h) => el('option', {
+        value: String(h), selected: d[key] === String(h), text: `${String(h).padStart(2, '0')}:00`,
+      })),
+    )
+    const schedCtx = state.snapshot?.dailyTodo?.nextStepPlan?.scheduleContext ?? {}
+    const appleAuthorized = schedCtx.calendarStatus === 'authorized' || schedCtx.remindersStatus === 'authorized'
+    const scheduleStatusText = !schedCtx.supported
+      ? '仅 macOS 支持'
+      : appleAuthorized
+        ? `已授权（日历 ${arr(schedCtx.events).length} · 提醒 ${arr(schedCtx.reminders).length}）`
+        : (schedCtx.calendarStatus === 'denied' || schedCtx.remindersStatus === 'denied')
+          ? '系统未授权（请在隐私设置开启）'
+          : '待授权读取'
+    const feishuCtx = state.snapshot?.dailyTodo?.nextStepPlan?.feishuContext ?? {}
+    const feishuPendingUrl = feishuCtx.pendingAuth?.verificationUrl || ''
+    const feishuMissing = arr(feishuCtx.missingScopes)
+    const feishuStatusText = !feishuCtx.available
+      ? '未检测到 lark-cli'
+      : feishuCtx.status === 'disabled'
+        ? '已关闭'
+        : feishuCtx.status === 'authorized' && feishuMissing.length > 0
+          ? `缺少 ${feishuMissing.length} 项权限`
+          : feishuCtx.status === 'authorized'
+            ? `已授权${feishuCtx.userName ? ` · ${feishuCtx.userName}` : ''}（日程 ${arr(feishuCtx.events).length} · 对话 ${arr(feishuCtx.conversations).length}）`
+            : feishuPendingUrl
+              ? '等待浏览器确认授权'
+              : '待飞书个人授权'
+    return el('section', { class: 'wb-form-group', dataset: { settingsSection: 'daily' } },
+      settingsHeading(ICONS.checklist, '下一步建议与生活节奏'),
+      el('label', { class: 'wb-field' },
+        el('span', { class: 'wb-field-label', text: '个人与生活节奏说明（帮助小助理按时间段平衡工作与生活）' }),
+        el('textarea', {
+          class: 'wb-textarea',
+          rows: '3',
+          value: d.dailyTodoLifeContext,
+          placeholder: '例如：工作日 9:30-18:30 专注研发项目；17:30 后关注孩子放学复述与家庭安排；银行/生活办事尽量利用工作日下午处理。',
+          dataset: { focusKey: 'set-daily-life-context' },
+          attrs: { 'aria-label': '个人与生活节奏说明' },
+          onInput: (e) => { d.dailyTodoLifeContext = e.target.value },
+        }),
+      ),
+      el('div', { class: 'wb-settings-divider' }),
+      toggleRow('定时评估今日下一步', d.dailyTodoEnabled, (v) => {
+        d.dailyTodoEnabled = v
+        const minutes = Number(d.dailyTodoInterval)
+        if (!v && (!Number.isInteger(minutes) || minutes < 5 || minutes > 360)) {
+          d.dailyTodoInterval = state.modal.baseline.dailyTodo.intervalMinutes
+        }
+        renderModal()
+      }, { focusKey: 'set-daily-enabled' }),
+      el('div', { class: 'wb-daily-schedule' },
+        el('label', { class: 'wb-field' },
+          el('span', { class: 'wb-field-label', text: '评估间隔（分钟）' }),
+          el('input', {
+            class: 'wb-input', type: 'number', min: '5', max: '360', step: '1',
+            value: String(d.dailyTodoInterval), disabled: !d.dailyTodoEnabled,
+            dataset: { focusKey: 'set-daily-interval' },
+            attrs: { 'aria-label': '待办整理间隔' },
+            onInput: (e) => { d.dailyTodoInterval = e.target.value },
+          }),
+        ),
+        el('div', { class: 'wb-field' },
+          el('span', { class: 'wb-field-label', text: '静默时段' }),
+          el('div', { class: 'wb-hour-range' },
+            hourSelect('dailyTodoQuietStart', '静默起始小时'),
+            el('span', { class: 'wb-hint', text: '至' }),
+            hourSelect('dailyTodoQuietEnd', '静默结束小时'),
+          ),
+        ),
+      ),
+      el('p', { class: 'wb-hint', text: `静默时段内暂停自动评估、高紧迫宠物提醒、动态计划与助理代办。时区为 ${tz()}。` }),
+      el('div', { class: 'wb-settings-divider' }),
+      toggleRow('会话阻塞或新录音消化后自动重算下一步', d.dailyTodoAutoEvents, (v) => { d.dailyTodoAutoEvents = v }, { focusKey: 'set-daily-auto-events' }),
+      toggleRow('高紧迫建议联动桌面宠物轻提醒', d.dailyTodoAlertPet, (v) => { d.dailyTodoAlertPet = v }, { focusKey: 'set-daily-alert-pet' }),
+      toggleRow('未完成的手动任务顺延到次日', d.dailyTodoCarryOver, (v) => { d.dailyTodoCarryOver = v }, { focusKey: 'set-daily-carry' }),
+      toggleRow('跟踪活跃项目会话状态', d.dailyTodoTrackSessions, (v) => { d.dailyTodoTrackSessions = v }, { focusKey: 'set-daily-track' }),
+      el('div', { class: 'wb-settings-divider' }),
+      el('div', { class: 'wb-section-head' },
+        el('span', { class: 'wb-field-label', text: '本机 macOS 日历与提醒事项（只读）' }),
+        el('span', { class: 'wb-pill', text: scheduleStatusText }),
+      ),
+      toggleRow('读取本机日历日程（Calendar）', d.dailyTodoAppleCalendar, (v) => { d.dailyTodoAppleCalendar = v }, { focusKey: 'set-daily-cal' }),
+      toggleRow('读取本机提醒事项（Reminders）', d.dailyTodoAppleReminders, (v) => { d.dailyTodoAppleReminders = v }, { focusKey: 'set-daily-rem' }),
+      schedCtx.supported ? el('div', { class: 'wb-action-row' },
+        el('button', {
+          class: 'wb-btn is-subtle is-sm',
+          type: 'button',
+          disabled: Boolean(state.busy.authorizeSchedule),
+          text: state.busy.authorizeSchedule ? '同步中…' : (appleAuthorized ? '立即同步本机日程' : '授权并同步本机日程'),
+          onClick: () => void authorizeAppleSchedule(),
+        }),
+      ) : null,
+      el('div', { class: 'wb-settings-divider' }),
+      el('div', { class: 'wb-section-head' },
+        el('span', { class: 'wb-field-label', text: '飞书日历与对话（只读 · 基于本机 lark-cli）' }),
+        el('span', { class: 'wb-pill', text: feishuStatusText }),
+      ),
+      toggleRow('读取飞书日历日程（Feishu Calendar）', d.dailyTodoFeishuCalendar, (v) => { d.dailyTodoFeishuCalendar = v }, { focusKey: 'set-daily-feishu-cal' }),
+      toggleRow('读取飞书近期重要对话（单聊与未免打扰群聊）', d.dailyTodoFeishuIm, (v) => { d.dailyTodoFeishuIm = v }, { focusKey: 'set-daily-feishu-im' }),
+      feishuCtx.available ? el('div', { class: 'wb-action-row' },
+        feishuPendingUrl ? el('a', {
+          class: 'wb-btn is-subtle is-sm',
+          attrs: {
+            href: feishuPendingUrl,
+            target: '_blank',
+            rel: 'noopener noreferrer',
+          },
+          text: '打开飞书授权页 ↗',
+        }) : null,
+        feishuPendingUrl
+          ? el('button', {
+            class: 'wb-btn is-primary is-sm',
+            type: 'button',
+            disabled: Boolean(state.busy.feishuAuth),
+            text: state.busy.feishuAuth ? '同步中…' : '我已授权，立即同步',
+            onClick: () => void completeFeishuAuth(),
+          })
+          : el('button', {
+            class: 'wb-btn is-subtle is-sm',
+            type: 'button',
+            disabled: Boolean(state.busy.feishuAuth),
+            text: state.busy.feishuAuth
+              ? '处理中…'
+              : (feishuCtx.status === 'authorized' && feishuMissing.length === 0 ? '立即同步飞书日程与对话' : '飞书授权并同步'),
+            onClick: () => void (feishuCtx.status === 'authorized' && feishuMissing.length === 0 ? completeFeishuAuth() : startFeishuAuth()),
+          }),
+      ) : el('p', { class: 'wb-hint', text: '未检测到本机 lark-cli，安装并配置后即可只读接入飞书日历与近期重要对话。' }),
+      el('div', { class: 'wb-settings-divider' }),
+      (() => {
+        const cloud = state.snapshot?.cloudSync ?? {}
+        const ds = cloud.deviceSync ?? {}
+        const cloudStatusText = cloud.zones?.vault?.ready
+          ? `已就绪 · ${cloud.vaultCryptRemote || 'gdrive-vault'}:${ds.lastSyncAt ? ` · 上次同步 ${formatClockTime(ds.lastSyncAt)}` : ''}`
+          : cloud.rcloneInstalled
+            ? '待配置加密密区'
+            : '未检测到 rclone'
+        return el('div', { class: 'wb-field' },
+          el('div', { class: 'wb-section-head' },
+            el('span', { class: 'wb-field-label', text: '跨设备加密同步（Google Drive · 记忆与当日待办）' }),
+            el('span', { class: 'wb-pill', text: cloudStatusText }),
+          ),
+          toggleRow('自动准实时双向同步记忆与当日总结待办（不同步本机路径与大录音）', d.cloudAutoDeviceSync, (v) => { d.cloudAutoDeviceSync = v }, { focusKey: 'set-cloud-device-sync' }),
+          cloud.zones?.vault?.ready ? el('div', { class: 'wb-action-row' },
+            el('button', {
+              class: 'wb-btn is-subtle is-sm',
+              type: 'button',
+              disabled: Boolean(state.busy.deviceSync),
+              text: state.busy.deviceSync ? '同步中…' : '立即同步记忆与待办',
+              onClick: () => void runBusy('deviceSync', async () => {
+                try {
+                  const res = await api('/infra/sync/now', { method: 'POST', body: { scopes: ['device_sync'] } })
+                  await loadState({ silent: true })
+                  if (state.modal?.kind === 'settings') renderModal()
+                  const r = res?.deviceSync ?? {}
+                  if (r.ok) {
+                    toast(`已同步（拉取记忆 ${r.pulledMemoryApplied || 0} / 待办 ${r.pulledTodosApplied || 0}，推送 ${r.pushedMemory || r.pushedTodos ? '已上传' : '无新增'}）`)
+                  } else {
+                    toast(`同步跳过：${r.error || r.message || '密区未就绪'}`)
+                  }
+                } catch (err) {
+                  toast(`同步失败：${err.message}`)
+                }
+              }),
+            }),
+          ) : null,
+        )
+      })(),
+    )
+  }
+
   function renderSettingsDialog() {
     const d = state.settingsDraft
+    const m = state.modal
     const tab = normalizeSettingsTab(state.settingsTab)
     state.settingsTab = tab
     renderSettingsDshSlotFn = null
     renderSettingsMeshSlotFn = null
 
-    const tabBar = el('div', { class: 'wb-dialog-tabs', dataset: { settingsTabs: 'true' } },
+    const switchTab = (id) => {
+      if (state.settingsTab === id || m.saving) return
+      state.settingsTab = id
+      renderModal({ resetScroll: true })
+      if (id !== 'voice') return
+      if (d.remoteAsrEnabled && d.remoteAsrTransport === 'dsh_host_mcp' && hasDshMcpChannel() && !d.remoteAsrDshLoaded && !d.remoteAsrDshLoading) {
+        void refreshDshMcpServices({ silent: true })
+      }
+      if (!d.speechMeshPoolLoaded && !d.speechMeshPoolLoading) void refreshMeshSpeechPool({ silent: true })
+    }
+    const tabBar = el('nav', { class: 'wb-settings-menu', dataset: { settingsTabs: 'true' }, attrs: { 'aria-label': '设置分类' } },
       ...[
-        ['workspace', '工作区'],
-        ['voice', '语音与设备'],
-        ['model', '分析模型'],
-      ].map(([id, label]) => el('button', {
-        type: 'button',
-        class: 'wb-nav-tab',
-        dataset: { settingsTab: id },
-        attrs: { 'aria-current': tab === id ? 'page' : null },
-        text: label,
-        onClick: () => {
-          if (state.settingsTab === id) return
-          state.settingsTab = id
-          renderModal({ resetScroll: true })
-          if (id === 'voice' && d.remoteAsrEnabled && d.remoteAsrTransport === 'dsh_host_mcp' && hasDshMcpChannel() && !d.remoteAsrDshLoaded && !d.remoteAsrDshLoading) {
-            void refreshDshMcpServices({ silent: true })
-          }
-          if (id === 'voice' && !d.speechMeshPoolLoaded && !d.speechMeshPoolLoading) {
-            void refreshMeshSpeechPool({ silent: true })
-          }
-        },
-      })),
+        ['workspace', '工作区', ICONS.folder],
+        ['voice', '语音与设备', ICONS.mic],
+        ['model', '分析模型', ICONS.sparkle],
+      ].map(([id, label, icon]) => el('div', { class: `wb-settings-choice${tab === id ? ' is-current' : ''}` },
+        el('button', {
+          type: 'button',
+          class: 'wb-settings-tab',
+          dataset: { settingsTab: id },
+          attrs: { 'aria-current': tab === id ? 'page' : null, 'aria-describedby': `settings-caption-${id}` },
+          onClick: () => switchTab(id),
+        }, svgIcon(icon, 16), label),
+        el('span', { class: 'wb-settings-caption', id: `settings-caption-${id}`, dataset: { settingsCaption: id } }),
+      )),
+      el('div', { class: 'wb-settings-shortcuts' },
+        ...[['sources', '来源与同步', ICONS.sync], ['memory-settings', '记忆设置', ICONS.layers]].map(([id, label, icon]) =>
+          el('button', {
+            class: 'wb-btn is-ghost', type: 'button', dataset: { settingsPage: id }, onClick: () => requestSettingsExit(id),
+          }, svgIcon(icon, 15), label, svgIcon(ICONS.arrowUpRight, 13))),
+      ),
     )
 
     let tabBody = []
 
     if (tab === 'workspace') {
+      const caps = state.snapshot?.capabilities ?? {}
+      const wsHealth = caps.assistantWorkspaceHealth ?? {}
+      const defaultAssistantDir = textOf(caps.defaultAssistantWorkspacePath || (!caps.assistantWorkspaceCustom ? caps.assistantWorkspacePath : ''))
+      const effectiveAssistantDir = textOf(d.assistantWorkspacePath) || defaultAssistantDir
+      const showRepairDetached = wsHealth.code === 'SCIVERSE_PROJECT_DETACHED' || Boolean(m.detachedWorkspaceError)
+      const assistantSpaceGroup = el('div', { class: 'wb-form-group', dataset: { settingsSection: 'assistant-workspace' } },
+        el('div', { class: 'wb-section-head' },
+          settingsHeading(ICONS.shield, '小助理默认会话路径'),
+          el('span', {
+            class: `wb-pill${wsHealth.ok === false ? ' is-contested' : (textOf(d.assistantWorkspacePath) ? ' is-verified' : '')}`,
+            text: wsHealth.code === 'SCIVERSE_PROJECT_DETACHED'
+              ? '星河启智已解绑'
+              : (wsHealth.ok === false ? '目录异常' : (textOf(d.assistantWorkspacePath) ? '自定义目录' : '默认隐藏目录')),
+          }),
+        ),
+        mountWorkspacePicker ? el('div', { class: 'wb-field' },
+          el('span', { class: 'wb-field-label', text: '选择目录（留空则使用默认隐藏目录）' }),
+          renderSingleDirectoryField({
+            value: d.assistantWorkspacePath,
+            placeholder: '选择自定义小助理目录',
+            ariaLabel: '选择小助理默认会话路径',
+            registerWorkspace: false,
+            onChange: (nextPath) => {
+              d.assistantWorkspacePath = textOf(nextPath)
+              m.detachedWorkspaceError = false
+              m.error = ''
+              renderModal()
+              syncSettingsStatus()
+            },
+          }),
+        ) : null,
+        el('label', { class: 'wb-field' },
+          el('span', { class: 'wb-field-label', text: mountWorkspacePicker ? '或直接输入绝对路径' : '自定义会话目录（绝对路径，留空使用默认）' }),
+          el('div', { style: { display: 'flex', gap: '6px', alignItems: 'center' } },
+            el('input', {
+              class: 'wb-input is-mono',
+              style: { flex: '1 1 auto', minWidth: '0' },
+              value: d.assistantWorkspacePath,
+              placeholder: defaultAssistantDir || '留空使用系统默认隐藏目录',
+              dataset: { focusKey: 'set-assistant-workspace-path' },
+              attrs: { 'aria-label': '小助理默认会话路径' },
+              onInput: (e) => {
+                d.assistantWorkspacePath = e.target.value
+                m.detachedWorkspaceError = false
+              },
+            }),
+            el('button', {
+              class: 'wb-btn is-subtle is-sm',
+              type: 'button',
+              dataset: { assistantResetDefault: 'true' },
+              disabled: !textOf(d.assistantWorkspacePath) || m.saving,
+              text: '恢复默认',
+              onClick: () => {
+                d.assistantWorkspacePath = ''
+                m.detachedWorkspaceError = false
+                m.error = ''
+                renderModal()
+                syncSettingsStatus()
+              },
+            }),
+          ),
+        ),
+        defaultAssistantDir ? el('p', { class: 'wb-hint is-mono', text: `默认路径：${defaultAssistantDir}` }) : null,
+        effectiveAssistantDir && effectiveAssistantDir !== defaultAssistantDir
+          ? el('p', { class: 'wb-hint is-mono', text: `当前生效：${effectiveAssistantDir}` })
+          : null,
+        el('p', {
+          class: 'wb-hint',
+          text: '小助理对话与 AGENTS.md 将落在该目录，并自动排除出业务记忆采集；保存后自动切换专属会话。星河启智下建议使用干净目录或正常绑定的本地项目目录。',
+        }),
+        showRepairDetached ? el('div', { class: 'wb-banner is-danger' },
+          el('span', { text: '检测到目录在星河启智中处于已解绑（detached）状态，直接对话会触发 PROJECT_NOT_FOUND。' }),
+          el('button', {
+            class: 'wb-btn is-sm',
+            type: 'button',
+            disabled: m.saving,
+            text: m.saving ? '修复中…' : '无损修复并生效',
+            onClick: async () => {
+              if (m.saving || m !== state.modal) return
+              m.saving = true
+              m.error = ''
+              renderModal()
+              try {
+                if (textOf(d.assistantWorkspacePath)) {
+                  await api('/settings', {
+                    method: 'PATCH',
+                    body: {
+                      ...settingsPayload(d),
+                      assistantWorkspacePath: textOf(d.assistantWorkspacePath),
+                      repairAssistantWorkspaceDetached: true,
+                      onboardingCompleted: true,
+                    },
+                  })
+                } else {
+                  await api('/assistant-workspace/repair', { method: 'POST', body: {} })
+                }
+                if (state.modal !== m) return
+                m.detachedWorkspaceError = false
+                closeModal()
+                await loadState({ silent: true })
+                toast('已无损备份失效解绑元数据并恢复小助理会话')
+              } catch (err) {
+                if (state.modal === m) {
+                  m.saving = false
+                  m.error = `修复失败：${err.message}`
+                  renderModal()
+                }
+              }
+            },
+          }),
+        ) : null,
+      )
       tabBody = [
+        assistantSpaceGroup,
         el('div', { class: 'wb-form-group', dataset: { settingsSection: 'workspace' } },
-          el('div', { class: 'wb-settings-section-title', text: '工作区会话' }),
-          toggleRow('采集工作区会话', d.sessionEnabled, (v) => { d.sessionEnabled = v }, { focusKey: 'set-session-enabled' }),
+          settingsHeading(ICONS.folder, '工作区会话'),
+          toggleRow('采集工作区会话', d.sessionEnabled, (v) => { d.sessionEnabled = v; renderModal() }, { focusKey: 'set-session-enabled' }),
           el('div', { class: 'wb-field' },
             el('span', { class: 'wb-field-label', text: '业务工作区（白名单）' }),
             renderMultiDirectoryField({
               textValue: d.workspacePaths,
-              placeholder: '添加业务项目',
+              placeholder: mountWorkspacePicker ? '添加业务项目' : '每行一个工作区路径',
               ariaLabel: '添加业务目录',
               rows: '3',
               onChangeText: (nextText) => { d.workspacePaths = nextText },
             }),
           ),
-          el('p', { class: 'wb-hint', text: '仅自动整理白名单目录内的开发与讨论会话，其他目录不会采集。' }),
+          el('p', { class: 'wb-hint', text: d.sessionEnabled
+            ? '仅整理白名单目录下的会话。移除目录后，将停止采集该目录的新内容。'
+            : '会话采集已关闭，重新开启后将沿用这些目录。' }),
         ),
+        renderDailySettings(d),
       ]
     } else if (tab === 'voice') {
       const isDshDstn = d.remoteAsrTransport === 'dsh_host_mcp'
@@ -9052,17 +10815,17 @@ export function mountWorkbench(element, options = {}) {
         type: 'button',
         text: '本地转写',
         attrs: { 'aria-pressed': String(d.recordingTranscriptMode !== 'cloud') },
-        onClick: () => { d.recordingTranscriptMode = 'local_asr'; syncTranscriptModeButtons() },
+        onClick: () => { d.recordingTranscriptMode = 'local_asr'; syncTranscriptModeButtons(); syncSettingsStatus() },
       })
       cloudModeBtn = el('button', {
         type: 'button',
         text: '云端转写',
         attrs: { 'aria-pressed': String(d.recordingTranscriptMode === 'cloud') },
-        onClick: () => { d.recordingTranscriptMode = 'cloud'; syncTranscriptModeButtons() },
+        onClick: () => { d.recordingTranscriptMode = 'cloud'; syncTranscriptModeButtons(); syncSettingsStatus() },
       })
 
       const captureDevicesGroup = el('div', { class: 'wb-form-group', dataset: { settingsSection: 'capture-devices' } },
-        el('div', { class: 'wb-settings-section-title', text: '① 采集设备' }),
+        settingsHeading(ICONS.mic, '采集设备与录音来源'),
         toggleRow('钉钉 A1 蓝牙收音', d.a1BleEnabled, (v) => { d.a1BleEnabled = v; renderModal() }, {
           icon: ICONS.mic,
           title: '实时收音与离线录音补同步',
@@ -9077,6 +10840,35 @@ export function mountWorkbench(element, options = {}) {
             focusKey: 'set-a1-sync-offline',
           }),
         ) : null,
+        el('div', { class: 'wb-settings-divider' }),
+        (() => {
+          const macRt = arr(state.snapshot?.connectionStatus?.audio?.providers).find((p) => p?.id === 'mac-audio') ?? {}
+          const activeExcluded = arr(macRt.excludedApps)
+          return el('div', { dataset: { macMusicFilterSettings: 'true' } },
+            toggleRow('过滤系统音频中的纯音乐播放器', d.macExcludeMusicApps, (v) => { d.macExcludeMusicApps = v; renderModal() }, {
+              icon: ICONS.activity,
+              title: '在 macOS Process Tap 采集层直接排除常见纯音乐播放器（保留会议/通话/浏览器音频），防歌声占通道与污染声纹/上下文',
+              focusKey: 'set-mac-exclude-music',
+            }),
+            activeExcluded.length ? el('p', {
+              class: 'wb-hint',
+              text: `当前采集层已实时排除：${activeExcluded.join('、')}`,
+            }) : null,
+            d.macExcludeMusicApps ? el('div', { class: 'wb-settings-subrows' },
+              el('label', { class: 'wb-field' },
+                el('span', { class: 'wb-field-label', text: '跳过的音乐应用 Bundle ID / 进程名（每行一个，保留会议/通话/浏览器）' }),
+                el('textarea', {
+                  class: 'wb-textarea',
+                  rows: '3',
+                  placeholder: 'com.apple.Music\ncom.spotify.client\ncom.netease.163music\ncom.tencent.QQMusicMac\ncom.kugou.KugouMusic',
+                  value: d.macExcludedSystemAudioApps,
+                  dataset: { macExcludedAppsInput: 'true', focusKey: 'set-mac-excluded-apps' },
+                  onInput: (e) => { d.macExcludedSystemAudioApps = e.target.value },
+                }),
+              ),
+            ) : null,
+          )
+        })(),
         el('div', { class: 'wb-settings-divider' }),
         toggleRow('钉钉云端听记同步（DWS）', d.recordingEnabled, (v) => { d.recordingEnabled = v; renderModal() }, {
           icon: ICONS.mic,
@@ -9103,7 +10895,7 @@ export function mountWorkbench(element, options = {}) {
       }
 
       const fillDshSlot = () => {
-        if (!d.remoteAsrEnabled || d.remoteAsrTransport !== 'dsh_host_mcp') {
+        if (!d.remoteAsrEnabled || (!d.dstnMcpEnabled && d.remoteAsrTransport !== 'dsh_host_mcp')) {
           dshSlotEl.replaceChildren()
           return
         }
@@ -9132,27 +10924,24 @@ export function mountWorkbench(element, options = {}) {
               integrationId = textOf(connected?.integrationId)
             }
             d.remoteAsrEnabled = true
+            d.dstnMcpEnabled = true
             d.remoteAsrTransport = 'dsh_host_mcp'
             d.remoteAsrDstnIntegrationId = integrationId
             d.remoteAsrDstnSupplyId = svc.supplyId
             d.remoteAsrDstnServiceId = svc.id
-            await api('/settings', {
-              method: 'PATCH',
-              body: {
-                audioSources: {
-                  remoteAsr: {
-                    enabled: true,
-                    mode: d.remoteAsrMode || 'auto',
-                    transport: 'dsh_host_mcp',
-                    dstnIntegrationId: integrationId,
-                    dstnSupplyId: svc.supplyId,
-                    dstnServiceId: svc.id,
-                    fastTimeoutMs: Math.max(300, Number(d.remoteAsrFastTimeoutMs) || 1500),
-                    slowRefineEnabled: d.remoteAsrSlowRefineEnabled,
-                  },
-                },
-              },
-            })
+            const remoteAsr = {
+              enabled: true,
+              dstnEnabled: true,
+              mode: d.remoteAsrMode || 'auto',
+              transport: 'dsh_host_mcp',
+              dstnIntegrationId: integrationId,
+              dstnSupplyId: svc.supplyId,
+              dstnServiceId: svc.id,
+              fastTimeoutMs: Math.max(300, Number(d.remoteAsrFastTimeoutMs) || 1500),
+              slowRefineEnabled: d.remoteAsrSlowRefineEnabled,
+            }
+            await api('/settings', { method: 'PATCH', body: { audioSources: { remoteAsr } } })
+            Object.assign(m.baseline.audioSources.remoteAsr, remoteAsr)
             await refreshDshMcpServices({ silent: true })
             await loadState({ silent: true }).catch(() => {})
             d.remoteAsrDshNotice = `已通过小助理后台专用通道接入：${svc.name || svc.id}（免重登、不污染日常聊天）`
@@ -9161,6 +10950,7 @@ export function mountWorkbench(element, options = {}) {
           } finally {
             d.remoteAsrDshBusy = false
             fillDshSlot()
+            syncSettingsStatus()
           }
         }
 
@@ -9182,7 +10972,7 @@ export function mountWorkbench(element, options = {}) {
             d.remoteAsrDshError = err?.message ?? String(err)
           } finally {
             d.remoteAsrDshBusy = false
-            fillDshSlot()
+            if (!state.disposed && typeof document !== 'undefined') fillDshSlot()
           }
         }
 
@@ -9216,7 +11006,7 @@ export function mountWorkbench(element, options = {}) {
             d.remoteAsrDshError = err?.message ?? String(err)
           } finally {
             d.remoteAsrDshBusy = false
-            fillDshSlot()
+            if (!state.disposed && typeof document !== 'undefined') fillDshSlot()
           }
         }
 
@@ -9495,6 +11285,55 @@ export function mountWorkbench(element, options = {}) {
               }),
             ),
           ),
+          el('div', { class: 'wb-form-row-2' },
+            el('label', { class: 'wb-field' },
+              el('span', { class: 'wb-field-label', text: '快轨积压跳帧水位上限（秒，默认 20 · 0 关闭）' }),
+              el('input', {
+                class: 'wb-input',
+                type: 'number',
+                min: '0',
+                max: '300',
+                value: String(d.fastTrackMaxBacklogSec),
+                dataset: { fastTrackMaxBacklogInput: 'true', focusKey: 'set-fast-backlog' },
+                onInput: (e) => {
+                  const v = Number(e.target.value)
+                  d.fastTrackMaxBacklogSec = Number.isFinite(v) && v >= 0 ? Math.round(v) : 20
+                },
+              }),
+            ),
+            el('label', { class: 'wb-field' },
+              el('span', { class: 'wb-field-label', text: '快轨最长无停顿切段（秒，默认 5.5）' }),
+              el('input', {
+                class: 'wb-input',
+                type: 'number',
+                step: '0.5',
+                min: '2.5',
+                max: '20',
+                value: String(d.fastTrackMaxUtteranceSec),
+                dataset: { fastTrackMaxUtteranceInput: 'true', focusKey: 'set-fast-max-utt' },
+                onInput: (e) => {
+                  const v = Number(e.target.value)
+                  d.fastTrackMaxUtteranceSec = Number.isFinite(v) && v >= 2.5 ? v : 5.5
+                },
+              }),
+            ),
+          ),
+          el('label', { class: 'wb-field' },
+            el('span', { class: 'wb-field-label', text: '快轨流式草稿 livePartial 刷新间隔（ms，默认 1200）' }),
+            el('input', {
+              class: 'wb-input',
+              type: 'number',
+              min: '400',
+              max: '5000',
+              step: '100',
+              value: String(d.fastTrackPartialIntervalMs),
+              dataset: { fastTrackPartialIntervalInput: 'true', focusKey: 'set-fast-partial-ms' },
+              onInput: (e) => {
+                const v = Number(e.target.value)
+                d.fastTrackPartialIntervalMs = Number.isFinite(v) && v >= 400 ? Math.round(v) : 1200
+              },
+            }),
+          ),
           d.a1BleEnabled ? el('label', { class: 'wb-field' },
             el('span', { class: 'wb-field-label', text: '多卡 A1 附加配置路径（每行一个，仅路径）' }),
             el('textarea', {
@@ -9525,6 +11364,13 @@ export function mountWorkbench(element, options = {}) {
                 dataset: { remoteAsrTransportSelect: 'true', focusKey: 'set-remote-transport' },
                 onChange: (e) => {
                   d.remoteAsrTransport = e.target.value
+                  if (e.target.value === 'direct_http' || e.target.value === 'mcp_http') {
+                    d.directH20Enabled = true
+                    d.dstnMcpEnabled = false
+                  } else if (e.target.value === 'dsh_host_mcp' || e.target.value === 'dstn_mcp') {
+                    d.dstnMcpEnabled = true
+                    d.directH20Enabled = false
+                  }
                   d.remoteAsrProbeResult = null
                   state.settingsAdvancedOpen = true
                   renderModal()
@@ -9865,48 +11711,156 @@ export function mountWorkbench(element, options = {}) {
       renderSettingsMeshSlotFn = fillMeshSlot
       if (d.speechMeshEnabled) fillMeshSlot()
 
+      const asrWorkerRt = state.snapshot?.connectionStatus?.audio?.asrWorker ?? {}
+      const speechRt = asrWorkerRt.speech ?? {}
+      const activeStreamId = textOf(speechRt.activeByCapability?.stream_asr?.providerId)
+      const activeRefineId = textOf(speechRt.activeByCapability?.deep_refine?.providerId)
+      const rtProviders = new Map(arr(speechRt.providers).map((p) => [textOf(p?.id), p]))
+      const routeStatusPill = (id, label, fallbackConfigured = false) => {
+        const p = rtProviders.get(id)
+        const configured = p ? Boolean(p.configured) : fallbackConfigured
+        const available = p ? Boolean(p.available) : false
+        const latencyMs = p?.status?.health?.latencyMs
+        const roles = []
+        if (activeStreamId === id) roles.push('实时流')
+        if (activeRefineId === id) roles.push('慢轨')
+        const stateText = !configured
+          ? '未配置'
+          : (available ? (Number.isFinite(Number(latencyMs)) ? `就绪 ${Math.round(Number(latencyMs))}ms` : '就绪') : '未就绪/熔断')
+        return el('span', {
+          class: `wb-pill ${available ? 'is-ok' : (configured ? 'is-warn' : '')}`,
+          dataset: { speechRouteBadge: id },
+          text: `${label}：${stateText}${roles.length ? `（${roles.join('+')}）` : ''}`,
+        })
+      }
+
+      const routesOverviewEl = el('div', {
+        class: 'wb-settings-route-overview',
+        dataset: { speechRoutesOverview: 'true' },
+      },
+        el('div', { class: 'wb-action-row', style: { flexWrap: 'wrap', gap: '6px', marginBottom: '8px' } },
+          routeStatusPill('direct_h20', '直连 H20（HTTP+WS）', Boolean(d.directH20Enabled)),
+          routeStatusPill('local_edge', '本机模型（MLX）', Boolean(asrWorkerRt.localAvailable !== false)),
+          routeStatusPill('dstn_mcp', 'DSTN 共享网络', Boolean(d.dstnMcpEnabled)),
+        ),
+      )
+
       const speechAsrGroup = el('div', {
         class: 'wb-form-group',
-        dataset: { settingsSection: 'speech-asr', remoteAsrSettings: 'true' },
+        dataset: { settingsSection: 'speech-asr' },
       },
-        el('div', { class: 'wb-settings-section-title', text: '② 听觉处理路线（语音识别与精修）' }),
+        settingsHeading(ICONS.activity, '语音识别与精修'),
+        routesOverviewEl,
         toggleRow('常驻远端语音服务（可选）', d.remoteAsrEnabled, (v) => {
           d.remoteAsrEnabled = v
+          if (v && !d.directH20Enabled && !d.dstnMcpEnabled) {
+            if (d.remoteAsrTransport === 'direct_http' || d.remoteAsrTransport === 'mcp_http') d.directH20Enabled = true
+            else d.dstnMcpEnabled = true
+          }
           renderModal()
-          if (v && d.remoteAsrTransport === 'dsh_host_mcp' && hasDshMcpChannel() && !d.remoteAsrDshLoaded && !d.remoteAsrDshLoading) {
+          if (v && (d.dstnMcpEnabled || d.remoteAsrTransport === 'dsh_host_mcp') && hasDshMcpChannel() && !d.remoteAsrDshLoaded && !d.remoteAsrDshLoading) {
             void refreshDshMcpServices({ silent: true })
           }
         }, {
           icon: ICONS.mic,
-          title: '连接你的远端语音服务（DeepShare MCP / HTTP），提供低延迟实时流、会后慢轨精修与声纹提取',
+          title: '可同时启用直连 H20（WS 全双工）与 DSTN 共享网络，默认实时流优先直连 H20 → 本机 MLX → DSTN',
           focusKey: 'set-remote-asr-enabled',
         }),
         d.remoteAsrEnabled ? el('div', { class: 'wb-settings-subrows' },
           remoteAsrAlertSlotEl,
-          el('label', { class: 'wb-field' },
-            el('span', { class: 'wb-field-label', text: '实时与离线策略' }),
-            el('select', {
-              class: 'wb-select',
-              dataset: { focusKey: 'set-remote-mode' },
-              onChange: (e) => { d.remoteAsrMode = e.target.value },
-            },
-              el('option', { value: 'auto', selected: d.remoteAsrMode === 'auto', text: '自动（远端优先 · 断网回落本机 MLX）' }),
-              el('option', { value: 'remote_h20', selected: d.remoteAsrMode === 'remote_h20' || d.remoteAsrMode === 'remote_service', text: '仅常驻远端服务' }),
-              el('option', { value: 'local_mlx', selected: d.remoteAsrMode === 'local_mlx' || d.remoteAsrMode === 'local_edge', text: '仅本机端侧 MLX' }),
+          el('div', { class: 'wb-form-row-2' },
+            el('label', { class: 'wb-field' },
+              el('span', { class: 'wb-field-label', text: '实时与离线策略' }),
+              el('select', {
+                class: 'wb-select',
+                dataset: { focusKey: 'set-remote-mode' },
+                onChange: (e) => { d.remoteAsrMode = e.target.value },
+              },
+                el('option', { value: 'auto', selected: d.remoteAsrMode === 'auto', text: '自动（多路级联 · 断网回落本机 MLX）' }),
+                el('option', { value: 'remote_h20', selected: d.remoteAsrMode === 'remote_h20' || d.remoteAsrMode === 'remote_service', text: '仅常驻远端服务' }),
+                el('option', { value: 'local_mlx', selected: d.remoteAsrMode === 'local_mlx' || d.remoteAsrMode === 'local_edge', text: '仅本机端侧 MLX' }),
+              ),
+            ),
+            el('label', { class: 'wb-field' },
+              el('span', { class: 'wb-field-label', text: '实时流优先级（级联顺序）' }),
+              el('select', {
+                class: 'wb-select',
+                dataset: { streamAsrOrderSelect: 'true', focusKey: 'set-stream-order' },
+                onChange: (e) => { d.streamAsrOrder = e.target.value },
+              },
+                el('option', { value: 'direct_h20,local_edge,dstn_mcp', selected: d.streamAsrOrder === 'direct_h20,local_edge,dstn_mcp', text: '直连 H20 → 本机 MLX → DSTN（推荐）' }),
+                el('option', { value: 'direct_h20,dstn_mcp,local_edge', selected: d.streamAsrOrder === 'direct_h20,dstn_mcp,local_edge', text: '直连 H20 → DSTN → 本机 MLX' }),
+                el('option', { value: 'local_edge,direct_h20,dstn_mcp', selected: d.streamAsrOrder === 'local_edge,direct_h20,dstn_mcp', text: '本机 MLX 优先 → 直连 H20 → DSTN' }),
+                el('option', { value: 'dstn_mcp,direct_h20,local_edge', selected: d.streamAsrOrder === 'dstn_mcp,direct_h20,local_edge', text: 'DSTN → 直连 H20 → 本机 MLX' }),
+              ),
             ),
           ),
           toggleRow('会后自动慢轨精修与声纹归并', d.remoteAsrSlowRefineEnabled, (v) => { d.remoteAsrSlowRefineEnabled = v }, {
-            title: '录音结束后自动使用高精度离线精修与说话人聚类',
+            title: '录音结束后自动使用高精度离线精修与说话人聚类（直连 H20 → DSTN → 算力网）',
             focusKey: 'set-remote-slow-refine',
           }),
-          isDshDstn ? dshSlotEl : el('p', {
+          el('div', { class: 'wb-settings-divider' }),
+          toggleRow('直连 H20 路线（HTTP + WS 全双工）', d.directH20Enabled, (v) => {
+            d.directH20Enabled = v
+            renderModal()
+          }, {
+            title: '零阻塞 WS /v1/stream 实时流与 HTTP 慢轨精修，与 DSTN 独立配置、互不覆盖',
+            focusKey: 'set-direct-h20-enabled',
+          }),
+          d.directH20Enabled ? el('div', { class: 'wb-settings-subrows', dataset: { directH20RoutePanel: 'true' } },
+            el('label', { class: 'wb-field' },
+              el('span', { class: 'wb-field-label', text: '直连 H20 网关地址（HTTP+WS 或 /mcp）' }),
+              el('input', {
+                class: 'wb-input',
+                value: d.remoteAsrBaseUrl,
+                placeholder: 'http://127.0.0.1:18100',
+                dataset: { focusKey: 'set-direct-h20-url' },
+                onInput: (e) => { d.remoteAsrBaseUrl = e.target.value },
+              }),
+            ),
+            el('div', { class: 'wb-form-row-2' },
+              el('label', { class: 'wb-field' },
+                el('span', { class: 'wb-field-label', text: `Bearer Token（0600 隔离存储${d.remoteAsrHasToken ? ` · 已配置 ${d.remoteAsrTokenFingerprint}` : ''}）` }),
+                el('input', {
+                  class: 'wb-input',
+                  type: 'password',
+                  value: d.remoteAsrTokenInput,
+                  placeholder: d.remoteAsrHasToken ? '留空保持已存密钥' : '粘贴 EAR_API_TOKEN',
+                  dataset: { focusKey: 'set-direct-h20-token' },
+                  onInput: (e) => { d.remoteAsrTokenInput = e.target.value },
+                }),
+              ),
+              !isMcpHttp ? el('label', { class: 'wb-field' },
+                el('span', { class: 'wb-field-label', text: `HMAC Secret（可选验签${d.remoteAsrHasHmacSecret ? ' · 已配置' : ''}）` }),
+                el('input', {
+                  class: 'wb-input',
+                  type: 'password',
+                  value: d.remoteAsrHmacInput,
+                  placeholder: d.remoteAsrHasHmacSecret ? '留空保持已存密钥' : '可选 EAR_HMAC_SECRET',
+                  dataset: { focusKey: 'set-direct-h20-hmac' },
+                  onInput: (e) => { d.remoteAsrHmacInput = e.target.value },
+                }),
+              ) : null,
+            ),
+          ) : null,
+          toggleRow('DSTN 共享网络路线（免重登 · 自适应攒包）', d.dstnMcpEnabled, (v) => {
+            d.dstnMcpEnabled = v
+            renderModal()
+            if (v && hasDshMcpChannel() && !d.remoteAsrDshLoaded && !d.remoteAsrDshLoading) {
+              void refreshDshMcpServices({ silent: true })
+            }
+          }, {
+            title: '复用 DSH 宿主 DeepShare 通道接入远端语音 MCP，支持高延迟自适应 PCM 合并攒包防积压',
+            focusKey: 'set-dstn-mcp-enabled',
+          }),
+          (d.dstnMcpEnabled || isDshDstn) ? dshSlotEl : (!d.directH20Enabled ? el('p', {
             class: 'wb-hint',
             text: isMcpHttp
               ? '当前连接方式：标准 MCP HTTP（可在下方「高级选项」修改地址与密钥）'
               : isDirectHttp
                 ? '当前连接方式：直连隧道（可在下方「高级选项」修改地址与密钥）'
                 : '当前连接方式：独立 DSTN（可在下方「高级选项」切换回宿主账号）',
-          }),
+          }) : null),
           el('div', { class: 'wb-action-row' }, probeBtnEl, probeResultEl),
         ) : null,
         el('div', { class: 'wb-settings-divider' }),
@@ -9949,18 +11903,19 @@ export function mountWorkbench(element, options = {}) {
             el('option', { value: 'mlx-community/Qwen3-ASR-1.7B-8bit', selected: d.localAsrModel === 'mlx-community/Qwen3-ASR-1.7B-8bit', text: 'Qwen3-ASR-1.7B-8bit（高精度）' }),
           ),
         ),
-        advancedDisclosure,
       )
 
-      tabBody = [captureDevicesGroup, speechAsrGroup]
+      tabBody = [
+        captureDevicesGroup,
+        el('div', { class: 'wb-settings-speech', dataset: { remoteAsrSettings: 'true' } },
+          speechAsrGroup, advancedDisclosure),
+      ]
     } else {
       tabBody = [
         el('div', { class: 'wb-form-group', dataset: { settingsSection: 'model' } },
-          el('div', { class: 'wb-settings-section-title', text: '后台分析模型' }),
-          el('div', { class: 'wb-field' },
-            el('span', { class: 'wb-field-label', text: '后台分析模型（含思考强度）' }),
-            el('div', { dataset: { modelSlot: 'true' } }),
-          ),
+          settingsHeading(ICONS.sparkle, '后台分析模型'),
+          el('p', { class: 'wb-hint', text: '用于整理会话和录音、提取待办以及生成简报。' }),
+          mountModelSelector ? el('div', { dataset: { modelSlot: 'true' } }) : null,
           !mountModelSelector ? el('div', { class: 'wb-form-row-2' },
             el('label', { class: 'wb-field' },
               el('span', { class: 'wb-field-label', text: 'Provider' }),
@@ -9989,115 +11944,114 @@ export function mountWorkbench(element, options = {}) {
     }
 
     const save = async () => {
-      state.modal.saving = true
-      state.modal.error = ''
+      if (m.saving || m !== state.modal) return
+      const { updates } = settingsChanges()
+      const invalidDaily = (message, selector) => {
+        m.error = message
+        m.invalidDaily = selector
+        state.settingsTab = 'workspace'
+        renderModal()
+        overlayEl.querySelector?.(selector)?.focus?.()
+      }
+      if (updates.dailyTodo) {
+        const { intervalMinutes, quietHoursStart, quietHoursEnd } = { ...m.baseline.dailyTodo, ...updates.dailyTodo }
+        if (!Number.isInteger(intervalMinutes) || intervalMinutes < 5 || intervalMinutes > 360) {
+          return invalidDaily('整理间隔应为 5 到 360 之间的整数。', '[data-focus-key="set-daily-interval"]')
+        }
+        if ((quietHoursStart === null) !== (quietHoursEnd === null) || (quietHoursStart !== null && quietHoursStart === quietHoursEnd)) {
+          return invalidDaily('请选择不同的起止时间，或关闭静默时段。', quietHoursStart === null ? '[aria-label="静默起始小时"]' : '[aria-label="静默结束小时"]')
+        }
+      }
+      m.saving = true
+      m.error = ''
+      m.invalidDaily = null
       renderModal()
       try {
-        const a1Devices = String(d.a1DevicePaths || '')
-          .split('\n')
-          .map((s) => s.trim())
-          .filter(Boolean)
-          .map((configPath, idx) => ({ id: `a1-custom-${idx + 1}`, configPath, enabled: true }))
-        const patch = {
-          provider: d.provider.trim(),
-          model: d.model.trim(),
-          reasoningEffort: d.reasoningEffort || 'max',
-          sessionEnabled: d.sessionEnabled,
-          workspacePaths: d.workspacePaths.split('\n').map((s) => s.trim()).filter(Boolean),
-          recordingEnabled: d.recordingEnabled,
-          dwsProfile: d.dwsProfile.trim() || 'default',
-          recordingTranscriptMode: d.recordingTranscriptMode,
-          localAsrModel: d.localAsrModel,
-          archiveAudio: d.archiveAudio,
-          audioSources: {
-            a1Ble: {
-              enabled: d.a1BleEnabled,
-              autoDiscoverDefaultConfig: d.a1AutoDiscover,
-              syncOfflineOnConnect: d.a1SyncOffline,
-              devices: a1Devices,
-            },
-            dingtalkDws: {
-              enabled: d.recordingEnabled,
-            },
-            pushIngest: {
-              enabled: d.pushIngestEnabled,
-            },
-            remoteAsr: {
-              enabled: d.remoteAsrEnabled,
-              ...(d.remoteAsrDisplayName.trim() ? { displayName: d.remoteAsrDisplayName.trim() } : {}),
-              mode: d.remoteAsrMode || 'auto',
-              transport: d.remoteAsrTransport || (hasDshMcpChannel() ? 'dsh_host_mcp' : 'direct_http'),
-              baseUrl: d.remoteAsrBaseUrl.trim() || 'http://127.0.0.1:18100',
-              mcpUrl: d.remoteAsrMcpUrl.trim(),
-              dstnPlatformUrl: d.remoteAsrDstnPlatformUrl.trim(),
-              dstnIntegrationId: textOf(d.remoteAsrDstnIntegrationId),
-              dstnSupplyId: d.remoteAsrDstnSupplyId.trim(),
-              dstnServiceId: d.remoteAsrDstnServiceId.trim() || 'h20-ear-asr',
-              fastTimeoutMs: Math.max(300, Number(d.remoteAsrFastTimeoutMs) || 1500),
-              slowRefineEnabled: d.remoteAsrSlowRefineEnabled,
-            },
-            speech: {
-              ...(d.remoteAsrDisplayName.trim() ? { remoteServiceLabel: d.remoteAsrDisplayName.trim() } : {}),
-              computeMesh: {
-                enabled: d.speechMeshEnabled,
-                preferForBatchRefine: d.speechMeshPreferBatch,
-                preferForVoiceprintMigration: d.speechMeshPreferVoiceprint,
-                workerMode: d.speechMeshWorkerMode || 'auto',
-                workerEndpointUrl: d.speechMeshWorkerEndpointUrl.trim(),
-                workerEnvFile: d.speechMeshWorkerEnvFile.trim(),
-                workerCommand: d.speechMeshWorkerCommand.trim(),
-                requirements: {
-                  requireGpu: d.speechMeshRequireGpu,
-                  minGpuMemoryMb: Math.max(0, Number(d.speechMeshMinGpuMemMb) || 0),
-                  ...(d.speechMeshPreferredMachineId.trim() ? { preferredMachineId: d.speechMeshPreferredMachineId.trim() } : {}),
-                },
-              },
-            },
-            asrIdleUnloadSeconds: Math.max(30, Number(d.asrIdleUnloadSeconds) || 180),
-          },
-          ...((d.remoteAsrTransport === 'mcp_http' || d.remoteAsrTransport === 'direct_http') && d.remoteAsrTokenInput.trim() ? { remoteAsrToken: d.remoteAsrTokenInput.trim() } : {}),
-          ...(d.remoteAsrTransport === 'direct_http' && d.remoteAsrHmacInput.trim() ? { remoteAsrHmacSecret: d.remoteAsrHmacInput.trim() } : {}),
-          ...(d.remoteAsrTransport === 'dstn_mcp' && d.remoteAsrDstnTokenInput.trim() ? { remoteAsrDstnToken: d.remoteAsrDstnTokenInput.trim() } : {}),
-          onboardingCompleted: true,
+        if (Object.keys(updates).length || !settings().onboardingCompleted) {
+          await api('/settings', { method: 'PATCH', body: { ...updates, onboardingCompleted: true } })
         }
-        await api('/settings', { method: 'PATCH', body: patch })
+        if (state.modal !== m) return
         closeModal()
         await loadState({ silent: true })
         toast('已保存')
       } catch (err) {
-        if (state.modal?.kind === 'settings') {
-          state.modal.saving = false
-          state.modal.error = err.message
+        if (state.modal === m) {
+          m.saving = false
+          m.error = `保存失败。${err.message}`
+          if (err?.code === 'SCIVERSE_PROJECT_DETACHED' || String(err?.message || '').includes('detached') || String(err?.message || '').includes('PROJECT_NOT_FOUND')) {
+            m.detachedWorkspaceError = true
+            state.settingsTab = 'workspace'
+          }
           renderModal()
         }
       }
     }
 
-    const dialog = el('div', { class: 'wb-dialog is-settings', attrs: { role: 'dialog', 'aria-label': '设置' } },
+    const dialog = el('div', {
+      class: 'wb-dialog is-settings',
+      attrs: { role: 'dialog', 'aria-label': '设置', 'aria-modal': 'true', 'aria-busy': m.saving },
+      onInput: syncSettingsStatus,
+      onChange: syncSettingsStatus,
+    },
       el('div', { class: 'wb-dialog-head' },
-        el('h2', { class: 'wb-dialog-title', text: '设置' }),
-        el('button', { class: 'wb-icon-btn is-sm', type: 'button', attrs: { 'aria-label': '关闭' }, onClick: closeModal }, svgIcon(ICONS.close, 14)),
-      ),
-      tabBar,
-      el('div', { class: 'wb-dialog-body', dataset: { scrollKey: 'settings-body' } }, ...tabBody.filter(Boolean)),
-      el('div', { class: 'wb-dialog-foot' },
-        state.modal.error
-          ? el('span', { class: 'wb-hint', style: { color: 'var(--wb-danger)' }, text: state.modal.error })
-          : el('button', {
+        el('h2', { class: 'wb-dialog-title' }, svgIcon(ICONS.gear, 17), '小助理设置'),
+        el('div', { class: 'wb-action-row' },
+          el('button', {
             class: 'wb-btn is-ghost is-sm',
             type: 'button',
+            disabled: m.saving,
             text: '配置向导',
-            onClick: () => openOnboardingModal({ fromSettings: true }),
+            onClick: () => requestSettingsExit('wizard'),
           }),
-        el('div', { class: 'wb-action-row' },
-          el('button', { class: 'wb-btn', type: 'button', text: '取消', onClick: closeModal }),
-          el('button', { class: 'wb-btn is-primary', type: 'button', disabled: state.modal.saving, text: state.modal.saving ? '保存中…' : '保存', onClick: () => void save() }),
+          el('button', {
+            class: 'wb-icon-btn', type: 'button', disabled: m.saving,
+            attrs: { 'aria-label': '关闭', title: '关闭设置' }, onClick: () => requestSettingsExit(),
+          }, svgIcon(ICONS.close, 16)),
+        ),
+      ),
+      el('div', { class: 'wb-settings-layout', inert: m.saving || Boolean(m.exitIntent) },
+        tabBar,
+        el('div', { class: 'wb-dialog-body', dataset: { scrollKey: 'settings-body' } }, ...tabBody.filter(Boolean)),
+      ),
+      el('div', { class: 'wb-dialog-foot' },
+        m.exitIntent
+          ? el('span', { class: 'wb-hint', attrs: { role: 'alert' }, text: m.exitIntent === 'wizard' ? '放弃修改并打开向导？' : '放弃未保存的修改？' })
+          : el('span', { class: 'wb-hint wb-settings-status', dataset: { settingsStatus: 'true' }, attrs: { role: 'status' } }),
+        m.exitIntent ? el('div', { class: 'wb-action-row' },
+          el('button', { class: 'wb-btn', type: 'button', text: '继续编辑', onClick: () => requestSettingsExit() }),
+          el('button', {
+            class: 'wb-btn is-danger', type: 'button', text: '放弃修改',
+            onClick: () => finishSettingsExit(m.exitIntent),
+          }),
+        ) : el('div', { class: 'wb-action-row' },
+          el('button', { class: 'wb-btn', type: 'button', text: '取消', disabled: m.saving, onClick: () => requestSettingsExit() }),
+          el('button', {
+            class: 'wb-btn is-primary', type: 'button', disabled: m.saving, text: m.saving ? '保存中…' : '保存',
+            dataset: { settingsSave: 'true' }, onClick: () => void save(),
+          }),
         ),
       ),
     )
-
     mountModelSlot(dialog, d)
     return dialog
+  }
+
+  function requestSettingsExit(intent = 'close') {
+    if (state.modal?.kind !== 'settings' || state.modal.saving) return
+    if (settingsChanges().dirty) {
+      state.modal.exitIntent = state.modal.exitIntent ? null : intent
+      renderModal()
+      const selector = state.modal.exitIntent ? '.wb-dialog-foot button' : '[data-settings-tab][aria-current="page"]'
+      overlayEl.querySelector?.(selector)?.focus?.({ preventScroll: true })
+      return
+    }
+    finishSettingsExit(intent)
+  }
+
+  function finishSettingsExit(intent) {
+    closeModal()
+    if (intent === 'wizard') openOnboardingModal({ fromSettings: true })
+    else if (intent === 'memory-settings' || intent === 'sources') navigateTo(intent)
   }
 
   function renderOpsDialog() {
@@ -10123,14 +12077,6 @@ export function mountWorkbench(element, options = {}) {
             syncPolicies: {
               sessions: { mode: 'hybrid', intervalMinutes: Math.max(5, Number(d.sessionInterval) || 30) },
               recordings: { mode: 'poll', intervalMinutes: Math.max(5, Number(d.recordingInterval) || 20) },
-            },
-            dailyTodo: {
-              enabled: d.dailyTodoEnabled !== false,
-              intervalMinutes: Math.max(5, Math.min(360, Number(d.dailyTodoInterval) || 60)),
-              quietHoursStart: d.dailyTodoQuietStart === '' ? null : Number(d.dailyTodoQuietStart),
-              quietHoursEnd: d.dailyTodoQuietEnd === '' ? null : Number(d.dailyTodoQuietEnd),
-              carryOverManual: d.dailyTodoCarryOver !== false,
-              trackActiveSessions: d.dailyTodoTrackSessions !== false,
             },
           },
         })
@@ -10327,8 +12273,11 @@ export function mountWorkbench(element, options = {}) {
         ),
       ),
       el('div', { class: 'wb-section-head', style: { paddingTop: '6px', borderTop: '1px solid var(--wb-border)' } },
-        el('span', { class: 'wb-hint', text: `隐藏专属空间：${health.dir || snap?.capabilities?.assistantWorkspacePath || '默认'}` }),
-        el('span', { class: `wb-pill${health.ok === false ? ' is-contested' : ' is-verified'}`, text: health.ok === false ? '不可写' : '已隔离 · 正常' }),
+        el('span', { class: 'wb-hint', text: `${health.isCustom ? '小助理会话目录' : '默认专属空间'}：${health.dir || snap?.capabilities?.assistantWorkspacePath || '默认'}` }),
+        el('span', {
+          class: `wb-pill${health.ok === false ? ' is-contested' : ' is-verified'}`,
+          text: health.code === 'SCIVERSE_PROJECT_DETACHED' ? '星河启智已解绑' : (health.ok === false ? '不可写' : '已隔离 · 正常'),
+        }),
       ),
     )
 
@@ -10355,28 +12304,8 @@ export function mountWorkbench(element, options = {}) {
             el('span', { class: 'wb-field-label', text: '录音轮询（分）' }),
             el('input', { class: 'wb-input', type: 'number', min: '5', max: '1440', value: String(d.recordingInterval), onInput: (e) => { d.recordingInterval = Math.max(5, Number(e.target.value) || 20) } }),
           ),
-          el('label', { class: 'wb-field' },
-            el('span', { class: 'wb-field-label', text: '今日待办整理周期（分）' }),
-            el('input', { class: 'wb-input', type: 'number', min: '5', max: '360', value: String(d.dailyTodoInterval), onInput: (e) => { d.dailyTodoInterval = Math.max(5, Math.min(360, Number(e.target.value) || 60)) } }),
-          ),
-          el('div', { class: 'wb-field' },
-            el('span', { class: 'wb-field-label', text: '今日待办静默时段（可选）' }),
-            el('div', { class: 'wb-meta-row' },
-              el('select', { class: 'wb-select', attrs: { 'aria-label': '静默起始小时' }, onChange: (e) => { d.dailyTodoQuietStart = e.target.value } },
-                el('option', { value: '', selected: d.dailyTodoQuietStart === '', text: '关闭' }),
-                ...Array.from({ length: 24 }, (_, h) => el('option', { value: String(h), selected: d.dailyTodoQuietStart === String(h), text: `${String(h).padStart(2, '0')}:00` })),
-              ),
-              el('span', { class: 'wb-hint', text: '至' }),
-              el('select', { class: 'wb-select', attrs: { 'aria-label': '静默结束小时' }, onChange: (e) => { d.dailyTodoQuietEnd = e.target.value } },
-                el('option', { value: '', selected: d.dailyTodoQuietEnd === '', text: '关闭' }),
-                ...Array.from({ length: 24 }, (_, h) => el('option', { value: String(h), selected: d.dailyTodoQuietEnd === String(h), text: `${String(h).padStart(2, '0')}:00` })),
-              ),
-            ),
-          ),
         ),
-        toggleRow('每小时自动整理今日待办', d.dailyTodoEnabled, (v) => { d.dailyTodoEnabled = v }),
-        toggleRow('未完成手动任务跨日滚存', d.dailyTodoCarryOver, (v) => { d.dailyTodoCarryOver = v }),
-        toggleRow('实时追踪活跃工作会话', d.dailyTodoTrackSessions, (v) => { d.dailyTodoTrackSessions = v }),
+        el('p', { class: 'wb-hint', text: '待办整理周期和静默时段已移至「设置 → 工作区」。' }),
       ),
     )
 
@@ -11024,6 +12953,10 @@ export function mountWorkbench(element, options = {}) {
     const mounts = pendingModalMounts
     pendingModalMounts = []
     for (const runMount of mounts) runMount()
+    if (state.modal?.kind === 'settings') {
+      syncSettingsStatus()
+      if (resetScroll) overlayEl.querySelector?.('[aria-current="page"]')?.focus?.({ preventScroll: true })
+    }
 
     if (preserveScrollAndFocus) {
       restoreScrollPositions(overlayEl, savedScrolls)
@@ -11144,6 +13077,7 @@ export function mountWorkbench(element, options = {}) {
   overlayEl.addEventListener('click', (e) => {
     if (e.target === overlayEl) {
       if (state.modal?.kind === 'onboarding') dismissOnboarding()
+      else if (state.modal?.kind === 'settings') requestSettingsExit()
       else closeModal()
     }
   })
@@ -11152,10 +13086,21 @@ export function mountWorkbench(element, options = {}) {
     if (e.key === 'Escape') {
       if (hasOpenNativeMenu()) return
       if (state.modal?.kind === 'onboarding') dismissOnboarding()
+      else if (state.modal?.kind === 'settings') requestSettingsExit()
       else if (state.modal) closeModal()
+      else if (state.page === 'memory-settings' && mainEl.querySelector?.('[data-memory-continue]')) {
+        mainEl.querySelector('[data-memory-continue]').click()
+      }
+      else if (state.page === 'today' && state.todoActionsId && mainEl.contains?.(e.target)) {
+        const id = state.todoActionsId
+        resetTodoActions()
+        renderMain()
+        findFirstEl(mainEl, (node) => node.dataset?.wbTodoMore === id)?.focus?.()
+      }
       else if (state.liveTranscriptOpen) toggleLiveTranscriptDrawer(false)
       else if (state.searchOpen) { state.searchOpen = false; searchPanelEl.hidden = true }
     } else if ((e.metaKey || e.ctrlKey) && e.key?.toLowerCase() === 'k') {
+      if (state.modal) return
       e.preventDefault?.()
       headerEl.querySelector?.('.wb-search-input')?.focus?.()
     } else if (state.page === 'tickets' && !state.modal && !['INPUT', 'TEXTAREA', 'SELECT'].includes(String(e.target?.tagName ?? '').toUpperCase())) {
@@ -11223,7 +13168,8 @@ export function mountWorkbench(element, options = {}) {
     for (const u of bridgeUnsubs) { try { u() } catch (err) { void err } }
     try { themeObserver?.disconnect?.() } catch (err) { void err }
     try { themeMediaQuery?.removeEventListener?.('change', syncHostTheme) } catch (err) { void err }
-    disposePickers()
+    // 同步清除听觉设置的异步刷新回调，防止迟到的响应重绘已卸载的面板。
+    closeModal()
     disposeMemoryGraph()
     root.removeEventListener('keydown', onKeyDown)
     host.remove()

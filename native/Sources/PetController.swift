@@ -8,12 +8,34 @@ import QuartzCore
 ///
 /// 几何算式在 PetMetrics（纯逻辑，可单测），协议编解码在 PetProtocol ——
 /// 这里只保留"需要真的有个窗口"的部分：生命周期、绘制、菜单、协议分发。
+/// 右键「切换形象 ▸」菜单项模型（由宿主 `skins` 协议下发）。
+struct PetSkinMenuOption: Equatable {
+    let id: String
+    let name: String
+    let builtin: Bool
+
+    static func parseList(from message: [String: Any]) -> [PetSkinMenuOption] {
+        guard let rawList = message["skins"] as? [[String: Any]] else { return [] }
+        var seen: Set<String> = []
+        var result: [PetSkinMenuOption] = []
+        for item in rawList {
+            guard let id = PetProtocol.stringValue(item["id"]), !seen.contains(id) else { continue }
+            seen.insert(id)
+            let name = PetProtocol.stringValue(item["name"]) ?? id
+            let builtin = (item["builtin"] as? Bool) ?? (id == "builtin")
+            result.append(PetSkinMenuOption(id: id, name: name, builtin: builtin))
+        }
+        return result
+    }
+}
+
 final class PetController: NSObject {
     // MARK: - 依赖
 
-    private let manifest: PetManifest
+    private var manifest: PetManifest
     private let animation: PetAnimation
-    private let frames: FrameStore
+    private var frames: FrameStore
+    private let builtinManifestURL: URL?
     private var window: PetWindow?
     private let view = PetView(frame: .zero)
     private let layout: PetLayoutStore
@@ -24,13 +46,17 @@ final class PetController: NSObject {
 
     private var bubbleTheme: BubbleTheme = .light
     private var scale: Double
+    /// 记录用户是否显式调过缩放；未手动调过时允许采用新形象包的 `defaultScale`
+    private var scaleCustomizedByUser: Bool
     private var bubbleEnabled: Bool
     private var reducedMotion: Bool
     private var soundEnabled: Bool
     /// 自动互动：自己找点事做（间隔秒数；开关关掉即等价于 0）
     private var autoInteract = true
     private var autoInteractSeconds = 10
-    private let canvasSize: NSSize
+    private var canvasSize: NSSize
+    private var currentSkinId: String
+    private var availableSkins: [PetSkinMenuOption] = []
 
     /// 当前几何参数（scale / 气泡开关 / 配色 / 通知条数 → 一份不可变快照）
     private var metrics: PetMetrics {
@@ -79,9 +105,9 @@ final class PetController: NSObject {
 
     // MARK: - 文案
 
-    /// 称呼：宿主在 hello 里给（`label`）。旧版两边字段名对不上（宿主发 label、
-    /// 原生读 selfName），于是它一直停在默认值。
-    private var selfName = "宠物"
+    /// 称呼：优先取形象包 `selfName`，未设置时退回宿主 hello 的 `label`。
+    private var hostLabel = "宠物"
+    private var selfName: String { manifest.selfName ?? hostLabel }
     private var bubbleMessage: String?
     /// 气泡第二行。**必须和 bubbleMessage 一起做快照**：窗口高度是按它们实测出来的，
     /// 只更新 message 会让高度停在旧值（测量与绘制同源，见 PetMetrics 的说明）。
@@ -96,17 +122,30 @@ final class PetController: NSObject {
     private var cachedBubbleSize: (key: String, size: NSSize)?
     /// 上一次重排窗口时的通知条数（用来发现"兜底过期"这种自己发生的变化）
     private var lastNoticeCount = 0
+    /// 宿主下发的小助理多对话快照（用于右键快捷打开会话窗口 & 快速回复）
+    private var assistantSessions: PetAssistantSessionsSnapshot = .empty
+    /// 单击互动防抖计时器：给双击触发自动回复留出判定窗口，避免双击前先闪一次摸头/戳一下
+    private var pendingSingleClick: DispatchWorkItem?
 
-    init(manifest: PetManifest, root: URL, layout: PetLayoutStore, channel: PetOutbound = StdoutChannel()) {
+    init(
+        manifest: PetManifest,
+        root: URL,
+        layout: PetLayoutStore,
+        channel: PetOutbound = StdoutChannel(),
+        builtinManifestURL: URL? = nil
+    ) {
         self.manifest = manifest
         self.animation = PetAnimation(manifest: manifest)
         self.layout = layout
         self.channel = channel
+        self.builtinManifestURL = builtinManifestURL
         self.canvasSize = manifest.canvas
         self.frames = FrameStore(root: root, baseSize: canvasSize.width)
+        self.currentSkinId = manifest.id == "pack" ? "builtin" : manifest.id
 
         let saved = layout.load()
-        self.scale = PetConfigRules.scale(saved?.scale ?? PetLayoutSnapshot.defaultScale)
+        self.scaleCustomizedByUser = saved?.scale != nil
+        self.scale = PetConfigRules.scale(saved?.scale ?? manifest.defaultScale ?? PetLayoutSnapshot.defaultScale)
         self.bubbleEnabled = saved?.bubbleEnabled ?? true
         self.reducedMotion = saved?.reducedMotion ?? false
         self.soundEnabled = saved?.soundEnabled ?? false
@@ -117,6 +156,7 @@ final class PetController: NSObject {
 
         super.init()
         view.controller = self
+        view.setRenderMode(manifest.renderMode)
         animation.applyState(.idle, message: nil, detail: nil)
         // 先用内置默认值（10 秒 / 开）喂内核；宿主随后发来的 config 会覆盖它
         applyAutoInteract()
@@ -144,6 +184,7 @@ final class PetController: NSObject {
     }
 
     func stop(reason: String) {
+        cancelPendingSingleClick()
         tickTimer?.invalidate()
         tickTimer = nil
         for observer in workspaceObservers {
@@ -251,11 +292,15 @@ final class PetController: NSObject {
         // 返回值（"画面变了"）不再用来决定重绘：换帧走图层、状态变化走下面的
         // 片段/通知/气泡三处判断，各自都能独立说清自己为什么需要重绘。
         animation.advance(elapsedMs: elapsedMs)
-        // 自己找点事做：状态维持够久、骰子也中了 —— 当成一次"用户点了互动"发给宿主。
-        // 台词与时长照旧由宿主决定（原生端只报动作），所以宿主那半不用改任何东西。
+        // 自己找点事做：状态维持够久、骰子也中了 —— 从全量启用动画洗牌袋抽下一段报给宿主。
+        // 归属互动动作时带出 action + clip（宿主附俏皮台词）；纯状态片段上报 action="auto" + clip（宿主仅轻量播片段、不改任务气泡）。
         // 窗口收起来时不发：对着一个看不见的宠物演戏没有意义。
-        if let auto = animation.takeAutoInteraction(), window?.panel.isVisible == true {
-            emit(["kind": "interaction", "source": "auto", "action": auto])
+        if let auto = animation.takeAutoInteractionPayload(), window?.panel.isVisible == true {
+            var payload: [String: Any] = ["kind": "interaction", "source": "auto", "action": auto.action]
+            if let clip = auto.clip, !clip.isEmpty {
+                payload["clip"] = clip
+            }
+            emit(payload)
         }
         // 本地过期/挤掉的通知要回报宿主，否则两边的"还挂着几条"永远对不上
         let dropped = animation.takeDroppedNoticeIds()
@@ -263,15 +308,15 @@ final class PetController: NSObject {
             emit(["kind": "interaction", "source": "notice", "action": "notice-dropped", "ids": dropped])
         }
         var petChanged = false
-        if let clip = animation.currentClip, clip.file != lastDrawnClip {
-            lastDrawnClip = clip.file
+        if animation.clipName != lastDrawnClip {
+            lastDrawnClip = animation.clipName
             resizeForCurrentClip()
             petChanged = true
         }
-        if let currentFile = animation.currentFrame?.file, currentFile != lastDrawnFrame {
-            lastDrawnFrame = currentFile
-            frames.prefetch(currentFile)
-            if let next = animation.nextFrameFile { frames.prefetch(next) }
+        if let frame = animation.currentFrame, frame.cacheKey != lastDrawnFrame {
+            lastDrawnFrame = frame.cacheKey
+            frames.prefetch(frame.file, in: frame.root)
+            if let next = animation.nextFrameFile { frames.prefetch(next, in: animation.nextFrameRoot) }
             petChanged = true
         }
         // 换帧只动图层内容，不碰 view.needsDisplay —— 这正是省下那几毫秒的地方
@@ -468,7 +513,11 @@ final class PetController: NSObject {
         switch PetProtocol.stringValue(message["kind"]) ?? "" {
         case "hello":
             // 宿主在 hello 里给的是 label（旧版叫 selfName，两边曾经对不上）
-            if let name = PetProtocol.stringValue(message["label"]) { selfName = name }
+            if let name = PetProtocol.stringValue(message["label"]) { hostLabel = name }
+        case "skin":
+            applySkin(message)
+        case "skins":
+            applySkinsList(message)
         case "state":
             let state = PetState(rawValue: PetProtocol.stringValue(message["state"]) ?? "") ?? .idle
             animation.applyState(state, message: PetProtocol.stringValue(message["message"]),
@@ -500,6 +549,8 @@ final class PetController: NSObject {
             handleNotice(message)
         case "notice-clear":
             handleNoticeClear(message)
+        case "sessions":
+            assistantSessions = PetAssistantSessionsSnapshot.parse(message)
         case "config":
             applyConfig(message)
         case "command":
@@ -523,7 +574,10 @@ final class PetController: NSObject {
         // 字段白名单 + 范围/精度归一化都在 PetConfigRules 里（与 PetHeadless 共用一份，
         // 以前两处各写一遍，同一个 scale 输入能跑出不同的值）
         let patch = PetConfigRules.patch(from: message)
-        if let value = patch.scale { scale = value }
+        if let value = patch.scale {
+            scale = value
+            scaleCustomizedByUser = true
+        }
         if let value = patch.bubbleEnabled { bubbleEnabled = value }
         if let value = patch.reducedMotion {
             reducedMotion = value
@@ -539,6 +593,93 @@ final class PetController: NSObject {
         applyAutoInteract()
         resizeWindow()
         persistLayout()
+    }
+
+    /// 热切换宠物形象：保留当前窗口底边中心位置、状态、气泡与未读通知；加载失败时自动回退内置形象。
+    private func applySkin(_ message: [String: Any]) {
+        let requestedId = PetProtocol.stringValue(message["id"]) ?? "builtin"
+        let fallbackURL = PetProtocol.stringValue(message["fallbackManifestPath"]).map { URL(fileURLWithPath: $0) }
+            ?? builtinManifestURL
+        let targetURL = PetProtocol.stringValue(message["manifestPath"]).map { URL(fileURLWithPath: $0) }
+            ?? fallbackURL
+
+        guard let targetURL else {
+            FileHandle.standardError.write(Data("dsh-assistant: skin hot-swap skipped (missing manifestPath)\n".utf8))
+            return
+        }
+
+        if installSkin(from: targetURL, skinId: requestedId, fallbackURL: fallbackURL) {
+            return
+        }
+
+        // 加载或首帧解码失败 → 自动回退内置形象，确保宠物绝不消失
+        if let fallbackURL, fallbackURL.standardizedFileURL != targetURL.standardizedFileURL {
+            FileHandle.standardError.write(
+                Data("dsh-assistant: skin '\(requestedId)' failed to load, falling back to builtin\n".utf8)
+            )
+            _ = installSkin(from: fallbackURL, skinId: "builtin", fallbackURL: nil)
+        }
+    }
+
+    @discardableResult
+    private func installSkin(from url: URL, skinId: String, fallbackURL: URL?) -> Bool {
+        let loaded: (manifest: PetManifest, root: URL)
+        do {
+            loaded = try PetManifest.load(from: url, fallbackManifestURL: fallbackURL)
+        } catch {
+            FileHandle.standardError.write(Data("dsh-assistant: failed to load skin '\(skinId)' at \(url.path): \(error)\n".utf8))
+            return false
+        }
+
+        let nextStore = FrameStore(root: loaded.root, baseSize: loaded.manifest.canvas.width)
+        guard hasDecodableFrame(in: loaded.manifest, using: nextStore) else {
+            FileHandle.standardError.write(Data("dsh-assistant: skin '\(skinId)' has no decodable image frames\n".utf8))
+            nextStore.purge()
+            return false
+        }
+
+        frames.purge()
+        manifest = loaded.manifest
+        canvasSize = loaded.manifest.canvas
+        frames = nextStore
+        currentSkinId = skinId
+        view.setRenderMode(loaded.manifest.renderMode)
+        if !scaleCustomizedByUser {
+            scale = PetConfigRules.scale(loaded.manifest.defaultScale ?? PetLayoutSnapshot.defaultScale)
+        }
+
+        animation.replaceManifest(loaded.manifest)
+        lastDrawnClip = nil
+        lastDrawnFrame = nil
+        cachedBubbleSize = nil
+        needsFullRedraw = true
+
+        resizeForCurrentClip()
+        refreshPetLayer()
+        refreshBubble()
+        view.setAccessibilityValue(animation.accessibilitySummary)
+        return true
+    }
+
+    private func hasDecodableFrame(in candidate: PetManifest, using store: FrameStore) -> Bool {
+        let preferred = candidate.variants(forState: animation.state) + candidate.variants(forState: .idle)
+        var checked: Set<String> = []
+        for clipName in preferred {
+            if checked.contains(clipName) { continue }
+            checked.insert(clipName)
+            guard let clip = candidate.clip(clipName) else { continue }
+            let path = clip.frames.first ?? clip.file
+            if store.cgImage(for: path, in: clip.root) != nil { return true }
+        }
+        return false
+    }
+
+    private func applySkinsList(_ message: [String: Any]) {
+        let list = PetSkinMenuOption.parseList(from: message)
+        if !list.isEmpty { availableSkins = list }
+        if let active = PetProtocol.stringValue(message["active"]) {
+            currentSkinId = active
+        }
     }
 
     /// 把两个设置换算成内核的判定间隔。宿主只发用户设过的字段，
@@ -601,6 +742,9 @@ final class PetController: NSObject {
             "x": petX,
             "y": petY,
             "scale": scale,
+            "skin": currentSkinId,
+            "renderMode": manifest.renderMode.rawValue,
+            "clip": animation.clipName,
             "bubbleEnabled": bubbleEnabled,
             "bubbleTheme": bubbleTheme.rawValue,
             "bubbleScale": Double(metrics.bubbleScale),
@@ -627,7 +771,15 @@ final class PetController: NSObject {
 
     // MARK: - 鼠标
 
-    func beginDrag() { isDragging = true }
+    private func cancelPendingSingleClick() {
+        pendingSingleClick?.cancel()
+        pendingSingleClick = nil
+    }
+
+    func beginDrag() {
+        cancelPendingSingleClick()
+        isDragging = true
+    }
 
     func updateDrag() {
         guard let origin = window?.panel.frame.origin else { return }
@@ -643,6 +795,7 @@ final class PetController: NSObject {
     func handleClick(at point: NSPoint, clickCount: Int) {
         // 先看是不是点在完成通知上 —— 点一下即视为「已查看」，通知消失并回报宿主
         for (notice, rect) in noticeRects() where rect.contains(point) {
+            cancelPendingSingleClick()
             animation.clearNotices(id: notice.id)
             resizeWindow()
             // 三种点法都要回报 noticeId（宿主侧的通知账本才不会一直挂着）。
@@ -665,10 +818,46 @@ final class PetController: NSObject {
         let relativeY = max(0, point.y - rect.minY)
         let relativeX = max(0, point.x - rect.minX)
         let zone: ClickZone
-        if relativeY < rect.height * ClickZone.headRatio { zone = .head }
-        else if relativeX > rect.width * ClickZone.tailRatio { zone = .tail }
+        if relativeY < rect.height * manifest.clickZones.headRatio { zone = .head }
+        else if relativeX > rect.width * manifest.clickZones.tailRatio { zone = .tail }
         else { zone = .body }
-        emit(["kind": "interaction", "source": "click", "zone": zone.rawValue, "clickCount": clickCount])
+
+        // 双击宠物：直接触发最近发送消息的小助理会话 AI 自动回复，并拉起宿主跳转到对应会话界面
+        if clickCount == 2 {
+            cancelPendingSingleClick()
+            activateHostApp()
+            emit([
+                "kind": "interaction",
+                "source": "click",
+                "action": "quick-reply-recent",
+                "zone": zone.rawValue,
+                "clickCount": 2,
+            ])
+            return
+        }
+        // 三连击以上不再重复触发自动回复
+        if clickCount > 2 {
+            cancelPendingSingleClick()
+            return
+        }
+
+        // 单击：短延迟后触发「戳一下」动画并打开小助理最近会话窗口；若紧接着变成双击则取消
+        cancelPendingSingleClick()
+        let delay = min(max(NSEvent.doubleClickInterval, 0.18), 0.28)
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pendingSingleClick = nil
+            self.activateHostApp()
+            self.emit([
+                "kind": "interaction",
+                "source": "click",
+                "action": "poke",
+                "zone": zone.rawValue,
+                "clickCount": 1,
+            ])
+        }
+        pendingSingleClick = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     /// 悬浮窗分区（宿主把 head/tail 都映射成"摸头"，body 映射成"戳一下"）。
@@ -685,13 +874,17 @@ final class PetController: NSObject {
     // MARK: - 菜单
 
     func showMenu(with event: NSEvent) {
+        cancelPendingSingleClick()
         guard let contentView = window?.panel.contentView else { return }
         NSMenu.popUpContextMenu(buildMenu(), with: event, for: contentView)
     }
 
-    /// 右键菜单。设置项的状态都从当前配置读，改完立刻回写宿主（emitSettings）。
+    /// 右键菜单。顶部保留小助理「新建会话」入口；设置项状态从当前配置读，改完立刻回写宿主（emitSettings）。
     private func buildMenu() -> NSMenu {
         let menu = NSMenu(title: selfName)
+
+        appendAssistantMenuItems(to: menu)
+        menu.addItem(.separator())
 
         let sizeMenu = NSMenu(title: "大小")
         for (label, value) in [("迷你 40%", 0.4), ("小 55%", 0.55), ("中 70%", 0.7), ("原尺寸 100%", 1.0)] {
@@ -702,6 +895,19 @@ final class PetController: NSObject {
             sizeMenu.addItem(item)
         }
         menu.addItem(submenu("大小", sizeMenu))
+
+        let skinMenu = NSMenu(title: "切换形象")
+        let skinChoices = availableSkins.isEmpty
+            ? [PetSkinMenuOption(id: currentSkinId, name: manifest.name, builtin: currentSkinId == "builtin")]
+            : availableSkins
+        for option in skinChoices {
+            let item = NSMenuItem(title: option.name, action: #selector(changeSkin(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = option.id
+            item.state = option.id == currentSkinId ? .on : .off
+            skinMenu.addItem(item)
+        }
+        menu.addItem(submenu("切换形象", skinMenu))
 
         menu.addItem(checkable("显示气泡", #selector(toggleBubble(_:)), on: bubbleEnabled))
 
@@ -735,6 +941,25 @@ final class PetController: NSObject {
         return menu
     }
 
+    private func appendAssistantMenuItems(to menu: NSMenu) {
+        let newItem = NSMenuItem(
+            title: "新建会话",
+            action: #selector(createAssistantSession(_:)),
+            keyEquivalent: ""
+        )
+        newItem.target = self
+        menu.addItem(newItem)
+    }
+
+    @objc private func createAssistantSession(_ sender: NSMenuItem) {
+        activateHostApp()
+        emit([
+            "kind": "interaction",
+            "source": "menu",
+            "action": "new-assistant-session",
+        ])
+    }
+
     private func submenu(_ title: String, _ submenu: NSMenu) -> NSMenuItem {
         let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
         item.submenu = submenu
@@ -757,9 +982,15 @@ final class PetController: NSObject {
 
     @objc private func changeScale(_ sender: NSMenuItem) {
         scale = PetConfigRules.scale(Double(sender.tag) / 100.0)
+        scaleCustomizedByUser = true
         resizeWindow()
         persistLayout()
         emitSettings(["scale": scale])
+    }
+
+    @objc private func changeSkin(_ sender: NSMenuItem) {
+        guard let skinId = sender.representedObject as? String, !skinId.isEmpty else { return }
+        emitSettings(["skin": skinId])
     }
 
     @objc private func toggleBubble(_ sender: NSMenuItem) {
@@ -851,18 +1082,34 @@ final class PetController: NSObject {
         drawNotices()
     }
 
-    /// 把当前帧交给图层内容（换帧不再触发重绘）。
+    /// 把当前帧交给图层内容（换帧不再触发重绘）；单帧缺失时优雅回落到 IDLE 或内置形象。
     private func refreshPetLayer() {
         guard let frame = animation.currentFrame else {
             view.updatePet(nil, in: .zero)
             return
         }
-        view.updatePet(frames.cgImage(for: frame.file), in: petRect())
+        if let image = frames.cgImage(for: frame.file, in: frame.root) {
+            view.updatePet(image, in: petRect())
+            return
+        }
+        // 当前帧解码失败 → 先尝试同一形象的 IDLE 可用首帧
+        for idleName in manifest.variants(forState: .idle) {
+            guard let idleClip = manifest.clip(idleName) else { continue }
+            let path = idleClip.frames.first ?? idleClip.file
+            if let fallbackImage = frames.cgImage(for: path, in: idleClip.root) {
+                view.updatePet(fallbackImage, in: petRect())
+                return
+            }
+        }
+        // 仍无可用图且当前不是内置形象 → 回退内置形象避免宠物消失
+        if currentSkinId != "builtin", let fallbackURL = builtinManifestURL {
+            _ = installSkin(from: fallbackURL, skinId: "builtin", fallbackURL: nil)
+        }
     }
 
     /// 当前素材的像素高（气泡定位要用；没有素材时退回 1 免得除零）。
     private func clipPixelHeight() -> CGFloat {
-        let height = animation.currentClip?.height ?? 0
+        let height = animation.currentClip?.effectiveHeight ?? 0
         return height > 0 ? height : 1
     }
 

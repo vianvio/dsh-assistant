@@ -148,8 +148,8 @@ test('Real Headless Chrome E2E: P0 滚动与焦点/播放防打断 + 声纹试�
     })
   }
 
-  // 预置多条录音与近期整理记录，确保来源页具有充足纵向滚动高度
-  for (let i = 1; i <= 10; i += 1) {
+  // 超过首批 20 条，以覆盖历史录音的分批展示。
+  for (let i = 1; i <= 23; i += 1) {
     store.appendEpisodicEvents({
       source: {
         id: `recording:rec_${i}`,
@@ -159,7 +159,7 @@ test('Real Headless Chrome E2E: P0 滚动与焦点/播放防打断 + 声纹试�
         metadata: {
           providerId: 'a1-ble',
           ingestMode: 'realtime_stream',
-          asrState: 'completed',
+          asrStatus: 'completed',
         },
       },
       events: [{
@@ -180,7 +180,7 @@ test('Real Headless Chrome E2E: P0 滚动与焦点/播放防打断 + 声纹试�
     if (url.pathname === '/e2e-refactor.html') {
       const html = `<!doctype html>
 <html lang="zh-CN">
-<head><meta charset="utf-8"><title>Workbench UI Refactor E2E</title>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Workbench UI Refactor E2E</title>
 <style>html,body,#app{margin:0;padding:0;width:100%;height:100vh;overflow:hidden;font-family:-apple-system,sans-serif;}</style>
 </head>
 <body>
@@ -216,15 +216,15 @@ test('Real Headless Chrome E2E: P0 滚动与焦点/播放防打断 + 声纹试�
   })
   await new Promise((done) => server.listen(0, '127.0.0.1', done))
   const port = server.address().port
-  const browser = await launchBrowser({ width: 1280, height: 760 })
-
+  let browser
   t.after(async () => {
-    browser.close()
+    browser?.close()
     server.closeAllConnections?.()
     await new Promise((done) => server.close(done))
     store.close()
     await rm(tmpDir, { recursive: true, force: true })
   })
+  browser = await launchBrowser({ width: 1280, height: 760 })
 
   const wait = (ms) => new Promise((r) => setTimeout(r, ms))
   await browser.command('Emulation.setFocusEmulationEnabled', { enabled: true })
@@ -263,6 +263,8 @@ test('Real Headless Chrome E2E: P0 滚动与焦点/播放防打断 + 声纹试�
       hasCaptureSection: Boolean(sr.querySelector('[data-settings-section="capture-devices"]')),
       hasSpeechSection: Boolean(sr.querySelector('[data-settings-section="speech-asr"]')),
       hasAdvanced: Boolean(adv),
+      dirty: sr.querySelector('[data-settings-status]').dataset.dirty,
+      canSave: !sr.querySelector('[data-settings-save]').disabled,
       advancedOpenInitially: Boolean(adv?.open),
       scrollTopAfterTabSwitch: body?.scrollTop ?? -1,
     }
@@ -270,6 +272,8 @@ test('Real Headless Chrome E2E: P0 滚动与焦点/播放防打断 + 声纹试�
   assert.equal(voiceTabCheck.hasCaptureSection, true)
   assert.equal(voiceTabCheck.hasSpeechSection, true)
   assert.equal(voiceTabCheck.hasAdvanced, true)
+  assert.equal(voiceTabCheck.dirty, 'false', '后台自动匹配到语音服务不应被当作用户修改')
+  assert.equal(voiceTabCheck.canSave, false)
   assert.equal(voiceTabCheck.advancedOpenInitially, false, '高级选项默认应处于折叠态')
   assert.equal(voiceTabCheck.scrollTopAfterTabSwitch, 0)
 
@@ -345,22 +349,58 @@ test('Real Headless Chrome E2E: P0 滚动与焦点/播放防打断 + 声纹试�
   assert.equal(afterModalToggle.activeKeyAfter, 'set-dws-enabled', 'renderModal 重绘后应恢复原触发开关焦点')
   assert.equal(afterModalToggle.advancedStillOpen, true, '高级选项展开状态应在重绘后保持')
 
-  // 切到「分析模型」Tab 并关闭设置弹窗
+  // 跨页修改后，即使从右上角关闭也要先确认。返回编辑时仍能看到原来的输入。
   const modelTabCheck = await browser.evaluate(`(() => {
     const sr = document.querySelector('#app > div').shadowRoot
     sr.querySelector('[data-settings-tab="model"]').click()
     const hasModelLabel = sr.querySelector('.wb-dialog')?.textContent?.includes('后台分析模型')
     const scrollTop = sr.querySelector('.wb-dialog-body')?.scrollTop ?? -1
+    const dirty = sr.querySelector('[data-settings-status]').dataset.dirty
     sr.querySelector('.wb-dialog button[aria-label="关闭"]').click()
-    return { hasModelLabel, scrollTop, modalHidden: Boolean(sr.querySelector('.wb-overlay')?.hidden) }
+    const prompt = sr.querySelector('.wb-dialog-foot [role="alert"]')?.textContent
+    const footerButton = (label) => [...sr.querySelectorAll('.wb-dialog-foot button')].find((btn) => btn.textContent === label)
+    footerButton('继续编辑').click()
+    sr.querySelector('[data-settings-tab="voice"]').click()
+    const draft = sr.querySelector('[data-focus-key="set-dws-profile"]')?.value
+    footerButton('取消').click()
+    footerButton('放弃修改').click()
+    return { hasModelLabel, scrollTop, dirty, prompt, draft, modalHidden: Boolean(sr.querySelector('.wb-overlay')?.hidden) }
   })()`)
   assert.equal(modelTabCheck.hasModelLabel, true)
   assert.equal(modelTabCheck.scrollTop, 0, '切换 Tab 时应回到新 Tab 顶部')
+  assert.equal(modelTabCheck.dirty, 'true')
+  assert.match(modelTabCheck.prompt, /放弃未保存的修改/)
+  assert.equal(modelTabCheck.draft, 'team-prod')
   assert.equal(modelTabCheck.modalHidden, true)
+  assert.equal(store.settings().dwsProfile, 'default')
+  assert.equal(store.settings().recordingEnabled, true)
 
   // ── 2) 来源页声纹中心重构 + 主区滚动保持 + 音频播放与输入焦点保护 ──
   await browser.evaluate(`document.querySelector('#app > div').shadowRoot.querySelector('button[aria-label="来源与同步"]').click()`)
   await wait(350)
+
+  const sections = await browser.evaluate(`(() => {
+    const sr = document.querySelector('#app > div').shadowRoot
+    const visiblePane = () => [...sr.querySelectorAll('[data-sources-pane]')].filter(p => p.getClientRects().length).map(p => p.dataset.sourcesPane)
+    const visits = [visiblePane()]
+    const transcript = sr.querySelector('[data-live-transcript-panel="embedded"]')
+    const recordings = []
+    for (const id of ['audio', 'recordings', 'episodes', 'infra', 'overview']) {
+      sr.querySelector('[data-config-section="' + id + '"]').click()
+      visits.push(visiblePane())
+      if (id === 'recordings') {
+        recordings.push(sr.querySelectorAll('[data-recording-id]').length)
+        sr.querySelector('[data-recording-more]').click()
+        recordings.push(sr.querySelectorAll('[data-recording-id]').length)
+      }
+    }
+    sr.querySelector('[data-source-link="voiceprint"]').click()
+    visits.push(visiblePane())
+    return { visits, recordings, same: !!transcript && sr.querySelector('[data-live-transcript-panel="embedded"]') === transcript }
+  })()`)
+  assert.deepEqual(sections.visits, ['overview', 'audio', 'recordings', 'episodes', 'infra', 'overview', 'voiceprint'].map(id => [id]))
+  assert.deepEqual(sections.recordings, [20, 23])
+  assert.equal(sections.same, true, '切换分区应保留实时转录面板')
 
   const vpCenterCheck = await browser.evaluate(`(() => {
     const sr = document.querySelector('#app > div').shadowRoot
@@ -527,6 +567,30 @@ test('Real Headless Chrome E2E: P0 滚动与焦点/播放防打断 + 声纹试�
   assert.equal(audioOnlyCheck.stillPlayingWhileBlurred, true, '真实 <audio> 应仍在连续播放中')
   assert.equal(audioOnlyCheck.hasCandidateTag, true, '带候选人的待确认卡应展示单个轻量候选标签')
 
+  const switching = await browser.evaluate(`(async () => {
+    const sr = document.querySelector('#app > div').shadowRoot
+    const original = window.__vpAudioRef
+    const before = original.currentTime
+    let interrupted = false
+    const onPause = () => { interrupted = true }
+    original.addEventListener('pause', onPause)
+    sr.querySelector('[data-config-section="recordings"]').click()
+    // 确认播放在分区隐藏期间仍前进，再切回检查节点与草稿。
+    const deadline = performance.now() + 1000
+    while (original.currentTime <= before && !original.paused && performance.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 40))
+    }
+    sr.querySelector('[data-config-section="voiceprint"]').click()
+    original.removeEventListener('pause', onPause)
+    const card = sr.querySelector('[data-voiceprint-pending="vpp_1"]')
+    const audio = card.querySelector('audio')
+    return {
+      playing: audio === original && !interrupted && !audio.paused && audio.currentTime > before,
+      name: card.querySelector('[data-vp-input-name="vpp_1"]').value,
+    }
+  })()`)
+  assert.deepEqual(switching, { playing: true, name: '李明' })
+
   // 暂停播放后，被暂缓的后台新声纹应平滑补刷出来
   await browser.evaluate(`(() => {
     const sr = document.querySelector('#app > div').shadowRoot
@@ -618,7 +682,7 @@ test('Real Headless Chrome E2E: P0 滚动与焦点/播放防打断 + 声纹试�
     const countBack1 = pane.querySelector('[data-vp-stepper-count="true"]')?.textContent?.trim() || ''
     pane.querySelector('[data-vp-open-all="true"]').click()
     const drawerClosed = Boolean(sr.querySelector('.wb-transcript-drawer')?.hidden)
-    const onSources = Boolean(sr.querySelector('[data-voiceprint-center="true"]'))
+    const onSources = Boolean(sr.querySelector('[data-voiceprint-center="true"]')?.getClientRects().length)
     return { count2, prevDisabledAt2, countBack1, drawerClosed, onSources }
   })()`)
   assert.match(drawerNavCheck.count2, /^2 \/ \d+$/)
@@ -638,15 +702,19 @@ test('Real Headless Chrome E2E: P0 滚动与焦点/播放防打断 + 声纹试�
     const vpOverflow = vpCenter ? (vpCenter.scrollWidth - vpCenter.clientWidth) : 999
     sr.querySelector('button[aria-label="设置"]').click()
     sr.querySelector('[data-settings-tab="voice"]').click()
+    sr.querySelector('[data-settings-advanced]').open = true
     const dialog = sr.querySelector('.wb-dialog')
-    const dialogOverflow = dialog ? (dialog.scrollWidth - dialog.clientWidth) : 999
+    const body = sr.querySelector('.wb-dialog-body')
+    const dialogOverflow = Math.max(dialog.scrollWidth - dialog.clientWidth, body.scrollWidth - body.clientWidth)
     return {
       theme: host.dataset.theme,
+      width: host.clientWidth,
       vpOverflow,
       dialogOverflow,
     }
   })()`)
   assert.equal(narrowDarkCheck.theme, 'dark')
+  assert.equal(narrowDarkCheck.width, 480)
   assert.ok(narrowDarkCheck.vpOverflow <= 2, `窄屏下声纹试听中心不应水平溢出 (overflow=${narrowDarkCheck.vpOverflow}px)`)
   assert.ok(narrowDarkCheck.dialogOverflow <= 2, `窄屏下设置弹窗不应水平溢出 (overflow=${narrowDarkCheck.dialogOverflow}px)`)
   assert.equal(browser.exceptions.length, 0, `页面全程不应有任何未捕获异常: ${JSON.stringify(browser.exceptions)}`)

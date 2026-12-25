@@ -50,6 +50,7 @@ export async function apply(ctx, config = {}) {
   const workbench = mountWorkbench(ctx, logger, {
     onPetNotice: (payload) => pet?.pushNotice?.(payload) ?? false,
     onPetNoticeClear: (id, reason) => pet?.clearNotice?.(id, reason) ?? false,
+    onAssistantSessionsChanged: (payload) => pet?.syncAssistantSessions?.(payload) ?? false,
   })
   ctx.effect?.(() => () => { void workbench.stop() }, 'dsh-assistant: 独立工作台')
 
@@ -63,6 +64,12 @@ export async function apply(ctx, config = {}) {
       eventCtx: resolveEventBus(ctx),
       logger,
       tuning: { version: await readVersion() },
+      assistant: {
+        getSessions: () => workbench.core?.assistantSessionsSnapshot?.() ?? null,
+        ensureSession: () => workbench.core?.ensureDedicatedSession?.(),
+        createSession: (opts) => workbench.core?.createAssistantSession?.(opts),
+        quickReply: (opts) => workbench.core?.quickReplyAssistantSession?.(opts),
+      },
       isIgnoredSession: (session) => {
         const sid = session?.header?.id ?? session?.id
         if (sid && workbench.core?.isAnalysisSession?.(String(sid))) return true
@@ -70,6 +77,9 @@ export async function apply(ctx, config = {}) {
         return Boolean(cwd && (basenameForDisplay(cwd) === HIDDEN_ANALYSIS_DIR_NAME || cwd.includes(`/${HIDDEN_ANALYSIS_DIR_NAME}/`) || cwd.includes(`\\${HIDDEN_ANALYSIS_DIR_NAME}\\`)))
       },
     })
+    if (workbench.core?.assistantSessionsSnapshot) {
+      pet?.syncAssistantSessions?.(workbench.core.assistantSessionsSnapshot())
+    }
 
     try {
       ctx.inject?.(['webServer'], (httpCtx) => {

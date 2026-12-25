@@ -19,6 +19,90 @@
 
 const FILLER_ONLY_RE = /^(?:[喂嗯啊哦呃唉哈嘿哟呀吧嘛呢哇哼好的是对行okOK\s，。！？,.!?、…~—-]+)$/u
 
+const EXPLICIT_MUSIC_MARKER_RE = /[♪♫♬]|\[(?:music|singing|bgm|lyrics|song|instrumental|applause|choir)\]|\((?:music|singing|bgm|lyrics|song)\)|[【（](?:音乐|歌声|伴奏|前奏|间奏|尾奏|合唱|背景音乐|纯音乐|歌曲)[】）]/iu
+const REPEATED_VOCALIZATION_RE = /\b(?:la|na|da|oh|ooh|woo|yeah|hey|baby|ah)\b(?:[\s,，]+(?:la|na|da|oh|ooh|woo|yeah|hey|baby|ah)\b){2,}/iu
+const WORK_MEETING_TERM_RE = /(?:需求|接口|方案|预算|排期|项目|评审|上线|部署|测试|代码|会议|同步|对齐|客户|交付|架构|数据库|模型|工单|合同|发票|汇报|进展|结论|待办|风险|指标|延迟|声纹|转写|精修|\b(?:api|deploy|meeting|review|budget|schedule|deadline|ticket|sprint|server|latency|database|architecture|release|issue|commit|branch|config)\b)/iu
+const EN_LYRIC_WORDS = new Set([
+  'baby', 'tonight', 'heart', 'love', 'forever', 'dream', 'dreams', 'tears', 'broken',
+  'dance', 'dancing', 'shine', 'kiss', 'soul', 'lonely', 'midnight', 'falling', 'holding',
+  'darling', 'angel', 'melody', 'rhythm', 'whisper', 'shadow', 'memories', 'goodbye',
+  'heartbeat', 'moonlight', 'sunshine', 'starlight', 'heaven', 'fire', 'desire', 'cry',
+  'crying', 'screaming', 'breathe', 'alive', 'kissing', 'lover', 'sweetheart', 'chorus',
+])
+const ZH_LYRIC_HINT_RE = /(?:温柔的告白|谁来替我爱|眼泪|心碎|回忆里|晚风|星光|拥抱|唱着|旋律|思念|心跳|月光|黎明|再见了|爱过|伤悲|寂寞|放手|流星)/gu
+
+/**
+ * 确定性（0 LLM）检测媒体歌声/歌词内容，保护待确认声纹池与 L2 业务事项弱匹配不被音乐歌词污染。
+ * 保守校准：凡含明确工作/技术/会议术语且无显式音符标记的一律放行，避免误伤正常中英文技术/业务会议。
+ */
+export function detectMediaLyricsContent(textOrSegments, { isSystemAudio = false } = {}) {
+  const lines = Array.isArray(textOrSegments)
+    ? textOrSegments.map((item) => String(typeof item === 'string' ? item : (item?.content ?? item?.text ?? '')).trim()).filter(Boolean)
+    : [String(textOrSegments ?? '').trim()].filter(Boolean)
+  if (!lines.length) return { isLyrics: false, score: 0, reason: null }
+
+  const joined = lines.join('\n')
+  if (EXPLICIT_MUSIC_MARKER_RE.test(joined)) {
+    return { isLyrics: true, score: 1.0, reason: 'explicit_music_marker' }
+  }
+  if (REPEATED_VOCALIZATION_RE.test(joined)) {
+    return { isLyrics: true, score: 0.9, reason: 'repeated_vocalization' }
+  }
+
+  // 安全守门：明确出现工作/会议/技术语义时绝不误杀为歌词
+  if (WORK_MEETING_TERM_RE.test(joined)) {
+    return { isLyrics: false, score: 0, reason: null }
+  }
+
+  // 1. 检测副歌/重复句比例（歌曲歌词常见高复读结构）
+  const clauses = joined
+    .split(/[\n。！？!?;；，,]+/u)
+    .map((s) => s.toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, ''))
+    .filter((s) => s.length >= 4)
+  const clauseCounts = new Map()
+  let repeatedClauseHits = 0
+  let maxClauseRepeat = 0
+  for (const c of clauses) {
+    const next = (clauseCounts.get(c) ?? 0) + 1
+    clauseCounts.set(c, next)
+    if (next > maxClauseRepeat) maxClauseRepeat = next
+    if (next >= 2) repeatedClauseHits += 1
+  }
+  const repeatRatio = clauses.length >= 4 ? (repeatedClauseHits / clauses.length) : 0
+  if (maxClauseRepeat >= 3 && (isSystemAudio || clauses.length >= 4)) {
+    return { isLyrics: true, score: 0.85, reason: 'chorus_repetition' }
+  }
+  if (clauses.length >= 5 && repeatRatio >= 0.45) {
+    return { isLyrics: true, score: 0.8, reason: 'high_line_repetition' }
+  }
+
+  // 2. 检测英文歌词高频抒情词密度（尤其是系统音频播放英文歌场景）
+  const enWords = joined.toLowerCase().match(/\b[a-z]{2,20}\b/g) ?? []
+  const zhChars = joined.match(/[\u4e00-\u9fff]/g) ?? []
+  if (enWords.length >= 8 && enWords.length >= zhChars.length * 1.5) {
+    const distinctLyric = new Set()
+    let lyricWordHits = 0
+    for (const w of enWords) {
+      if (EN_LYRIC_WORDS.has(w)) {
+        distinctLyric.add(w)
+        lyricWordHits += 1
+      }
+    }
+    const density = lyricWordHits / enWords.length
+    if ((distinctLyric.size >= 3 && density >= 0.08) || (isSystemAudio && distinctLyric.size >= 2 && lyricWordHits >= 3 && density >= 0.06)) {
+      return { isLyrics: true, score: 0.78, reason: 'english_lyrics_density' }
+    }
+  }
+
+  // 3. 检测中文歌词高频抒情意象 + 复读特征
+  const zhHints = [...joined.matchAll(ZH_LYRIC_HINT_RE)]
+  if (zhHints.length >= 3 || (isSystemAudio && zhHints.length >= 2 && (maxClauseRepeat >= 2 || repeatRatio >= 0.25))) {
+    return { isLyrics: true, score: 0.75, reason: 'chinese_lyrics_pattern' }
+  }
+
+  return { isLyrics: false, score: 0, reason: null }
+}
+
 const DIRECT_ASSISTANT_CMD_PATTERNS = [
   /(?:小助理|助理)[，,、\s]*(?:帮我|请帮我|麻烦)?(?:记一下|记个待办|记个事|记下来|加个待办|加到(?:今日)?待办|建个待办|创建待办|添加待办|提醒我|别忘了提醒我)[：:，,\s]*(.+)/u,
   /(?:帮我|请帮我)(?:记一下|记个待办|加个待办|加到(?:今日)?待办|建个待办|提醒我)[：:，,\s]*(.+)/u,
@@ -288,6 +372,27 @@ export function classifyAudioScene(events = [], { ignoredSegmentCount = 0 } = {}
     }
   }
 
+  const isSystemAudioScene = nonIgnored.every((e) => (
+    e?.locator?.captureMode === 'system_only'
+    || e?.locator?.mediaSource === 'system_audio'
+    || e?.captureMode === 'system_only'
+    || e?.mediaSource === 'system_audio'
+  ))
+  const allFlaggedLyrics = nonIgnored.every((e) => e?.locator?.mediaLyricsFiltered === true || e?.mediaLyricsFiltered === true)
+  const lyricsCheck = allFlaggedLyrics
+    ? { isLyrics: true, reason: 'flagged_media_lyrics' }
+    : detectMediaLyricsContent(nonIgnored, { isSystemAudio: isSystemAudioScene })
+  if (!hasOralCommand && lyricsCheck.isLyrics) {
+    return {
+      scene: 'ambient_noise',
+      episodeKind: 'ambient_noise',
+      skipDigest: true,
+      isMediaMusic: true,
+      reason: '背景音乐或歌词媒体片段',
+      speakerSummary: { totalSpeakers: 0, ownerCount: 0, otherCount: 0 },
+    }
+  }
+
   const speakerKeys = new Set()
   let ownerCount = 0
   let nonOwnerIdentifiedCount = 0
@@ -353,6 +458,7 @@ export function buildLiveWorkingContext({
   activeStreams = [],
   recentSegments = [],
   recentOralTodos = [],
+  livePartials = null,
   windowMinutes = 10,
   now = () => Date.now(),
 } = {}) {
@@ -366,9 +472,36 @@ export function buildLiveWorkingContext({
       })
     : []
 
+  const activePartials = Array.isArray(livePartials)
+    ? livePartials.filter((p) => p && String(p.text ?? '').trim())
+    : (Array.isArray(activeStreams)
+      ? activeStreams.map((s) => s?.livePartial).filter((p) => p && String(p.text ?? '').trim())
+      : [])
+
+  const isSystemMediaSeg = (s) => Boolean(
+    s?.captureMode === 'system_only'
+    || s?.mediaSource === 'system_audio'
+    || s?.locator?.captureMode === 'system_only'
+    || s?.locator?.mediaSource === 'system_audio',
+  )
+
+  // 过滤疑似音乐/歌词片段，防止歌声污染发言人列表与业务事项弱关联
+  const segsForMatching = segs.filter((s) => {
+    if (s.mediaLyricsFiltered === true || s.locator?.mediaLyricsFiltered === true) return false
+    const isSys = isSystemMediaSeg(s)
+    const check = detectMediaLyricsContent(s.text ?? '', { isSystemAudio: isSys })
+    return !check.isLyrics
+  })
+  const hasHumanMicSpeech = segsForMatching.some((s) => !isSystemMediaSeg(s))
+  const matchingOnlySystemMedia = segsForMatching.length > 0 && !hasHumanMicSpeech
+  const wholeSystemMediaLyrics = matchingOnlySystemMedia
+    && detectMediaLyricsContent(segsForMatching, { isSystemAudio: true }).isLyrics
+  const effectiveMatchSegs = wholeSystemMediaLyrics ? [] : segsForMatching
+
   const participantMap = new Map()
   for (const s of segs) {
     if (s.speaker === '背景声源') continue
+    if (s.mediaLyricsFiltered === true || s.locator?.mediaLyricsFiltered === true) continue
     const isOwner = Boolean(s.isOwner || s.authority === 'user_direct' || s.speaker === '我')
     const key = isOwner
       ? 'owner'
@@ -390,9 +523,21 @@ export function buildLiveWorkingContext({
   }
   const participants = [...participantMap.values()].sort((a, b) => Number(b.isOwner) - Number(a.isOwner) || b.segmentsCount - a.segmentsCount)
 
-  const combinedText = segs.map((s) => String(s.text ?? '')).join(' ')
+  const matchingPartialTexts = activePartials
+    .filter((p) => {
+      const isSys = p.captureMode === 'system_only' || p.mediaSource === 'system_audio'
+      return !detectMediaLyricsContent(p.text ?? '', { isSystemAudio: isSys }).isLyrics
+    })
+    .map((p) => String(p.text ?? ''))
+  const combinedText = [
+    ...effectiveMatchSegs.map((s) => String(s.text ?? '')),
+    ...matchingPartialTexts,
+  ].join(' ')
   const combinedLower = combinedText.toLowerCase()
   const relatedMatters = []
+
+  // 纯系统媒体音频若无人工对话背景，提高弱匹配门槛（避免歌词/视频泛词误触发业务事项）
+  const minMatterScore = matchingOnlySystemMedia ? 6 : 3
 
   if (store && combinedText.trim().length >= 3) {
     const domainsById = new Map((store.listDomains?.() ?? []).map((d) => [d.domainId, d]))
@@ -432,7 +577,7 @@ export function buildLiveWorkingContext({
           score += cand === m.title ? 8 : (cand === dom?.name ? 5 : Math.min(4, cand.length))
         }
       }
-      if (score >= 3 && matchedTerms.length > 0) {
+      if (score >= minMatterScore && matchedTerms.length > 0) {
         const mClaims = claimsByMatter.get(m.matterId) ?? []
         const contested = mClaims
           .filter((c) => c.status === 'contested')
@@ -480,6 +625,9 @@ export function buildLiveWorkingContext({
         speakerIsOwner: s.isOwner,
         speakerProfileId: s.voiceprintProfileId,
         speakerPersonId: s.personId,
+        captureMode: s.captureMode ?? s.locator?.captureMode ?? null,
+        mediaSource: s.mediaSource ?? s.locator?.mediaSource ?? null,
+        mediaLyricsFiltered: Boolean(s.mediaLyricsFiltered || s.locator?.mediaLyricsFiltered),
       })))
     : { scene: activeStreams.length ? 'listening' : 'idle', reason: activeStreams.length ? '正在等待人声' : '当前无活跃收音' }
 
@@ -492,6 +640,7 @@ export function buildLiveWorkingContext({
     updatedAt: new Date(now()).toISOString(),
     isListeningLive: activeStreams.length > 0,
     activeStreams,
+    livePartials: activePartials,
     scene: sceneInfo.scene,
     sceneReason: sceneInfo.reason,
     participants,

@@ -1491,11 +1491,17 @@ export function createDshHostMcpTransport({
       scopes.push({ agent, sessionId: sid || null, toolsSvc: scopedTools })
     }
 
-    // 1. 优先复用小助理绑定专属会话的 live agent，其次已活跃的任意宿主 agent
+    // 1. 优先复用小助理绑定专属会话（含其余多对话）的 live agent，其次已活跃的任意宿主 agent
     const boundSid = String(store?.binding?.()?.sessionId ?? '').trim()
+    const assistantSids = [
+      ...(boundSid ? [boundSid] : []),
+      ...(store?.listAssistantSessions?.() ?? [])
+        .map((item) => String(item?.sessionId ?? '').trim())
+        .filter((id) => id && id !== boundSid),
+    ]
     const liveAgents = collectLiveAgents()
-    if (boundSid) {
-      const boundLive = liveAgents.find((a) => String(a.id ?? '') === boundSid)
+    for (const sid of assistantSids) {
+      const boundLive = liveAgents.find((a) => String(a.id ?? '') === sid)
       if (boundLive) addAgentScope(boundLive)
     }
     for (const ag of liveAgents) addAgentScope(ag)

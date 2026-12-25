@@ -170,16 +170,16 @@ struct PetMetrics {
     /// 素材已经统一高度，所以这里不需要再算比例：宽度用 clip 记录的像素宽 × scale，
     /// 高度同理 —— 窄图不会被撑宽，宽图也不会被压缩（之前用固定矩形导致过变形）。
     func petRect(bounds: NSRect, clip: PetManifest.Clip?, bubbleHeight: CGFloat) -> NSRect {
-        let width = min(bounds.width - 8, (clip?.width ?? bounds.width) * scale)
+        let width = min(bounds.width - 8, (clip?.effectiveWidth ?? bounds.width) * scale)
         let height = min(bounds.height - bubbleHeight - anchorGap - noticeBlock,
-                         (clip?.height ?? bounds.height) * scale)
+                         (clip?.effectiveHeight ?? bounds.height) * scale)
         return NSRect(x: bounds.midX - width / 2, y: bounds.maxY - height, width: width, height: height)
     }
 
     /// 窗口宽度：**跟着当前这张图走**（素材高度统一，所以高度也稳定）。
     /// 图里没有垫留白，窗口因此紧贴角色，透明区域不会白吃鼠标点击。
     func layoutWidth(clip: PetManifest.Clip?, canvas: NSSize) -> CGFloat {
-        let imageW = (clip?.width ?? canvas.width) * scale
+        let imageW = (clip?.effectiveWidth ?? canvas.width) * scale
         return max(minimumBubbleWidth, imageW + 16 * scale)
     }
 
@@ -188,7 +188,7 @@ struct PetMetrics {
     /// 之前窗口高度用的是一段**固定预留**（bubbleBand），气泡实际比它矮，多出来的空隙
     /// 就全堆在通知和气泡之间 —— 实测中间空了一大截。
     func windowSize(clip: PetManifest.Clip?, canvas: NSSize, message: String?, detail: String?) -> NSSize {
-        let imageH = (clip?.height ?? canvas.height) * scale
+        let imageH = (clip?.effectiveHeight ?? canvas.height) * scale
         let layout = layoutWidth(clip: clip, canvas: canvas)
         // 先用目标宽度量一次（这一步不依赖窗口当前状态），再据此定窗口
         let bubble = bubbleSize(message: message, detail: detail, outerWidth: layout)

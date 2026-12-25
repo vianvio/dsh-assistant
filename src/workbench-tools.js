@@ -28,7 +28,7 @@ export function registerWorkbenchTools(ctx, core) {
   const definitions = [
     {
       name: 'dsh_assistant_read',
-      description: '读取工作台 L2 活事情档案、待核实/冲突断言、人物/项目实体、记忆关系图谱及 L1 FTS5 原始依据（纯只读）。修改工作台记忆前先读取最新版本与逐字依据。',
+      description: '读取工作台 L2 活事情档案、待核实/冲突断言、人物/项目实体、记忆关系图谱及 L1 FTS5 原始依据（纯只读）；若宿主已安装通用记忆插件 dsh-plugin-novamemory，可传 includeNovaMemory=true 同步返回 novaMemory L3 场景重建与跨工作区记忆线索。修改工作台记忆前先读取最新版本与逐字依据。',
       parameters: objectSchema({
         query: str,
         searchL1: str,
@@ -38,9 +38,16 @@ export function registerWorkbenchTools(ctx, core) {
         evidenceIds: ids,
         domainId: str,
         includeGraph: { type: 'boolean' },
+        includeNovaMemory: { type: 'boolean' },
+        novaMemoryNamespace: str,
+        includeWorkspaces: { type: 'boolean' },
         objectRefs: { type: 'array', items: objectSchema({ type: str, id: str }, ['type', 'id']) },
       }),
-      run: (args, sessionId) => core.readForAgent(args, sessionId),
+      run: (args, sessionId) => (
+        typeof core.readForAgentWithNovaMemory === 'function'
+          ? core.readForAgentWithNovaMemory(args, sessionId)
+          : core.readForAgent(args, sessionId)
+      ),
     },
     {
       name: 'dsh_assistant_resolve_ref',
@@ -145,7 +152,7 @@ export function registerWorkbenchTools(ctx, core) {
     },
     {
       name: 'dsh_assistant_recordings',
-      description: '小助理内置「无感连续双耳 + 多路线听觉引擎」正交听觉中枢（耳朵）工具（0 LLM 确定性执行）：输入侧统一编排钉钉 A1 蓝牙主耳、Mac 内置麦（互斥仲裁）与 Mac 系统音频 Process Tap `system_only`（独立并行监听视频/网会，带外放回声去重与媒体声纹防污染）；计算侧通过通用 SpeechRouter 将实时流、离线转写、高精度慢轨精修与声纹提取按能力槽位路由至多条可插拔执行路线——包括本机端侧 MLX（零配置离线兜底）、常驻远端语音服务（DeepShare MCP / HTTP，适合低延迟实时流与秒级精修）以及星河启智个人算力网批处理路线（Compute Mesh，复用宿主 sciverseDispatch 对任意匹配 GPU 节点并行分片回刷历史录音与声纹迁移），所有外部回流均经本机 0-LLM 防幻觉守门与本机声纹主库裁决。支持：status（双耳仲裁/各听觉源/四槽位路由/算力网与远端状态/慢轨队列/现场上下文）、speech_routes（查看四槽位听觉路线与算力网节点池状态）、asr_health（探测远端语音与各路线就绪态）、recent（刚听到的实时片段+实时草稿+关联事情）、live_context（近 5-10 分钟活跃说话人/关系/关联事项/口头待办）、list（全部多源录音归档及精修状态）、sync（离线同步与跨源去重）、mute / unmute（临时静音/恢复）、transcribe（入队转写）、refine（触发离线精修：传 taskUuid 精修单条或 sinceDays+limit 批量精修，可选 route="remote_service"|"compute_mesh" 与 parallelMesh=true 并行批处理）、search（毫秒级检索最新精修逐字稿）、voiceprints（查看已建声纹库与待确认聚类）、resolve_voiceprint（指认待确认音频身份并回填历史记录与关系）、migrate_voiceprints（重提已确认声纹档案的高维质心，可选 route="compute_mesh"）、cleanup_voiceprint_fragments（预览或清理历史碎片化待确认声纹）。严禁自己写脚本连蓝牙或手动转写，请直接调用本工具。',
+      description: '小助理内置「无感连续双耳 + 多路线听觉引擎」正交听觉中枢（耳朵）工具（0 LLM 确定性执行）：输入侧统一编排钉钉 A1 蓝牙主耳、Mac 内置麦（互斥仲裁）与 Mac 系统音频 Process Tap `system_only`（独立并行监听视频/网会，带外放回声去重、音乐播放器进程过滤与媒体声纹防污染）；计算侧通过通用 SpeechRouter 将实时流、离线转写、高精度慢轨精修与声纹提取按能力槽位级联路由至多条可独立并存的执行路线——默认实时流按「直连 H20（`direct_h20`，全双工 WS/HTTP 零阻塞）→ 本机端侧 MLX（`local_edge`，低延迟零配置离线兜底）→ DSTN 共享网络（`dstn_mcp`，免重登自适应 PCM 合并攒包防积压）」级联，会后慢轨精修与声纹提取按「直连 H20 → DSTN → 星河启智个人算力网（`compute_mesh`）」级联，快轨支持超水位跳帧保此刻与 1-2s 流式草稿（livePartial），所有外部回流均经本机 0-LLM 防幻觉守门与本机声纹主库裁决。支持：status（双耳仲裁/各听觉源/四槽位路由/三路并存状态与延迟/快轨水位与跳帧指标/慢轨队列/现场上下文）、speech_routes（查看直连 H20 / 本机 MLX / DSTN / 算力网四槽位听觉路线与算力网节点池状态）、asr_health（独立探测直连 H20、DSTN、本机 MLX 与算力网各路线就绪态与延迟，可传 providerId）、recent（刚听到的实时片段+实时草稿+关联事情）、live_context（近 5-10 分钟活跃说话人/关系/关联事项/口头待办）、list（全部多源录音归档及精修状态）、sync（离线同步与跨源去重）、mute / unmute（临时静音/恢复）、transcribe（入队转写）、refine（触发离线精修：传 taskUuid 精修单条或 sinceDays+limit 批量精修，可选 route="direct_h20"|"dstn_mcp"|"remote_service"|"compute_mesh" 与 parallelMesh=true 并行批处理）、search（毫秒级检索最新精修逐字稿）、voiceprints（查看已建声纹库与待确认聚类）、resolve_voiceprint（指认待确认音频身份并回填历史记录与关系）、migrate_voiceprints（重提已确认声纹档案的高维质心，可选 route="compute_mesh"）、cleanup_voiceprint_fragments（预览或清理历史碎片化待确认声纹）。严禁自己写脚本连蓝牙或手动转写，请直接调用本工具。',
       parameters: objectSchema({
         action: {
           type: 'string',
@@ -321,7 +328,7 @@ export function registerWorkbenchTools(ctx, core) {
     },
     {
       name: 'dsh_assistant_daily_todo',
-      description: '管理「今日 Todo」双主体工作台（我的每日任务/动态计划 owner="user" + 助理每日代办 owner="assistant"）与三分区待办（每日任务 / 正在推进的工作 / 今天已完成的工作）。支持：list（查今日清单）、add（新建待办/推进项，asTemplate=true 设为例行）、update（编辑/勾选完成/更新步骤 checklist/已读消红 markFindingsRead/撤销/暂缓/置顶）、delete、refresh（每小时重排）、promote_ticket（派工单）、list_templates / add_template / update_template / delete_template（管理静态例行 static、动态计划 plan_generated 与助理每日代办 assistant_routine）、generate_plan_today（为动态计划生成今日可执行项目）、run_routine（立即执行助理每日代办）、list_routine_runs（查看动态计划或助理代办的历史运行报告）。',
+      description: '管理「今日下一步」（综合全部项目会话、工作决策、日常生活与听记、本机日历/提醒事项、飞书日历与近期飞书对话给出的紧迫度下一步建议）及双主体每日计划/助理代办。支持：list（返回 nextStepPlan 下一步建议、work/life 分组与完整清单）、add（新建工作或生活任务，支持 category="work"|"life"、urgency、whyNow、nextStep、asTemplate）、update（编辑/勾选完成/更新步骤 checklist/已读消红/暂缓/置顶/改分类）、feedback（对建议反馈 not_urgent/defer_evening/defer_tomorrow/pin_now/skip）、authorize_schedule（同步本机 macOS 日历与提醒事项）、feishu_auth_start（获取飞书只读授权链接）、feishu_auth_complete（确认飞书授权并同步日历与对话）、delete、refresh（立即重算全局下一步建议）、promote_ticket（派工单）、模板与计划/代办管理（list_templates / add_template / update_template / delete_template / generate_plan_today / run_routine / list_routine_runs）。',
       parameters: objectSchema({
         action: {
           type: 'string',
@@ -330,6 +337,10 @@ export function registerWorkbenchTools(ctx, core) {
             'add',
             'update',
             'delete',
+            'feedback',
+            'authorize_schedule',
+            'feishu_auth_start',
+            'feishu_auth_complete',
             'refresh',
             'promote_ticket',
             'list_templates',
@@ -343,6 +354,14 @@ export function registerWorkbenchTools(ctx, core) {
         },
         day: str,
         bucket: { type: 'string', enum: ['daily', 'in_progress', 'done'] },
+        category: { type: 'string', enum: ['work', 'life'] },
+        urgency: { type: 'string', enum: ['now', 'next', 'today', 'later'] },
+        feedbackAction: { type: 'string', enum: ['not_urgent', 'defer_evening', 'defer_tomorrow', 'pin_now', 'skip'] },
+        feedbackNote: str,
+        whyNow: str,
+        nextStep: str,
+        timeWindow: str,
+        dueAt: str,
         owner: { type: 'string', enum: ['user', 'assistant'] },
         generationMode: { type: 'string', enum: ['static', 'plan_generated', 'assistant_routine'] },
         todoId: str,
@@ -376,6 +395,7 @@ export function registerWorkbenchTools(ctx, core) {
         },
         callbackKey: str,
         externalRef: str,
+        deviceCode: str,
         limit: { type: 'integer' },
       }, ['action']),
       run: async (args) => {
@@ -386,6 +406,12 @@ export function registerWorkbenchTools(ctx, core) {
             return core.createDailyTodo({
               day: args.day,
               bucket: args.bucket,
+              category: args.category,
+              urgency: args.urgency,
+              whyNow: args.whyNow,
+              nextStep: args.nextStep,
+              timeWindow: args.timeWindow,
+              dueAt: args.dueAt,
               title: args.title,
               summary: args.summary ?? args.notes,
               priority: args.priority,
@@ -401,6 +427,12 @@ export function registerWorkbenchTools(ctx, core) {
             return core.updateDailyTodo(args.todoId, {
               title: args.title,
               summary: args.summary,
+              category: args.category,
+              urgency: args.urgency,
+              whyNow: args.whyNow,
+              nextStep: args.nextStep,
+              timeWindow: args.timeWindow,
+              dueAt: args.dueAt,
               priority: args.priority,
               status: args.status,
               bucket: args.bucket,
@@ -411,6 +443,18 @@ export function registerWorkbenchTools(ctx, core) {
               checklist: args.checklist,
               markFindingsRead: args.markFindingsRead,
             })
+          case 'feedback':
+            return core.submitDailyTodoFeedback(args.todoId, {
+              action: args.feedbackAction,
+              note: args.feedbackNote,
+              title: args.title,
+            })
+          case 'authorize_schedule':
+            return core.authorizeSystemSchedule({})
+          case 'feishu_auth_start':
+            return core.startFeishuLogin({})
+          case 'feishu_auth_complete':
+            return core.completeFeishuLogin({ deviceCode: args.deviceCode })
           case 'delete':
             return core.deleteDailyTodo(args.todoId)
           case 'refresh':
@@ -485,7 +529,7 @@ export function registerWorkbenchTools(ctx, core) {
     },
     {
       name: 'dsh_assistant_infra',
-      description: '管理「四层资源抽象底座（本体×任务×算力×存储）」、「云算力自保护沙箱（v1/v2/v3）」与「加密云存储同步总线（rclone + Google Drive 双区隔离）」。支持动作：overview（四层全貌与状态）、upsert_compute（登记/更新算力单元）、upsert_storage（登记/更新存储单元与分区）、upsert_task（登记/更新任务↔算力↔沙箱映射）、sandbox_status（查看沙箱版本/防线/自检/隔离概况）、sandbox_audit（执行沙箱自检与 0-LLM 防火墙红队回归）、sandbox_generate_manifest（为单云任务生成 v1 最小权限 GitHub Actions / Docker 加固模板与独立 HMAC 密钥，严禁导出本地隐私任务或主备密区）、sandbox_ingest_envelope（将云端回流 JSON 信封送入 0-LLM 防火墙校验入库或隔离）、quarantine_list（查看或处置被拦截隔离的可疑信封）、sync_status（探测 rclone 与加密云存储双区状态/OAuth 引导）、sync_now（触发 SQLite 加密热备、A1 录音冷归档与单任务投递区双向同步）、sandbox_upgrade（通过安全门控平滑演进沙箱版本 v1→v2→v3）。',
+      description: '管理「四层资源抽象底座（本体×任务×算力×存储）」、「云算力自保护沙箱（v1/v2/v3）」与「加密云存储同步总线（rclone + Google Drive 双区隔离）」。支持动作：overview（四层全貌与状态）、upsert_compute（登记/更新算力单元）、upsert_storage（登记/更新存储单元与分区）、upsert_task（登记/更新任务↔算力↔沙箱映射）、sandbox_status（查看沙箱版本/防线/自检/隔离概况）、sandbox_audit（执行沙箱自检与 0-LLM 防火墙红队回归）、sandbox_generate_manifest（为单云任务生成 v1 最小权限 GitHub Actions / Docker 加固模板与独立 HMAC 密钥，严禁导出本地隐私任务或主备密区）、sandbox_ingest_envelope（将云端回流 JSON 信封送入 0-LLM 防火墙校验入库或隔离）、quarantine_list（查看或处置被拦截隔离的可疑信封）、sync_status（探测 rclone 与加密云存储双区状态/OAuth 引导）、sync_now（触发跨设备记忆与当日待办同步 device_sync、SQLite 加密热备 sqlite、A1 录音冷归档 recordings 与单任务投递区双向同步 sandbox_drop）、sandbox_upgrade（通过安全门控平滑演进沙箱版本 v1→v2→v3）。',
       parameters: objectSchema({
         action: {
           type: 'string',

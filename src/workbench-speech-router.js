@@ -32,10 +32,10 @@ export const SPEECH_PROVIDER_KINDS = Object.freeze([
 ])
 
 export const DEFAULT_SPEECH_ROUTES = Object.freeze({
-  stream_asr: Object.freeze(['remote_service', 'local_edge']),
-  batch_transcribe: Object.freeze(['local_edge', 'remote_service', 'compute_mesh']),
-  deep_refine: Object.freeze(['remote_service', 'compute_mesh']),
-  voiceprint_embed: Object.freeze(['remote_service', 'compute_mesh']),
+  stream_asr: Object.freeze(['direct_h20', 'local_edge', 'dstn_mcp']),
+  batch_transcribe: Object.freeze(['local_edge', 'direct_h20', 'dstn_mcp', 'compute_mesh']),
+  deep_refine: Object.freeze(['direct_h20', 'dstn_mcp', 'compute_mesh']),
+  voiceprint_embed: Object.freeze(['direct_h20', 'dstn_mcp', 'compute_mesh']),
 })
 
 export const DEFAULT_REMOTE_SERVICE_LABEL = '远端语音服务'
@@ -58,12 +58,8 @@ function normalizeProviderIdList(raw, fallback = []) {
   const list = Array.isArray(raw) ? raw : fallback
   const out = []
   for (const item of list) {
-    const id = String(item ?? '').trim()
-    if (!id) continue
-    // 兼容历史别名
-    const canonical = id === 'remote_h20'
-      ? 'remote_service'
-      : (id === 'local_mlx' ? 'local_edge' : id)
+    const canonical = canonicalProviderRef(item)
+    if (!canonical) continue
     if (!out.includes(canonical)) out.push(canonical)
   }
   return out
@@ -124,10 +120,10 @@ export function resolveSpeechRoutingConfig(settings = {}) {
   const preferMeshForVoiceprint = meshEnabled && Boolean(rawMesh.preferForVoiceprintMigration)
 
   const defaultDeepRefine = mode === 'compute_mesh'
-    ? ['compute_mesh', 'remote_service']
+    ? ['compute_mesh', 'direct_h20', 'dstn_mcp']
     : DEFAULT_SPEECH_ROUTES.deep_refine
   const defaultVoiceprint = mode === 'compute_mesh'
-    ? ['compute_mesh', 'remote_service']
+    ? ['compute_mesh', 'direct_h20', 'dstn_mcp']
     : DEFAULT_SPEECH_ROUTES.voiceprint_embed
 
   const routes = {
@@ -252,12 +248,14 @@ function providerDisplayName(provider) {
   }
 }
 
-function canonicalProviderRef(raw) {
-  const s = String(raw ?? '').trim()
+export function canonicalProviderRef(raw) {
+  const s = String(raw ?? '').trim().toLowerCase()
   if (!s) return ''
-  if (s === 'remote_h20' || s === 'h20') return 'remote_service'
-  if (s === 'local_mlx' || s === 'local') return 'local_edge'
-  if (s === 'mesh') return 'compute_mesh'
+  if (s === 'remote_h20' || s === 'h20' || s === 'remote_service' || s === 'remote') return 'remote_service'
+  if (s === 'direct_h20' || s === 'direct' || s === 'direct_http' || s === 'h20_direct' || s === 'mcp_http') return 'direct_h20'
+  if (s === 'dstn_mcp' || s === 'dstn' || s === 'dsh_host_mcp' || s === 'deepshare') return 'dstn_mcp'
+  if (s === 'local_mlx' || s === 'local' || s === 'local_edge') return 'local_edge'
+  if (s === 'mesh' || s === 'compute_mesh') return 'compute_mesh'
   return s
 }
 
@@ -285,7 +283,18 @@ export function createSpeechRouter({
   }
 
   function getProvider(id) {
-    return providers.get(canonicalProviderRef(id)) ?? null
+    const key = canonicalProviderRef(id)
+    if (!key) return null
+    const exact = providers.get(key)
+    if (exact) return exact
+    if (key === 'remote_service') {
+      const remotes = [...providers.values()].filter((p) => p.kind === 'remote_service')
+      return remotes.find((p) => p.isAvailable()) ?? remotes.find((p) => p.isConfigured()) ?? remotes[0] ?? null
+    }
+    if ((key === 'direct_h20' || key === 'dstn_mcp') && providers.has('remote_service')) {
+      return providers.get('remote_service')
+    }
+    return null
   }
 
   function listProviders() {
@@ -305,12 +314,23 @@ export function createSpeechRouter({
     const cfg = getConfig()
     const excluded = new Set((excludeProviderIds ?? []).map(canonicalProviderRef).filter(Boolean))
 
-    // 1. 显式指定 providerId（仅返回该 provider，不偷偷路由到其他后端）
+    // 1. 显式指定 providerId（仅返回该 provider 或其兼容别名组，不偷偷路由到无关后端）
     const explicitId = canonicalProviderRef(providerId)
     if (explicitId && explicitId !== 'auto') {
       const p = providers.get(explicitId)
-      if (!p || !p.capabilities.includes(capability) || excluded.has(p.id)) return []
-      return [p]
+      if (p) {
+        if (!p.capabilities.includes(capability) || excluded.has(p.id)) return []
+        return [p]
+      }
+      // 兼容旧别名 remote_service / remote_h20：在拆分 direct_h20 + dstn_mcp 后依次级联所有 kind=remote_service 的路线
+      const byKind = [...providers.values()]
+        .filter((item) => item.kind === explicitId && item.capabilities.includes(capability) && !excluded.has(item.id))
+      if (byKind.length) return byKind
+      if ((explicitId === 'direct_h20' || explicitId === 'dstn_mcp') && providers.has('remote_service')) {
+        const legacy = providers.get('remote_service')
+        if (legacy && legacy.capabilities.includes(capability) && !excluded.has(legacy.id)) return [legacy]
+      }
+      return []
     }
 
     // 2. 从配置路由表构建候选顺序
@@ -356,12 +376,28 @@ export function createSpeechRouter({
       result.push(p)
     }
 
-    for (const id of orderedIds) {
+    const hasSplitRemoteProviders = providers.has('direct_h20') || providers.has('dstn_mcp')
+    // 兼容 0.5.2 升级：历史默认未拆分路由 ['remote_service', 'local_edge'] 在拆分直连/DSTN 后自动升级为
+    // 直连 H20 → 本机端侧 MLX → DSTN，避免未自定义过路由的老用户被高 RTT DSTN 拖慢实时流。
+    const effectiveOrderedIds = (
+      capability === 'stream_asr'
+      && hasSplitRemoteProviders
+      && !pref
+      && orderedIds.length === 2
+      && orderedIds[0] === 'remote_service'
+      && orderedIds[1] === 'local_edge'
+    )
+      ? [...DEFAULT_SPEECH_ROUTES.stream_asr]
+      : orderedIds
+    for (const id of effectiveOrderedIds) {
       const exact = providers.get(id)
       if (exact) {
         pushIfEligible(exact)
+      } else if ((id === 'direct_h20' || id === 'dstn_mcp') && !hasSplitRemoteProviders && providers.has('remote_service')) {
+        // 兼容仅注册了单一 remote_service 的单测或旧扩展
+        pushIfEligible(providers.get('remote_service'))
       } else {
-        // 也允许路由表填 kind（如 'cloud_api'）匹配该类所有 provider
+        // 也允许路由表填 kind（如 'remote_service' / 'cloud_api'）匹配该类所有 provider
         for (const p of providers.values()) {
           if (p.kind === id) pushIfEligible(p)
         }
@@ -556,11 +592,30 @@ export function createSpeechRouter({
     const targetId = canonicalProviderRef(providerId)
     if (targetId && targetId !== 'auto') {
       const p = providers.get(targetId)
-      if (!p) return { ok: false, reason: 'provider_not_found', providerId: targetId }
-      const res = await p.probeHealth({ force })
-      return { ...res, providerId: p.id, kind: p.kind, name: providerDisplayName(p) }
+      if (p) {
+        const res = await p.probeHealth({ force })
+        return { ...res, providerId: p.id, kind: p.kind, name: providerDisplayName(p) }
+      }
+      const group = [...providers.values()].filter((item) => item.kind === targetId)
+      if (group.length) {
+        const entries = await Promise.all(group.map(async (item) => {
+          try {
+            const r = await item.probeHealth({ force })
+            return [item.id, { ...r, providerId: item.id, kind: item.kind, name: providerDisplayName(item) }]
+          } catch (err) {
+            return [item.id, { ok: false, providerId: item.id, kind: item.kind, name: providerDisplayName(item), error: err?.message ?? String(err) }]
+          }
+        }))
+        const byProvider = Object.fromEntries(entries)
+        const anyOk = entries.some(([, v]) => Boolean(v?.ok))
+        return { ok: anyOk, providerId: targetId, providers: byProvider }
+      }
+      return { ok: false, reason: 'provider_not_found', providerId: targetId }
     }
     const entries = await Promise.all([...providers.values()].map(async (p) => {
+      if (!p.isConfigured()) {
+        return [p.id, { ok: false, configured: false, reason: 'not_configured', providerId: p.id, kind: p.kind, name: providerDisplayName(p) }]
+      }
       try {
         const r = await p.probeHealth({ force })
         return [p.id, { ...r, providerId: p.id, kind: p.kind, name: providerDisplayName(p) }]

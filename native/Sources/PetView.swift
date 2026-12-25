@@ -40,6 +40,16 @@ final class PetView: NSView {
         fatalError("PetView 只支持代码创建")
     }
 
+    /// 渲染模式切换：smooth（线性插值）或 pixel（像素风 nearest 最近邻采样）。
+    func setRenderMode(_ mode: PetManifest.RenderMode) {
+        let filter: CALayerContentsFilter = (mode == .pixel) ? .nearest : .linear
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        petLayer.magnificationFilter = filter
+        petLayer.minificationFilter = filter
+        CATransaction.commit()
+    }
+
     /// 换一帧：只更新图层内容和位置，不触发重绘。
     func updatePet(_ image: CGImage?, in rect: NSRect) {
         // 必须关掉隐式动画：不关的话每次换图 CALayer 都会插一次交叉淡入，
@@ -57,7 +67,7 @@ final class PetView: NSView {
     override func accessibilityRole() -> NSAccessibility.Role? { .image }
     override func accessibilityLabel() -> String? { "DSH小助手" }
     override func accessibilityValue() -> Any? { controller?.accessibilitySummary ?? "" }
-    override func accessibilityHelp() -> String? { "拖动可移动位置，单击互动，右键打开菜单" }
+    override func accessibilityHelp() -> String? { "拖动可移动位置，单击打开小助理最近会话，双击触发小助理自动回复，右键打开菜单" }
 
     // MARK: - 鼠标
 

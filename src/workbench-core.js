@@ -19,14 +19,23 @@ import { mkdir, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import {
   CLAIM_STATUS_REASON,
+  extractVisibleEventText,
   isDirectiveClaimKind,
   isExcluded,
   verificationStateOf,
 } from './workbench-memory-rules.js'
+import { asksUser, isSubagent, sessionId as resolveEventSessionId } from './events.js'
 import {
   HIDDEN_ANALYSIS_DIR_NAME,
+  HIDDEN_ASSISTANT_DIR_NAME,
   HIDDEN_ROUTINE_DIR_NAME,
   basenameForDisplay,
+  ensureHiddenAssistantDir,
+  expandUserPath,
+  healDetachedSciverseProjectMetadata,
+  inspectSciverseProjectMetadata,
+  isAbsoluteUserPath,
+  isBlockedAssistantDir,
   isPathInside,
   normalizePathForCompare,
 } from './workbench-path-utils.js'
@@ -41,8 +50,11 @@ import { createOrchestrator } from './workbench-orchestrator.js'
 import { createDailyTodoEngine } from './workbench-daily-todo.js'
 import { createSandboxEngine } from './workbench-sandbox.js'
 import { createCloudSyncBus } from './workbench-cloud-sync.js'
+import { createNovaMemoryBridge } from './workbench-memory-novamem.js'
 import { readService, resolveEventBus } from './dsh-context.js'
 
+export const DEFAULT_QUICK_REPLY_PROMPT = '你怎么看'
+const QUICK_REPLY_DEDUPE_MS = 1500
 const TERMINAL = new Set(['completed', 'partial', 'failed', 'withdrawn'])
 const ACTIVE = new Set(['prepared', 'sending', 'queued', 'running', 'needs_input', 'unknown'])
 const REQUEST_PREFIX = /^\[dsh-assistant-request:([a-zA-Z0-9:_-]{8,128})\]/
@@ -93,6 +105,10 @@ export function createWorkbenchCore({
   rsi: rsiOverride = undefined,
   orchestrator: orchestratorOverride = undefined,
   dailyTodo: dailyTodoOverride = undefined,
+  scheduleProvider = null,
+  enableSystemSchedule = undefined,
+  feishuProvider = null,
+  enableFeishuSource = undefined,
   sandbox: sandboxOverride = undefined,
   cloudSync: cloudSyncOverride = undefined,
   archiveDir = '',
@@ -104,6 +120,7 @@ export function createWorkbenchCore({
   worktreeBaseDir = '',
   onPetNotice = null,
   onPetNoticeClear = null,
+  onAssistantSessionsChanged = null,
   repoRoot = undefined,
   defaultAssistantWorkspace = '',
   analysisWorkspaceDir = '',
@@ -114,7 +131,12 @@ export function createWorkbenchCore({
 } = {}) {
   if (!store) throw new Error('createWorkbenchCore 需要 store')
   const service = (name) => readService(ctx, name) ?? null
-  const resolveAssistantWorkspace = () => String(defaultAssistantWorkspace || '').trim()
+  const resolveDefaultAssistantWorkspace = () => String(defaultAssistantWorkspace || '').trim()
+  const isCustomAssistantWorkspace = () => Boolean(String(store.settings?.()?.assistantWorkspacePath ?? '').trim())
+  const resolveAssistantWorkspace = () => {
+    const custom = String(store.settings?.()?.assistantWorkspacePath ?? '').trim()
+    return custom || resolveDefaultAssistantWorkspace()
+  }
   const resolveAnalysisWorkspace = () => String(
     analysisWorkspaceDir || store.getMeta?.(ANALYSIS_SESSION_META_KEY, null)?.cwd || '',
   ).trim()
@@ -123,6 +145,46 @@ export function createWorkbenchCore({
     || (store.filePath && store.filePath !== ':memory:' ? join(dirname(store.filePath), HIDDEN_ROUTINE_DIR_NAME) : '')
     || (defaultAssistantWorkspace ? join(dirname(defaultAssistantWorkspace), HIDDEN_ROUTINE_DIR_NAME) : ''),
   ).trim()
+  let liveAssistantDirHealth = assistantDirHealth ?? null
+  function probeAssistantWorkspaceHealth({ healDetachedSciverse = false } = {}) {
+    const dir = resolveAssistantWorkspace()
+    const custom = isCustomAssistantWorkspace()
+    if (!dir) {
+      liveAssistantDirHealth = { ok: false, dir: '', writable: false, hiddenApplied: false, isCustom: custom, sciverse: null, error: '未解析出有效目录' }
+      return liveAssistantDirHealth
+    }
+    const health = ensureHiddenAssistantDir(dir, {
+      logger,
+      isCustom: custom,
+      healDetachedSciverse: custom ? Boolean(healDetachedSciverse) : true,
+    })
+    liveAssistantDirHealth = health
+    return health
+  }
+  function currentAssistantWorkspaceHealth() {
+    const dir = resolveAssistantWorkspace()
+    const custom = isCustomAssistantWorkspace()
+    if (liveAssistantDirHealth && liveAssistantDirHealth.dir === dir && Boolean(liveAssistantDirHealth.isCustom) === custom) {
+      return liveAssistantDirHealth
+    }
+    if (!dir) {
+      return { ok: true, dir: '', writable: true, hiddenApplied: !custom, isCustom: custom, sciverse: null, error: null }
+    }
+    const sciverse = inspectSciverseProjectMetadata(dir)
+    if (sciverse.detached) {
+      return {
+        ok: false,
+        dir,
+        writable: true,
+        hiddenApplied: !custom,
+        isCustom: custom,
+        sciverse,
+        code: 'SCIVERSE_PROJECT_DETACHED',
+        error: '该目录在星河启智中处于已解绑（detached）状态，直接对话会触发 PROJECT_NOT_FOUND；请更换目录或修复其解绑元数据。',
+      }
+    }
+    return { ok: true, dir, writable: true, hiddenApplied: !custom, isCustom: custom, sciverse, error: null }
+  }
   const controller = () => {
     const v = service('sessionController')
     if (!v) throw workbenchError('SESSION_UNAVAILABLE', '主会话服务尚未就绪', 503)
@@ -204,6 +266,18 @@ export function createWorkbenchCore({
 
   const REMOTE_ASR_PET_NOTICE_ID = 'workbench:remote-asr:action-required'
   let lastRemoteAsrPetNoticeKey = ''
+  const novaMemoryBridge = createNovaMemoryBridge({ ctx, store, logger })
+
+  function syncNovaMemoryExcludedSessions() {
+    try {
+      const ids = []
+      const ana = store.getMeta?.(ANALYSIS_SESSION_META_KEY, null)
+      if (ana?.sessionId) ids.push(String(ana.sessionId))
+      novaMemoryBridge.syncExcludedSessions(ids)
+    } catch (err) {
+      logger?.warn?.(`dsh-assistant: 同步 novaMemory 排除会话失败: ${err?.message ?? err}`)
+    }
+  }
 
   function syncRemoteAsrPetNotice() {
     if (typeof onPetNotice !== 'function' && typeof onPetNoticeClear !== 'function') return
@@ -263,8 +337,21 @@ export function createWorkbenchCore({
     if (!kind || kind === 'remote_asr_status' || kind === 'recording_refine_finished' || kind === 'dsh_mcp_connected' || kind === 'dsh_mcp_paired') {
       syncRemoteAsrPetNotice()
     }
+    if ((kind === 'recording_refined' || kind === 'recording') && event?.sourceId) {
+      novaMemoryBridge.bridgeRecordingSource(String(event.sourceId), {
+        version: event.version ?? null,
+        reason: kind,
+      })
+    }
     for (const fn of listeners) {
       try { fn(event) } catch (e) { logger?.debug?.(`dsh-assistant: listener error: ${e.message}`) }
+    }
+    if (
+      cloudSync
+      && !['device_sync_pulled', 'device_sync_pushed', 'cloud_sync_completed', 'cloud_sync_degraded', 'cloud_sync_probed'].includes(kind)
+      && !AUDIO_EVENT_KINDS.has(kind)
+    ) {
+      cloudSync.scheduleDevicePush?.()
     }
   }
 
@@ -299,10 +386,17 @@ export function createWorkbenchCore({
     return basenameForDisplay(norm) === HIDDEN_ROUTINE_DIR_NAME || norm.includes(`/${HIDDEN_ROUTINE_DIR_NAME}/`)
   }
 
+  function isAssistantSession(sessionId) {
+    const sid = String(sessionId ?? '').trim()
+    if (!sid || isAnalysisSession(sid) || isRoutineSession(sid)) return false
+    if (store.binding()?.sessionId === sid) return true
+    return (store.listAssistantSessions?.() ?? []).some((item) => item.sessionId === sid)
+  }
+
   function sessionAllowed(sessionId) {
     if (!sessionId || isAnalysisSession(sessionId) || isRoutineSession(sessionId)) return false
     return (
-      store.binding()?.sessionId === sessionId
+      isAssistantSession(sessionId)
       || store.listRequests().some((r) => r.sessionId === sessionId && ACTIVE.has(r.status))
     )
   }
@@ -1688,7 +1782,7 @@ export function createWorkbenchCore({
       '- **绝不直接修改业务仓库代码**，也不在业务仓库执行改写或破坏性命令。',
       '- 当主人要求推进涉及改代码、修 Bug、排查实现或提交发布的任务时，立刻调用 **`dsh_assistant_handoff_session`**，创建闭环持久化工单并在目标业务工作区开跑，同时把实时工单回执卡呈给主人。',
       '- **在途工单追补、拍板与全貌查询**：当主人要求查看正在跑的任务进展、或对某个在途任务追补需求/改方案/验收/取消时，**先调用 `dsh_assistant_ticket_list` 精确核对工单号**，唯一命中后直接调用 **`dsh_assistant_ticket_command`** 路由到原 Worker 会话（常规补充用 `queue`，紧急中途纠偏用 `steer`）；若有多个疑似目标先一句话列候选请主人点选，绝不盲发给错会话。',
-      '- **今日 Todo 双主体工作台（我的每日计划 + 助理每日代办）与实时回调**：严格区分两类每日任务执行主体——① **`owner="user"`（我的每日计划）**：主人亲自要做的事，支持固定每日例行（`generationMode="static"`）与长期计划每日动态生成（`generationMode="plan_generated"`，如健身/学习计划，系统会结合近 7 天打卡记录动态生成今日具体可执行项目与步骤；用 `dsh_assistant_daily_todo` 的 `add_template` + `generate_plan_today` 直接帮主人建好并生成今天任务）；② **`owner="assistant"`（助理每日代办）**：小助理每天定时自动联网检索/巡检并去重汇报的事务（`generationMode="assistant_routine"`，如每天定时巡检指定行业动态或公开信息源并去重汇报，执行时实时进「正在推进的工作」，完成后结构化摘要入「今天已完成的工作」；用 `add_template` + `run_routine` / `list_routine_runs` 直接办完）。增删改查今日待办、派单推进或触发每小时重排均调用 **`dsh_assistant_daily_todo`**；实时回传推进进度或标记完成调用 **`dsh_assistant_todo_callback`**。',
+      '- **今日下一步（工作 + 生活全局行动参谋）与双主体每日计划/代办**：模块汇总主人全部项目会话态势、工作领域决策/阻塞、日常生活记忆与听记录音、本机日历/提醒事项、飞书日历与近期飞书重要对话（单聊与未免打扰群聊）及个人节奏，按紧迫度输出 `nextStepPlan.recommendations`（区分 `work`/`life` 与 `now`/`next`/`today`/`later`）。当主人问「我现在下一步该干什么」「工作和生活还有哪些急事」或想调整建议优先级（`feedback`：`not_urgent`/`defer_evening`/`defer_tomorrow`/`pin_now`/`skip`）、新建工作或生活任务（带 `category="work"|"life"`）、同步本机日历提醒（`authorize_schedule`）、发起或完成飞书日历与对话授权同步（`feishu_auth_start` / `feishu_auth_complete`）、管理每日计划（`owner="user"`，`static`/`plan_generated`）或助理每日代办（`owner="assistant"`，`assistant_routine`）时，直接调用 **`dsh_assistant_daily_todo`**；实时回传推进进度或标记完成调用 **`dsh_assistant_todo_callback`**。',
       '- **四层资源底座、云算力自保护沙箱（v1）与加密云存储**：按「本体 × 任务 × 算力 × 存储」统一管理算力单元池、双区加密云存储与任务↔算力映射。云端算力默认视为不可信执行域：绝不向云端导出主库、声纹库、Master Crypt Key #1、全盘 OAuth 或本机 SSH 私钥；所有云端回流数据必须经过 0-LLM 防火墙（HMAC-SHA256 + SHA-256 + 严格白名单 + 仅 https:// + 提示词注入拦截）且权威封顶 `external_system`。查询拓扑、增改算力/存储/任务映射、生成 v1 加固模板、运行沙箱红队自检、查看隔离区或触发 rclone 加密同步，一律直接调用 **`dsh_assistant_infra`**。',
       '',
     ]
@@ -1783,21 +1877,466 @@ export function createWorkbenchCore({
     return null
   }
 
+  const assistantRuntime = new Map()
+  const recentQuickReplies = new Map()
+  let lastAssistantSessionsSignature = ''
+
+  function isoTimestampMax(...values) {
+    let best = null
+    let bestMs = -Infinity
+    for (const value of values) {
+      if (!value) continue
+      const text = typeof value === 'number' ? new Date(value).toISOString() : String(value).trim()
+      if (!text) continue
+      const ms = Date.parse(text)
+      if (!Number.isFinite(ms)) continue
+      if (ms > bestMs) {
+        bestMs = ms
+        best = text
+      }
+    }
+    return best
+  }
+
+  function nextAssistantSessionTitle(existingList = []) {
+    const used = new Set(
+      (Array.isArray(existingList) ? existingList : [])
+        .map((item) => String(item?.title ?? '').trim())
+        .filter(Boolean),
+    )
+    if (!used.has('小助理')) return '小助理'
+    for (let index = 2; index < 1000; index += 1) {
+      const candidate = `小助理 ${index}`
+      if (!used.has(candidate)) return candidate
+    }
+    return `小助理 ${Date.now().toString(36).slice(-4)}`
+  }
+
+  function upsertStoredAssistantSession(entry, { removeIds = [] } = {}) {
+    const removeSet = new Set((Array.isArray(removeIds) ? removeIds : []).map((id) => String(id)))
+    const existing = (store.listAssistantSessions?.() ?? []).filter((item) => !removeSet.has(item.sessionId))
+    const sid = String(entry?.sessionId ?? '').trim()
+    if (!sid) {
+      return store.saveAssistantSessions ? store.saveAssistantSessions(existing) : existing
+    }
+    const stamp = iso()
+    const idx = existing.findIndex((item) => item.sessionId === sid)
+    if (idx >= 0) {
+      const prev = existing[idx]
+      existing[idx] = {
+        ...prev,
+        ...entry,
+        sessionId: sid,
+        title: String(entry.title ?? prev.title ?? '小助理').trim().slice(0, 80) || '小助理',
+        cwd: entry.cwd !== undefined ? entry.cwd : prev.cwd,
+        dedicated: entry.dedicated !== undefined ? Boolean(entry.dedicated) : prev.dedicated !== false,
+        createdAt: prev.createdAt || entry.createdAt || stamp,
+        updatedAt: isoTimestampMax(prev.updatedAt, entry.updatedAt, stamp) || stamp,
+        lastMessageAt: isoTimestampMax(prev.lastMessageAt, entry.lastMessageAt),
+        lastUserMessageAt: isoTimestampMax(prev.lastUserMessageAt, entry.lastUserMessageAt),
+        lastAssistantMessageAt: isoTimestampMax(prev.lastAssistantMessageAt, entry.lastAssistantMessageAt),
+      }
+    } else {
+      existing.push({
+        sessionId: sid,
+        title: String(entry.title ?? '小助理').trim().slice(0, 80) || '小助理',
+        cwd: entry.cwd ?? null,
+        dedicated: entry.dedicated !== false,
+        createdAt: entry.createdAt || stamp,
+        updatedAt: entry.updatedAt || stamp,
+        lastMessageAt: entry.lastMessageAt ?? null,
+        lastUserMessageAt: entry.lastUserMessageAt ?? null,
+        lastAssistantMessageAt: entry.lastAssistantMessageAt ?? null,
+      })
+    }
+    return store.saveAssistantSessions ? store.saveAssistantSessions(existing) : existing
+  }
+
+  function pickMostRecentAssistantSessionId(items, activeSessionId = null) {
+    if (!Array.isArray(items) || items.length === 0) return null
+    const withMessage = items
+      .filter((item) => item.lastMessageAt && Number.isFinite(Date.parse(item.lastMessageAt)))
+      .sort((a, b) => {
+        const diff = Date.parse(b.lastMessageAt) - Date.parse(a.lastMessageAt)
+        if (diff !== 0) return diff
+        if (a.active !== b.active) return a.active ? -1 : 1
+        return (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0)
+      })
+    if (withMessage.length > 0) return withMessage[0].sessionId
+    const nonBlank = items
+      .filter((item) => !item.blank)
+      .sort((a, b) => {
+        const diff = (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0)
+        if (diff !== 0) return diff
+        return a.active === b.active ? 0 : (a.active ? -1 : 1)
+      })
+    if (nonBlank.length > 0) return nonBlank[0].sessionId
+    if (activeSessionId && items.some((item) => item.sessionId === activeSessionId)) return activeSessionId
+    return items[0].sessionId
+  }
+
+  function assistantSessionsSnapshot() {
+    const currentBind = store.binding()
+    const archivedIds = archivedSessionIdSet()
+    const stored = store.listAssistantSessions?.() ?? []
+    const items = stored
+      .filter((item) => item?.sessionId && !archivedIds.has(String(item.sessionId)) && !isAnalysisSession(item.sessionId) && !isRoutineSession(item.sessionId))
+      .map((item) => {
+        const rt = assistantRuntime.get(item.sessionId) ?? null
+        const st = recentStates.get(item.sessionId) ?? null
+        const stateStatus = st?.running || st?.busy || st?.status === 'running' || st?.status === 'working'
+          ? 'working'
+          : st?.status === 'waiting'
+            ? 'waiting'
+            : 'idle'
+        const status = rt?.status ?? stateStatus
+        const busy = rt ? Boolean(rt.busy) : ['thinking', 'working', 'waiting'].includes(status)
+        const lastUserMessageAt = isoTimestampMax(item.lastUserMessageAt, rt?.lastUserMessageAt)
+        const lastAssistantMessageAt = isoTimestampMax(item.lastAssistantMessageAt, rt?.lastAssistantMessageAt)
+        const lastMessageAt = isoTimestampMax(item.lastMessageAt, rt?.lastMessageAt, lastUserMessageAt, lastAssistantMessageAt)
+        const blank = rt?.blank !== undefined && rt?.blank !== null
+          ? Boolean(rt.blank)
+          : !lastMessageAt
+        const title = String(rt?.title || item.title || '小助理').trim().slice(0, 80) || '小助理'
+        return {
+          sessionId: item.sessionId,
+          title,
+          cwd: item.cwd ?? null,
+          dedicated: item.dedicated !== false,
+          createdAt: item.createdAt,
+          updatedAt: isoTimestampMax(item.updatedAt, rt?.updatedAt, lastMessageAt) || item.updatedAt,
+          lastMessageAt,
+          lastUserMessageAt,
+          lastAssistantMessageAt,
+          status,
+          busy,
+          blank,
+          active: Boolean(currentBind?.sessionId && currentBind.sessionId === item.sessionId),
+          recent: false,
+        }
+      })
+    const activeSessionId = currentBind?.sessionId && items.some((item) => item.sessionId === currentBind.sessionId)
+      ? currentBind.sessionId
+      : (items[0]?.sessionId ?? null)
+    const recentSessionId = pickMostRecentAssistantSessionId(items, activeSessionId)
+    for (const item of items) {
+      item.recent = Boolean(recentSessionId && item.sessionId === recentSessionId)
+    }
+    return {
+      activeSessionId,
+      recentSessionId,
+      binding: currentBind,
+      sessions: items,
+    }
+  }
+
+  function emitAssistantSessionsChanged({ force = false } = {}) {
+    if (typeof onAssistantSessionsChanged !== 'function') return
+    try {
+      const snap = assistantSessionsSnapshot()
+      const payload = {
+        activeSessionId: snap.activeSessionId,
+        recentSessionId: snap.recentSessionId,
+        sessions: snap.sessions.map((item) => ({
+          sessionId: item.sessionId,
+          title: item.title,
+          status: item.status,
+          busy: item.busy,
+          blank: item.blank,
+          active: item.active,
+          recent: item.recent,
+          lastMessageAt: item.lastMessageAt,
+        })),
+      }
+      const signature = JSON.stringify(payload)
+      if (!force && signature === lastAssistantSessionsSignature) return
+      lastAssistantSessionsSignature = signature
+      onAssistantSessionsChanged(payload)
+    } catch (err) {
+      logger?.debug?.(`dsh-assistant: 同步小助理会话列表到宠物跳过: ${err?.message ?? err}`)
+    }
+  }
+
+  function recordAssistantSessionEvent(session, event) {
+    if (!session || !event || typeof event.type !== 'string') return
+    if (isSubagent(session)) return
+    const sid = resolveEventSessionId(session)
+    if (!sid || !isAssistantSession(sid)) return
+
+    const prev = assistantRuntime.get(sid) ?? {
+      status: 'idle',
+      busy: false,
+      blank: null,
+      lastMessageAt: null,
+      lastUserMessageAt: null,
+      lastAssistantMessageAt: null,
+      title: null,
+      updatedAt: null,
+    }
+    const next = { ...prev }
+    const evTime = Number(event.time)
+    const evIso = Number.isFinite(evTime) && evTime > 0 ? new Date(evTime).toISOString() : iso()
+    let messageTouched = false
+
+    switch (event.type) {
+      case 'turn/start':
+        next.status = 'thinking'
+        next.busy = true
+        next.blank = false
+        next.updatedAt = evIso
+        break
+      case 'step/start':
+      case 'assistant/chunk':
+        next.status = prev.status === 'working' ? 'working' : 'thinking'
+        next.busy = true
+        break
+      case 'tool/call': {
+        const toolName = String(event.data?.name ?? event.data?.message?.name ?? event.data?.toolName ?? '')
+        next.status = asksUser(toolName) ? 'waiting' : 'working'
+        next.busy = true
+        next.updatedAt = evIso
+        break
+      }
+      case 'tool/result':
+        next.status = 'thinking'
+        next.busy = true
+        break
+      case 'approval/asked':
+        next.status = 'waiting'
+        next.busy = true
+        next.updatedAt = evIso
+        break
+      case 'approval/decided':
+        next.status = 'thinking'
+        next.busy = true
+        next.updatedAt = evIso
+        break
+      case 'user/message': {
+        const extracted = extractVisibleEventText(event)
+        if (!extracted.skipped && extracted.text.trim()) {
+          next.blank = false
+          next.lastUserMessageAt = isoTimestampMax(prev.lastUserMessageAt, evIso)
+          next.lastMessageAt = isoTimestampMax(prev.lastMessageAt, evIso)
+          next.updatedAt = evIso
+          messageTouched = true
+        }
+        break
+      }
+      case 'assistant/message': {
+        const extracted = extractVisibleEventText(event)
+        if (extracted.text.trim()) {
+          next.blank = false
+          next.lastAssistantMessageAt = isoTimestampMax(prev.lastAssistantMessageAt, evIso)
+          next.lastMessageAt = isoTimestampMax(prev.lastMessageAt, evIso)
+          next.updatedAt = evIso
+          messageTouched = true
+        }
+        break
+      }
+      case 'turn/end': {
+        const reasonKind = String(event.data?.reason?.kind ?? 'completed')
+        if (reasonKind === 'blocked') {
+          next.status = 'waiting'
+          next.busy = true
+        } else if (reasonKind === 'failed' || reasonKind === 'max-tokens') {
+          next.status = 'error'
+          next.busy = false
+        } else {
+          next.status = 'idle'
+          next.busy = false
+        }
+        next.updatedAt = evIso
+        break
+      }
+      default:
+        return
+    }
+
+    const sessionTitle = typeof session?.title === 'string' && session.title.trim()
+      ? session.title.trim()
+      : (typeof session?.header?.title === 'string' && session.header.title.trim() ? session.header.title.trim() : null)
+    if (sessionTitle) next.title = sessionTitle
+
+    assistantRuntime.set(sid, next)
+
+    if (messageTouched) {
+      upsertStoredAssistantSession({
+        sessionId: sid,
+        ...(next.title ? { title: next.title } : {}),
+        updatedAt: next.updatedAt,
+        lastMessageAt: next.lastMessageAt,
+        lastUserMessageAt: next.lastUserMessageAt,
+        lastAssistantMessageAt: next.lastAssistantMessageAt,
+      })
+    }
+
+    const changed = prev.status !== next.status
+      || prev.busy !== next.busy
+      || prev.blank !== next.blank
+      || prev.lastMessageAt !== next.lastMessageAt
+      || prev.title !== next.title
+    if (changed) {
+      emitAssistantSessionsChanged()
+      notify({ kind: 'assistant_sessions_changed' })
+    }
+  }
+
+  async function hydrateAssistantSessions({ refreshTitles = false, probeMessages = false } = {}) {
+    const currentList = store.listAssistantSessions?.() ?? []
+    if (currentList.length === 0) return assistantSessionsSnapshot()
+    const q = service('sessionQuery')
+    if (!q || typeof q.listSessions !== 'function') return assistantSessionsSnapshot()
+    let allSessions = null
+    try {
+      allSessions = await q.listSessions()
+    } catch (err) {
+      logger?.debug?.(`dsh-assistant: 刷新小助理会话元数据失败: ${err?.message ?? err}`)
+      return assistantSessionsSnapshot()
+    }
+    if (stopped || !Array.isArray(allSessions)) return assistantSessionsSnapshot()
+
+    const byId = new Map()
+    for (const rec of allSessions) {
+      const h = rec?.header ?? rec
+      if (h?.id && h.origin !== 'subagent') byId.set(String(h.id), rec)
+    }
+
+    const archivedIds = archivedSessionIdSet()
+    const nextList = []
+    let dirty = false
+
+    for (const item of currentList) {
+      if (!item?.sessionId) continue
+      if (archivedIds.has(item.sessionId)) {
+        dirty = true
+        continue
+      }
+      const rec = byId.get(item.sessionId)
+      if (!rec) {
+        dirty = true
+        continue
+      }
+      const h = rec.header ?? rec
+      const rt = assistantRuntime.get(item.sessionId) ?? {
+        status: 'idle',
+        busy: false,
+        blank: null,
+        lastMessageAt: null,
+        lastUserMessageAt: null,
+        lastAssistantMessageAt: null,
+        title: null,
+        updatedAt: null,
+      }
+      let title = item.title
+      const directTitle = typeof rec.title === 'string' && rec.title.trim()
+        ? rec.title.trim()
+        : (typeof h.title === 'string' && h.title.trim() ? h.title.trim() : '')
+      if (directTitle) {
+        title = directTitle
+      } else if (refreshTitles && typeof q.readSession === 'function') {
+        const resolved = await readSessionTitleBestEffort(q, item.sessionId)
+        if (resolved) title = resolved
+      }
+      if (title !== item.title) dirty = true
+
+      let lastMessageAt = item.lastMessageAt
+      let lastUserMessageAt = item.lastUserMessageAt
+      let lastAssistantMessageAt = item.lastAssistantMessageAt
+      let blank = typeof rec.blank === 'boolean' ? rec.blank : (typeof h.blank === 'boolean' ? h.blank : rt.blank)
+
+      if (probeMessages && !lastMessageAt && typeof q.readSession === 'function') {
+        try {
+          const snap = await q.readSession(item.sessionId)
+          const events = Array.isArray(snap?.events) ? snap.events : []
+          for (const ev of events) {
+            if (ev?.type !== 'user/message' && ev?.type !== 'assistant/message') continue
+            const extracted = extractVisibleEventText(ev)
+            if (extracted.skipped || !extracted.text.trim()) continue
+            const ts = Number(ev?.time)
+            const evIso = Number.isFinite(ts) && ts > 0 ? new Date(ts).toISOString() : null
+            if (evIso) {
+              if (ev.type === 'user/message') lastUserMessageAt = isoTimestampMax(lastUserMessageAt, evIso)
+              if (ev.type === 'assistant/message') lastAssistantMessageAt = isoTimestampMax(lastAssistantMessageAt, evIso)
+              lastMessageAt = isoTimestampMax(lastMessageAt, evIso)
+            }
+            blank = false
+          }
+          if (lastMessageAt !== item.lastMessageAt) dirty = true
+        } catch (err) {
+          logger?.debug?.(`dsh-assistant: 探测小助理会话(${item.sessionId})最近消息跳过: ${err?.message ?? err}`)
+        }
+      }
+
+      const updatedAt = isoTimestampMax(
+        item.updatedAt,
+        Number.isFinite(Number(h.updatedAt)) && Number(h.updatedAt) > 0 ? Number(h.updatedAt) : null,
+        lastMessageAt,
+      ) || item.updatedAt
+      assistantRuntime.set(item.sessionId, {
+        ...rt,
+        title,
+        blank: blank !== null && blank !== undefined ? blank : !lastMessageAt,
+        lastMessageAt: isoTimestampMax(rt.lastMessageAt, lastMessageAt),
+        lastUserMessageAt: isoTimestampMax(rt.lastUserMessageAt, lastUserMessageAt),
+        lastAssistantMessageAt: isoTimestampMax(rt.lastAssistantMessageAt, lastAssistantMessageAt),
+        updatedAt,
+      })
+      nextList.push({
+        ...item,
+        title,
+        cwd: h.cwd || item.cwd || null,
+        updatedAt,
+        lastMessageAt,
+        lastUserMessageAt,
+        lastAssistantMessageAt,
+      })
+    }
+
+    if (stopped) return assistantSessionsSnapshot()
+    if (dirty && store.saveAssistantSessions) {
+      store.saveAssistantSessions(nextList)
+    }
+    const currentBind = store.binding()
+    const matchedActive = currentBind?.sessionId ? nextList.find((item) => item.sessionId === currentBind.sessionId) : null
+    if (matchedActive && matchedActive.title !== currentBind.title) {
+      store.setBinding(
+        {
+          sessionId: currentBind.sessionId,
+          title: matchedActive.title,
+          cwd: currentBind.cwd ?? matchedActive.cwd ?? null,
+          dedicated: currentBind.dedicated !== false,
+        },
+        currentBind.revision,
+      )
+    }
+    emitAssistantSessionsChanged()
+    return assistantSessionsSnapshot()
+  }
+
+  async function listAssistantSessions({ refresh = false } = {}) {
+    if (refresh) {
+      await hydrateAssistantSessions({ refreshTitles: true, probeMessages: false })
+    }
+    return assistantSessionsSnapshot()
+  }
+
   /**
-   * 持久维护唯一一个专属「小助理」对话（永不重复新建；仅在外部被删/不存在或归档失联时自动自愈绑定）。
+   * 持久维护专属「小助理」对话列表（支持多对话并行沟通；默认至少保持 1 个活跃专属会话，仅在外部被删/不存在或归档失联时自动自愈）。
    * 若原绑定会话因回退（rewind）/分叉而被归档，优先无缝接管专属目录中最新的活跃分叉替代会话；
    * 若仅被误归档且无替代会话，自动取消归档以完整保留上下文；只有在彻底无法恢复时才新建会话。
-   * 该会话位于固定隐藏目录，加载小助理专属 AGENTS.md，且在采集门控中永久排除，未确认的对话内容绝不回流到 L2。
+   * 所有专属会话均位于固定隐藏目录，加载小助理专属 AGENTS.md，且在采集门控中永久排除，未确认的对话内容绝不回流到 L2。
    */
   async function ensureDedicatedSession({ forceRecreate = false } = {}) {
     if (ensuringDedicatedSession) return ensuringDedicatedSession
     ensuringDedicatedSession = (async () => {
+      if (resolveAssistantWorkspace()) probeAssistantWorkspaceHealth()
       await syncAssistantInstructions()
       const existing = store.binding()
       const q = service('sessionQuery')
       const ctrl = service('sessionController')
       if (!ctrl || typeof ctrl.create !== 'function') {
-        return { binding: existing, created: false, repaired: false, unavailable: true }
+        const snap = assistantSessionsSnapshot()
+        return { binding: existing, ...snap, created: false, repaired: false, unavailable: true }
       }
       const targetCwd = resolveAssistantWorkspace()
       const pathOpts = { resolveReal: false, logger }
@@ -1808,6 +2347,26 @@ export function createWorkbenchCore({
       let allSessions = null
       let existingRecord = null
       let alive = false
+
+      const pruneTrackedSessions = (sessionsList, extraRemoveIds = []) => {
+        const removeSet = new Set(extraRemoveIds.map((id) => String(id)))
+        const liveIds = Array.isArray(sessionsList)
+          ? new Set(sessionsList.map((r) => String((r.header ?? r).id ?? '')).filter(Boolean))
+          : null
+        const kept = (store.listAssistantSessions?.() ?? []).filter((item) => {
+          if (!item?.sessionId || removeSet.has(item.sessionId)) return false
+          if (archivedIds.has(item.sessionId)) return false
+          if (liveIds && !liveIds.has(item.sessionId)) return false
+          if (normTargetCwd) {
+            const normCwd = item.cwd ? normalizePathForCompare(item.cwd, pathOpts) : ''
+            if (!normCwd || !isPathInside(normCwd, normTargetCwd, pathOpts)) return false
+          }
+          return true
+        })
+        store.saveAssistantSessions?.(kept)
+        return kept
+      }
+
       if (existing?.sessionId && !forceRecreate && inAssistantDir) {
         if (q && typeof q.listSessions === 'function') {
           try {
@@ -1823,14 +2382,24 @@ export function createWorkbenchCore({
         }
         const archived = archivedIds.has(String(existing.sessionId))
         if (alive && !archived) {
+          let nextBinding = existing
           if (targetCwd && (!existing.cwd || existing.dedicated !== true)) {
             const saved = store.setBinding(
               { sessionId: existing.sessionId, title: existing.title || '小助理', cwd: existing.cwd || targetCwd, dedicated: true },
               existing.revision ?? 0,
             )
-            return { binding: saved?.binding ?? store.binding(), created: false, repaired: false, unavailable: false }
+            nextBinding = saved?.binding ?? store.binding()
           }
-          return { binding: existing, created: false, repaired: false, unavailable: false }
+          pruneTrackedSessions(allSessions)
+          upsertStoredAssistantSession({
+            sessionId: nextBinding.sessionId,
+            title: nextBinding.title || '小助理',
+            cwd: nextBinding.cwd || targetCwd || null,
+            dedicated: true,
+          })
+          emitAssistantSessionsChanged()
+          const snap = assistantSessionsSnapshot()
+          return { ...snap, binding: nextBinding, created: false, repaired: false, unavailable: false }
         }
 
         // 原专属会话已归档（例如执行了 rewind 回退）或被外部移除：先尝试接管专属目录中的活跃分叉替代会话
@@ -1851,11 +2420,21 @@ export function createWorkbenchCore({
               latestRev,
             )
             const nextBinding = saved?.binding ?? store.binding()
+            pruneTrackedSessions(allSessions, [existing.sessionId])
+            upsertStoredAssistantSession({
+              sessionId: nextBinding.sessionId,
+              title: nextBinding.title || '小助理',
+              cwd: nextBinding.cwd || targetCwd || null,
+              dedicated: true,
+            }, { removeIds: [existing.sessionId] })
+            assistantRuntime.delete(existing.sessionId)
+            emitAssistantSessionsChanged({ force: true })
             notify()
             logger?.info?.(
               `dsh-assistant: 检测到原专属小助理会话 ${existing.sessionId} ${archived ? '已归档' : '已不存在'}，已自动接管回退/分叉后的活跃会话 ${successor.sessionId}`,
             )
-            return { binding: nextBinding, created: false, repaired: true, adopted: true, unavailable: false }
+            const snap = assistantSessionsSnapshot()
+            return { ...snap, binding: nextBinding, created: false, repaired: true, adopted: true, unavailable: false }
           }
         }
 
@@ -1878,33 +2457,356 @@ export function createWorkbenchCore({
                 )
                 nextBinding = saved?.binding ?? store.binding()
               }
+              upsertStoredAssistantSession({
+                sessionId: nextBinding.sessionId,
+                title: nextBinding.title || '小助理',
+                cwd: nextBinding.cwd || targetCwd || null,
+                dedicated: true,
+              })
+              emitAssistantSessionsChanged({ force: true })
               notify()
               logger?.info?.(`dsh-assistant: 检测到专属小助理会话 ${existing.sessionId} 被归档且无替代会话，已自动取消归档恢复使用`)
-              return { binding: nextBinding, created: false, repaired: true, unarchived: true, unavailable: false }
+              const snap = assistantSessionsSnapshot()
+              return { ...snap, binding: nextBinding, created: false, repaired: true, unarchived: true, unavailable: false }
             }
           }
         }
+
+        // 原活跃专属会话已彻底不可用：若列表里仍有其他存活的专属对话，平滑切换过去
+        const surviving = pruneTrackedSessions(allSessions, [existing.sessionId])
+        assistantRuntime.delete(existing.sessionId)
+        if (surviving.length > 0) {
+          const fallback = surviving[0]
+          const latestRev = store.binding()?.revision ?? existing.revision ?? 0
+          const saved = store.setBinding(
+            { sessionId: fallback.sessionId, title: fallback.title || '小助理', cwd: fallback.cwd || targetCwd || null, dedicated: true },
+            latestRev,
+          )
+          const nextBinding = saved?.binding ?? store.binding()
+          emitAssistantSessionsChanged({ force: true })
+          notify()
+          logger?.info?.(`dsh-assistant: 原活跃小助理会话 ${existing.sessionId} 已失效，自动切换至存活会话 ${fallback.sessionId}`)
+          const snap = assistantSessionsSnapshot()
+          return { ...snap, binding: nextBinding, created: false, repaired: true, switched: true, unavailable: false }
+        }
       }
+
       if (targetCwd) {
         try { await mkdir(targetCwd, { recursive: true }) } catch (err) { logger?.warn?.(`dsh-assistant: 创建隐藏目录失败: ${err?.message ?? err}`) }
       }
       const created = await ctrl.create(targetCwd ? { cwd: targetCwd } : {})
       if (!created?.sessionId) throw workbenchError('SESSION_CREATE_FAILED', '自动创建专属「小助理」会话失败', 502)
-      const title = '小助理'
+      const survivingForTitle = pruneTrackedSessions(allSessions, existing?.sessionId && !inAssistantDir ? [existing.sessionId] : [])
+      const title = nextAssistantSessionTitle(survivingForTitle)
       try { await ctrl.rename?.({ sessionId: created.sessionId, title }) } catch (err) { logger?.debug?.(`dsh-assistant: 重命名专属会话失败: ${err?.message ?? err}`) }
-      const latestRev = store.binding()?.revision ?? existing?.revision ?? 0
+      const latestRev = store.bindingRevision?.() ?? store.binding()?.revision ?? existing?.revision ?? 0
       const saved = store.setBinding(
         { sessionId: created.sessionId, title, cwd: targetCwd || null, dedicated: true },
         latestRev,
       )
       const nextBinding = saved?.binding ?? store.binding()
+      upsertStoredAssistantSession({
+        sessionId: created.sessionId,
+        title,
+        cwd: targetCwd || null,
+        dedicated: true,
+      }, { removeIds: existing?.sessionId && !inAssistantDir ? [existing.sessionId] : [] })
+      assistantRuntime.set(created.sessionId, {
+        status: 'idle',
+        busy: false,
+        blank: true,
+        lastMessageAt: null,
+        lastUserMessageAt: null,
+        lastAssistantMessageAt: null,
+        title,
+        updatedAt: iso(),
+      })
+      emitAssistantSessionsChanged({ force: true })
       notify()
       logger?.info?.(`dsh-assistant: ${existing?.sessionId ? '已自愈重建' : '已自动创建'}专属小助理会话 ${created.sessionId}`)
-      return { binding: nextBinding, created: true, repaired: Boolean(existing?.sessionId), unavailable: false }
+      const snap = assistantSessionsSnapshot()
+      return { ...snap, binding: nextBinding, created: true, repaired: Boolean(existing?.sessionId), unavailable: false }
     })().finally(() => {
       ensuringDedicatedSession = null
     })
     return ensuringDedicatedSession
+  }
+
+  /**
+   * 新建一个并行专属「小助理」对话（解决单会话忙碌时无法同时沟通的问题）。
+   */
+  async function createAssistantSession(input = {}) {
+    if (input && typeof input !== 'object') throw workbenchError('INVALID_ARGUMENT', '参数必须是对象')
+    if (resolveAssistantWorkspace()) probeAssistantWorkspaceHealth()
+    await syncAssistantInstructions()
+    const ctrl = controller()
+    if (typeof ctrl.create !== 'function') {
+      throw workbenchError('SESSION_UNAVAILABLE', '当前宿主不支持创建会话', 503)
+    }
+    const targetCwd = resolveAssistantWorkspace()
+    if (targetCwd) {
+      try { await mkdir(targetCwd, { recursive: true }) } catch (err) { logger?.warn?.(`dsh-assistant: 创建隐藏目录失败: ${err?.message ?? err}`) }
+    }
+    const existingList = store.listAssistantSessions?.() ?? []
+    const customTitle = typeof input?.title === 'string' && input.title.trim() ? input.title.trim().slice(0, 80) : ''
+    const title = customTitle || nextAssistantSessionTitle(existingList)
+    const created = await ctrl.create(targetCwd ? { cwd: targetCwd } : {})
+    if (!created?.sessionId) throw workbenchError('SESSION_CREATE_FAILED', '新建小助理对话失败', 502)
+    try { await ctrl.rename?.({ sessionId: created.sessionId, title }) } catch (err) { logger?.debug?.(`dsh-assistant: 重命名小助理会话失败: ${err?.message ?? err}`) }
+    const stamp = iso()
+    upsertStoredAssistantSession({
+      sessionId: created.sessionId,
+      title,
+      cwd: targetCwd || null,
+      dedicated: true,
+      createdAt: stamp,
+      updatedAt: stamp,
+      lastMessageAt: null,
+      lastUserMessageAt: null,
+      lastAssistantMessageAt: null,
+    })
+    assistantRuntime.set(created.sessionId, {
+      status: 'idle',
+      busy: false,
+      blank: true,
+      lastMessageAt: null,
+      lastUserMessageAt: null,
+      lastAssistantMessageAt: null,
+      title,
+      updatedAt: stamp,
+    })
+    const shouldSelect = input?.select !== false
+    let nextBinding = store.binding()
+    if (shouldSelect || !nextBinding?.sessionId) {
+      const latestRev = store.bindingRevision?.() ?? nextBinding?.revision ?? 0
+      const saved = store.setBinding(
+        { sessionId: created.sessionId, title, cwd: targetCwd || null, dedicated: true },
+        latestRev,
+      )
+      nextBinding = saved?.binding ?? store.binding()
+    }
+    emitAssistantSessionsChanged({ force: true })
+    notify({ kind: 'assistant_sessions_changed' })
+    const snap = assistantSessionsSnapshot()
+    const session = snap.sessions.find((item) => item.sessionId === created.sessionId) ?? null
+    logger?.info?.(`dsh-assistant: 已新建并行小助理对话 ${created.sessionId}（${title}）`)
+    return { ...snap, binding: nextBinding, session }
+  }
+
+  /**
+   * 切换当前工作台右侧栏活跃的「小助理」对话。
+   */
+  async function selectAssistantSession(sessionIdInput) {
+    const sid = string(sessionIdInput, '会话 ID', 160)
+    if (isAnalysisSession(sid) || isRoutineSession(sid)) {
+      throw workbenchError('SESSION_SCOPE', '后台分析或助理代办隔离会话不可切换为日常小助理对话', 400)
+    }
+    if (isSessionArchived(sid)) {
+      throw workbenchError('SESSION_ARCHIVED', '该小助理会话已归档，无法切换', 409)
+    }
+    const stored = store.listAssistantSessions?.() ?? []
+    let target = stored.find((item) => item.sessionId === sid) ?? null
+    const q = service('sessionQuery')
+    if (q && typeof q.listSessions === 'function') {
+      try {
+        const all = await q.listSessions()
+        const rec = (all ?? []).find((r) => (r.header ?? r).id === sid && (r.header ?? r).origin !== 'subagent') ?? null
+        if (!rec) throw workbenchError('SESSION_NOT_FOUND', '小助理会话不存在或已被移除', 404)
+        const h = rec.header ?? rec
+        if (!target) {
+          const targetCwd = resolveAssistantWorkspace()
+          const pathOpts = { resolveReal: false, logger }
+          const normTargetCwd = targetCwd ? normalizePathForCompare(targetCwd, pathOpts) : ''
+          const normCwd = h.cwd ? normalizePathForCompare(h.cwd, pathOpts) : ''
+          if (normTargetCwd && (!normCwd || !isPathInside(normCwd, normTargetCwd, pathOpts))) {
+            throw workbenchError('SESSION_NOT_FOUND', '该会话不属于小助理专属对话', 404)
+          }
+          const resolvedTitle = (typeof rec.title === 'string' && rec.title.trim())
+            || (typeof h.title === 'string' && h.title.trim())
+            || (await readSessionTitleBestEffort(q, sid))
+            || nextAssistantSessionTitle(stored)
+          target = { sessionId: sid, title: resolvedTitle, cwd: h.cwd || targetCwd || null, dedicated: true }
+          upsertStoredAssistantSession(target)
+        }
+      } catch (err) {
+        if (err?.code) throw err
+        logger?.debug?.(`dsh-assistant: 校验小助理切换目标跳过: ${err?.message ?? err}`)
+      }
+    }
+    if (!target) throw workbenchError('SESSION_NOT_FOUND', '未找到对应的小助理会话', 404)
+    const latestRev = store.bindingRevision?.() ?? store.binding()?.revision ?? 0
+    const saved = store.setBinding(
+      { sessionId: target.sessionId, title: target.title || '小助理', cwd: target.cwd || resolveAssistantWorkspace() || null, dedicated: true },
+      latestRev,
+    )
+    const nextBinding = saved?.binding ?? store.binding()
+    emitAssistantSessionsChanged({ force: true })
+    notify({ kind: 'assistant_sessions_changed' })
+    const snap = assistantSessionsSnapshot()
+    return { ...snap, binding: nextBinding }
+  }
+
+  /**
+   * 重命名某个「小助理」对话。
+   */
+  async function renameAssistantSession(sessionIdInput, titleInput) {
+    const sid = string(sessionIdInput, '会话 ID', 160)
+    const title = string(titleInput, '会话标题', 80)
+    const stored = store.listAssistantSessions?.() ?? []
+    const target = stored.find((item) => item.sessionId === sid)
+    if (!target) throw workbenchError('SESSION_NOT_FOUND', '未找到对应的小助理会话', 404)
+    try {
+      await service('sessionController')?.rename?.({ sessionId: sid, title })
+    } catch (err) {
+      logger?.debug?.(`dsh-assistant: 同步宿主重命名小助理会话(${sid})跳过: ${err?.message ?? err}`)
+    }
+    upsertStoredAssistantSession({ sessionId: sid, title, updatedAt: iso() })
+    const rt = assistantRuntime.get(sid)
+    if (rt) assistantRuntime.set(sid, { ...rt, title, updatedAt: iso() })
+    const currentBind = store.binding()
+    if (currentBind?.sessionId === sid) {
+      store.setBinding(
+        { sessionId: currentBind.sessionId, title, cwd: currentBind.cwd ?? target.cwd ?? null, dedicated: currentBind.dedicated !== false },
+        currentBind.revision,
+      )
+    }
+    emitAssistantSessionsChanged({ force: true })
+    notify({ kind: 'assistant_sessions_changed' })
+    const snap = assistantSessionsSnapshot()
+    return { ...snap, session: snap.sessions.find((item) => item.sessionId === sid) ?? null }
+  }
+
+  /**
+   * 将某个小助理对话移出小助理对话列表（可选同时归档）。若删掉的是最后一个，会自动补建新会话。
+   */
+  async function removeAssistantSession(sessionIdInput, { archive = false } = {}) {
+    const sid = string(sessionIdInput, '会话 ID', 160)
+    const stored = store.listAssistantSessions?.() ?? []
+    const remaining = stored.filter((item) => item.sessionId !== sid)
+    if (remaining.length === stored.length) {
+      throw workbenchError('SESSION_NOT_FOUND', '未找到对应的小助理会话', 404)
+    }
+    store.saveAssistantSessions?.(remaining)
+    assistantRuntime.delete(sid)
+    if (archive) {
+      try {
+        await getWorkspaceRegistry()?.archiveSession?.(sid)
+      } catch (err) {
+        logger?.debug?.(`dsh-assistant: 归档已移除小助理会话(${sid})跳过: ${err?.message ?? err}`)
+      }
+    }
+    const currentBind = store.binding()
+    if (currentBind?.sessionId === sid) {
+      if (remaining.length > 0) {
+        const nextActive = remaining[0]
+        store.setBinding(
+          { sessionId: nextActive.sessionId, title: nextActive.title || '小助理', cwd: nextActive.cwd || resolveAssistantWorkspace() || null, dedicated: true },
+          currentBind.revision,
+        )
+      } else {
+        store.setBinding(null, currentBind.revision)
+        await ensureDedicatedSession()
+      }
+    }
+    emitAssistantSessionsChanged({ force: true })
+    notify({ kind: 'assistant_sessions_changed' })
+    const snap = assistantSessionsSnapshot()
+    return { removedSessionId: sid, ...snap }
+  }
+
+  /**
+   * 触发小助理 AI 自动回复（默认发送无引导的「你怎么看」，让小助理依据当前最新上下文自主回应）。
+   * 未指定 sessionId 时自动定位最近发送消息的小助理对话（供宠物双击触发）。
+   */
+  async function quickReplyAssistantSession({ sessionId = null, message = DEFAULT_QUICK_REPLY_PROMPT, source = 'pet' } = {}) {
+    const ctrl = controller()
+    if (typeof ctrl.prompt !== 'function') {
+      throw workbenchError('SESSION_UNAVAILABLE', '主会话发送服务尚未就绪', 503)
+    }
+    const promptText = typeof message === 'string' && message.trim()
+      ? message.trim().slice(0, 4000)
+      : DEFAULT_QUICK_REPLY_PROMPT
+
+    let snap = assistantSessionsSnapshot()
+    if (snap.sessions.length === 0) {
+      await ensureDedicatedSession()
+      snap = assistantSessionsSnapshot()
+    }
+    if (!sessionId && !snap.sessions.some((item) => item.lastMessageAt)) {
+      snap = await hydrateAssistantSessions({ refreshTitles: false, probeMessages: true })
+    }
+
+    const explicitId = typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : null
+    const targetId = explicitId || snap.recentSessionId || snap.activeSessionId
+    const target = snap.sessions.find((item) => item.sessionId === targetId) ?? null
+    if (!target) {
+      throw workbenchError('SESSION_NOT_FOUND', '未找到可回复的小助理会话', 404)
+    }
+    if (isSessionArchived(target.sessionId)) {
+      throw workbenchError('SESSION_ARCHIVED', '目标小助理会话已归档，无法触发自动回复', 409)
+    }
+
+    const nowMs = now()
+    if (source === 'pet-double-click') {
+      const lastAt = recentQuickReplies.get(target.sessionId) ?? 0
+      if (nowMs - lastAt < QUICK_REPLY_DEDUPE_MS) {
+        return {
+          ok: true,
+          deduped: true,
+          sessionId: target.sessionId,
+          title: target.title,
+          message: promptText,
+          accepted: false,
+          queued: target.busy,
+        }
+      }
+      recentQuickReplies.set(target.sessionId, nowMs)
+    }
+
+    const wasBusy = Boolean(target.busy)
+    const requestId = `pet-quick-reply-${randomUUID().slice(0, 12)}`
+    const res = await ctrl.prompt({
+      sessionId: target.sessionId,
+      requestId,
+      mode: 'queue',
+      content: [{ type: 'text', text: promptText }],
+      clientTimeZone: store.settings().timezone,
+    }, new AbortController().signal)
+    if (res && res.accepted === false) {
+      throw workbenchError('PROMPT_REJECTED', '宿主未接受自动回复消息', 502)
+    }
+
+    const stamp = iso()
+    const prevRt = assistantRuntime.get(target.sessionId) ?? {}
+    assistantRuntime.set(target.sessionId, {
+      ...prevRt,
+      status: wasBusy ? target.status : 'thinking',
+      busy: true,
+      blank: false,
+      title: target.title,
+      lastUserMessageAt: stamp,
+      lastMessageAt: stamp,
+      updatedAt: stamp,
+    })
+    upsertStoredAssistantSession({
+      sessionId: target.sessionId,
+      title: target.title,
+      updatedAt: stamp,
+      lastUserMessageAt: stamp,
+      lastMessageAt: stamp,
+    })
+    emitAssistantSessionsChanged({ force: true })
+    notify({ kind: 'assistant_sessions_changed' })
+    logger?.info?.(`dsh-assistant: 已向小助理会话 ${target.sessionId}（${target.title}）触发自动回复「${promptText}」（source=${source}）`)
+    return {
+      ok: true,
+      deduped: false,
+      sessionId: target.sessionId,
+      title: target.title,
+      message: promptText,
+      accepted: res?.accepted !== false,
+      queued: wasBusy,
+    }
   }
 
   // ── 区域引用快照注册表（支持 @wb[refId|type|label] 持久化反查与反向跳转定位） ──
@@ -2552,6 +3454,7 @@ export function createWorkbenchCore({
     const resolvedTitle = await readSessionTitleBestEffort(query(), sessionId)
     if (resolvedTitle) title = resolvedTitle
     const res = store.setBinding({ sessionId, title, cwd: h.cwd }, input.expectedRevision ?? current)
+    emitAssistantSessionsChanged({ force: true })
     notify()
     return res
   }
@@ -2663,6 +3566,14 @@ export function createWorkbenchCore({
     const pendingClaims = store.listClaims({ status: 'unverified' }).slice(0, 25)
     const contestedClaims = store.listClaims({ status: 'contested' }).slice(0, 25)
     const graphSummary = args.includeGraph ? memoryGraph({ domainId: args.domainId ?? null }) : undefined
+    const nmStatus = novaMemoryBridge.status()
+    const nmActive = Boolean(nmStatus.available && !nmStatus.paused && nmStatus.effectiveMode !== 'builtin')
+    let nmL1Hits = null
+    if (nmActive && (args.searchL1 || args.query)) {
+      const svc = novaMemoryBridge.getService()
+      const targetNs = String(args.novaMemoryNamespace || nmStatus.namespace || 'assistant:workbench')
+      nmL1Hits = svc?.searchL1?.(targetNs, String(args.searchL1 ?? args.query), { limit: 12 })?.hits ?? []
+    }
 
     return {
       matters: dossiers.length ? dossiers : store.listMatters({ activeOnly: true }).slice(0, 20),
@@ -2676,7 +3587,37 @@ export function createWorkbenchCore({
       domains: store.listDomains().slice(0, 30),
       attention: store.latestAttentionSnapshot(),
       ...(graphSummary ? { graph: graphSummary } : {}),
+      ...(nmActive ? {
+        novaMemory: {
+          available: true,
+          effectiveMode: nmStatus.effectiveMode,
+          namespace: nmStatus.namespace,
+          ...(nmL1Hits ? { l1Hits: nmL1Hits } : {}),
+        },
+      } : {}),
       coverage: store.listSources().map((s) => ({ id: s.id, kind: s.kind, title: s.title, status: s.status, capturedSeq: s.capturedSeq })),
+    }
+  }
+
+  async function readForAgentWithNovaMemory(args, sessionId) {
+    const base = readForAgent(args, sessionId)
+    const nmStatus = novaMemoryBridge.status()
+    const wantAsync = Boolean(
+      nmStatus.available
+      && !nmStatus.paused
+      && nmStatus.effectiveMode !== 'builtin'
+      && (args?.includeNovaMemory === true || (nmStatus.effectiveMode === 'novamemory_primary' && args?.query)),
+    )
+    if (!wantAsync || !args?.query) return base
+    const nmQuery = await novaMemoryBridge.query({
+      query: String(args.query),
+      namespace: args.novaMemoryNamespace || null,
+      includeWorkspaces: args.includeWorkspaces,
+      drainBeforeQuery: args.drainBeforeQuery !== false,
+    })
+    return {
+      ...base,
+      novaMemory: nmQuery,
     }
   }
 
@@ -2775,10 +3716,15 @@ export function createWorkbenchCore({
       telemetry,
       capture,
       orchestrator,
+      scheduleProvider,
+      enableSystemSchedule: enableSystemSchedule !== undefined ? Boolean(enableSystemSchedule) : Boolean(store.filePath && store.filePath !== ':memory:'),
+      feishuProvider,
+      enableFeishuSource: enableFeishuSource !== undefined ? Boolean(enableFeishuSource) : Boolean(store.filePath && store.filePath !== ':memory:'),
       resolveAssistantWorkspace,
       resolveAnalysisWorkspace,
       resolveRoutineWorkspace,
       onPetNotice,
+      onPetNoticeClear,
       onChanged: () => notify(),
       logger,
       now,
@@ -2803,7 +3749,8 @@ export function createWorkbenchCore({
     ? null
     : (sandboxOverride ?? createSandboxEngine({
       store,
-      assistantWorkspaceDir: resolveAssistantWorkspace(),
+      assistantWorkspaceDir: resolveDefaultAssistantWorkspace(),
+      resolveAssistantWorkspace,
       topologyPath,
       onChanged: (ev) => notify(ev),
       logger,
@@ -2831,6 +3778,7 @@ export function createWorkbenchCore({
 
   function snapshot() {
     const ws = workspace()
+    const assistantSnap = assistantSessionsSnapshot()
     return {
       workspaceVersion: 2,
       architecture: ws.architecture,
@@ -2839,6 +3787,9 @@ export function createWorkbenchCore({
       audioRevision,
       settings: store.settings(),
       binding: store.binding(),
+      assistantSessions: assistantSnap.sessions,
+      activeAssistantSessionId: assistantSnap.activeSessionId,
+      recentAssistantSessionId: assistantSnap.recentSessionId,
       references: store.references(),
       freshness: ws.freshness,
       coverage: ws.coverage,
@@ -2859,6 +3810,7 @@ export function createWorkbenchCore({
       tickets: orchestrator?.snapshotSummary?.() ?? null,
       dailyTodo: dailyTodo?.snapshotSummary?.() ?? null,
       infra: sandbox ? sandbox.getOverview({ syncStatus: cloudSync?.cachedStatus?.() ?? null }) : null,
+      novaMemory: novaMemoryBridge.status(),
       capabilities: {
         storage: 'sqlite-v10',
         sessions: Boolean(service('sessionController')),
@@ -2871,11 +3823,14 @@ export function createWorkbenchCore({
         dailyTodo: Boolean(dailyTodo),
         infra: Boolean(sandbox),
         cloudSync: Boolean(cloudSync),
+        novaMemory: Boolean(novaMemoryBridge.effectiveMode() !== 'builtin'),
         assistantWorkspacePath: resolveAssistantWorkspace(),
+        defaultAssistantWorkspacePath: resolveDefaultAssistantWorkspace(),
+        assistantWorkspaceCustom: isCustomAssistantWorkspace(),
         analysisWorkspacePath: resolveAnalysisWorkspace(),
         routineWorkspacePath: resolveRoutineWorkspace(),
         analysisSession: telemetry?.analysisSessionStatus?.() ?? null,
-        assistantWorkspaceHealth: assistantDirHealth ?? { ok: true, dir: resolveAssistantWorkspace(), writable: true, hiddenApplied: true, error: null },
+        assistantWorkspaceHealth: currentAssistantWorkspaceHealth(),
       },
       connectionStatus: {
         capture: capture?.status?.() ?? { started: false },
@@ -2936,6 +3891,7 @@ export function createWorkbenchCore({
 
   function start() {
     stopped = false
+    syncNovaMemoryExcludedSessions()
     void syncAssistantInstructions()
     maybeAutoRecoverBridgeShortCircuit()
     for (const r of store.listRequests()) if (r.status === 'prepared') queueMicrotask(() => { void dispatch(r.id) })
@@ -2945,36 +3901,98 @@ export function createWorkbenchCore({
     }
     const eventBus = resolveEventBus(ctx)
     if (typeof eventBus?.on === 'function') {
+      const disposeSessionEvent = eventBus.on('session/event', (session, event) => {
+        if (stopped) return
+        try {
+          recordAssistantSessionEvent(session, event)
+        } catch (err) {
+          logger?.debug?.(`dsh-assistant: 记录小助理会话运行态跳过: ${err?.message ?? err}`)
+        }
+      }, { global: true })
+      if (typeof disposeSessionEvent === 'function') disposers.push(disposeSessionEvent)
+
+      const disposeSessionDisposed = eventBus.on('session/disposed', (session) => {
+        if (stopped) return
+        const sid = resolveEventSessionId(session)
+        if (!sid || !assistantRuntime.has(sid)) return
+        const prev = assistantRuntime.get(sid)
+        if (prev?.busy) {
+          assistantRuntime.set(sid, { ...prev, status: 'idle', busy: false })
+          emitAssistantSessionsChanged()
+        }
+      }, { global: true })
+      if (typeof disposeSessionDisposed === 'function') disposers.push(disposeSessionDisposed)
+
       // 严禁在 workspace/session-archived 回调内同步 await unarchiveSession：
       // DSH workspaceRegistry.archiveSession 在串行队列内 emit 该事件，同步重入会死锁；改为宏任务异步自愈。
       const disposeArchived = eventBus.on('workspace/session-archived', (payload) => {
         if (stopped) return
         const archivedId = String(payload?.sessionId ?? '').trim()
-        if (!archivedId || store.binding()?.sessionId !== archivedId) return
-        scheduleArchivedDedicatedHeal('workspace/session-archived')
+        if (!archivedId) return
+        if (store.binding()?.sessionId === archivedId) {
+          scheduleArchivedDedicatedHeal('workspace/session-archived')
+          return
+        }
+        if (isAssistantSession(archivedId)) {
+          setTimeout(() => {
+            if (stopped) return
+            const remaining = (store.listAssistantSessions?.() ?? []).filter((item) => item.sessionId !== archivedId)
+            store.saveAssistantSessions?.(remaining)
+            assistantRuntime.delete(archivedId)
+            emitAssistantSessionsChanged({ force: true })
+            notify({ kind: 'assistant_sessions_changed' })
+          }, 0).unref?.()
+        }
       }, { global: true })
       if (typeof disposeArchived === 'function') disposers.push(disposeArchived)
     }
+    emitAssistantSessionsChanged({ force: true })
+    void hydrateAssistantSessions({ refreshTitles: true, probeMessages: true }).catch((err) => {
+      logger?.debug?.(`dsh-assistant: 启动同步小助理多会话状态跳过: ${err?.message ?? err}`)
+    })
     digester?.start?.()
     orchestrator?.start?.()
     dailyTodo?.start?.()
     rsi?.start?.()
-    void cloudSync?.probeStatus?.().then(() => { if (!stopped) notify() }).catch((e) => logger?.debug?.(`dsh-assistant: 云存储同步启动探针跳过: ${e?.message ?? e}`))
+    void cloudSync?.probeStatus?.().then(() => {
+      if (stopped) return
+      notify({ kind: 'cloud_sync_probed' })
+      if (cloudSyncLocalMockRoot || (store.filePath && store.filePath !== ':memory:')) {
+        cloudSync?.startAutoDeviceSync?.()
+      }
+    }).catch((e) => logger?.debug?.(`dsh-assistant: 云存储同步启动探针跳过: ${e?.message ?? e}`))
     void capture?.start?.().catch((e) => logger?.error?.(`dsh-assistant: capture 启动失败: ${e.message}`))
     interval = setInterval(() => {
       if (stopped || reconciling) return
       reconciling = true
       Promise.resolve().then(async () => {
         const bind = store.binding()
-        if (!bind) return
-        if (isSessionArchived(bind.sessionId)) {
+        if (bind?.sessionId && isSessionArchived(bind.sessionId)) {
           try { await ensureDedicatedSession() } catch (err) { logger?.warn?.(`dsh-assistant: 定期对账自愈归档会话失败: ${err?.message ?? err}`) }
           return
         }
-        try {
-          const st = await controller().state({ sessionId: bind.sessionId }, new AbortController().signal)
-          recentStates.set(bind.sessionId, { ...st, available: true, checkedAt: iso() })
-        } catch (err) { logger?.debug?.(`dsh-assistant: 绑定会话对账失败: ${err?.message ?? err}`) }
+        const tracked = (store.listAssistantSessions?.() ?? []).slice(0, 12)
+        const ctrl = service('sessionController')
+        if (!ctrl || typeof ctrl.state !== 'function') return
+        let statusChanged = false
+        for (const item of tracked) {
+          if (stopped || !item?.sessionId || isSessionArchived(item.sessionId)) continue
+          try {
+            const st = await ctrl.state({ sessionId: item.sessionId }, new AbortController().signal)
+            recentStates.set(item.sessionId, { ...st, available: true, checkedAt: iso() })
+            const running = Boolean(st?.running || st?.busy || st?.status === 'running' || st?.status === 'working')
+            const waiting = st?.status === 'waiting'
+            const prev = assistantRuntime.get(item.sessionId)
+            if (prev && prev.busy && !running && !waiting) {
+              assistantRuntime.set(item.sessionId, { ...prev, status: 'idle', busy: false })
+              statusChanged = true
+            }
+          } catch (err) { logger?.debug?.(`dsh-assistant: 绑定会话(${item.sessionId})对账失败: ${err?.message ?? err}`) }
+        }
+        if (statusChanged) {
+          emitAssistantSessionsChanged()
+          notify({ kind: 'assistant_sessions_changed' })
+        }
       }).finally(() => { reconciling = false })
     }, 10_000)
     interval.unref?.()
@@ -2988,6 +4006,7 @@ export function createWorkbenchCore({
     for (const e of dispatched.values()) e.abort.abort()
     await Promise.allSettled([...dispatched.values()].map((e) => e.settled))
     await dailyTodo?.stop?.()
+    cloudSync?.stopAutoDeviceSync?.()
     await orchestrator?.stop?.()
     await rsi?.stop?.()
     await capture?.stop?.()
@@ -3147,6 +4166,85 @@ export function createWorkbenchCore({
     async updateSettings(patch) {
       object(patch, '设置')
       const prev = store.settings()
+      const prevEffectiveAssistantDir = resolveAssistantWorkspace()
+      const nextPatch = { ...patch }
+
+      if ('assistantWorkspacePath' in patch) {
+        if (patch.assistantWorkspacePath !== null && patch.assistantWorkspacePath !== undefined && typeof patch.assistantWorkspacePath !== 'string') {
+          throw workbenchError('INVALID_ASSISTANT_WORKSPACE', '小助理默认会话路径必须是字符串', 400)
+        }
+        const expanded = expandUserPath(patch.assistantWorkspacePath ?? '')
+        if (expanded) {
+          if (!isAbsoluteUserPath(expanded)) {
+            throw workbenchError('INVALID_ASSISTANT_WORKSPACE', '小助理默认会话路径必须是绝对路径（例如 /Users/.../my-assistant）', 400)
+          }
+          if (isBlockedAssistantDir(expanded)) {
+            throw workbenchError('INVALID_ASSISTANT_WORKSPACE', '不能将系统敏感目录或凭据目录设为小助理会话路径', 400)
+          }
+          const pathOpts = { resolveReal: false, logger }
+          const analysisDir = resolveAnalysisWorkspace()
+          const routineDir = resolveRoutineWorkspace()
+          if (
+            (analysisDir && (isPathInside(expanded, analysisDir, pathOpts) || isPathInside(analysisDir, expanded, pathOpts)))
+            || basenameForDisplay(expanded) === HIDDEN_ANALYSIS_DIR_NAME
+            || (routineDir && (isPathInside(expanded, routineDir, pathOpts) || isPathInside(routineDir, expanded, pathOpts)))
+            || basenameForDisplay(expanded) === HIDDEN_ROUTINE_DIR_NAME
+          ) {
+            throw workbenchError('INVALID_ASSISTANT_WORKSPACE', '小助理会话路径不能与后台分析或每日代办隔离目录重叠', 400)
+          }
+          const effectiveBusinessDirs = Array.isArray(patch.workspacePaths) ? patch.workspacePaths : (prev.workspacePaths ?? [])
+          const swallowedBiz = effectiveBusinessDirs
+            .map((p) => expandUserPath(p ?? ''))
+            .filter(Boolean)
+            .find((bizDir) => isPathInside(bizDir, expanded, pathOpts))
+          if (swallowedBiz) {
+            throw workbenchError(
+              'INVALID_ASSISTANT_WORKSPACE',
+              `小助理默认会话路径不能与业务工作区重合或包含业务工作区（${swallowedBiz}），建议新建独立子目录`,
+              400,
+            )
+          }
+          const defaultDir = resolveDefaultAssistantWorkspace()
+          const sameAsDefault = Boolean(defaultDir)
+            && normalizePathForCompare(expanded, pathOpts) === normalizePathForCompare(defaultDir, pathOpts)
+          if (sameAsDefault) {
+            nextPatch.assistantWorkspacePath = ''
+          } else {
+            const health = ensureHiddenAssistantDir(expanded, {
+              logger,
+              isCustom: true,
+              healDetachedSciverse: Boolean(patch.repairAssistantWorkspaceDetached),
+            })
+            if (!health.writable) {
+              throw workbenchError('INVALID_ASSISTANT_WORKSPACE', `小助理会话目录不可创建或不可写：${health.error || expanded}`, 400)
+            }
+            if (health.code === 'SCIVERSE_PROJECT_DETACHED') {
+              throw workbenchError(
+                'SCIVERSE_PROJECT_DETACHED',
+                health.error || '该目录在星河启智中处于已解绑（detached）状态，请更换目录或先修复解绑元数据',
+                400,
+                { dir: expanded, sciverse: health.sciverse },
+              )
+            }
+            nextPatch.assistantWorkspacePath = expanded
+          }
+        } else {
+          nextPatch.assistantWorkspacePath = ''
+        }
+      } else if (Array.isArray(patch.workspacePaths) && prev.assistantWorkspacePath) {
+        const pathOpts = { resolveReal: false, logger }
+        const swallowedBiz = patch.workspacePaths
+          .map((p) => expandUserPath(p ?? ''))
+          .filter(Boolean)
+          .find((bizDir) => isPathInside(bizDir, prev.assistantWorkspacePath, pathOpts))
+        if (swallowedBiz) {
+          throw workbenchError(
+            'INVALID_ASSISTANT_WORKSPACE',
+            `业务工作区（${swallowedBiz}）不能与当前小助理默认会话路径重合或位于其下`,
+            400,
+          )
+        }
+      }
 
       // 安全隔离：若传入了远端 H20 Bearer Token、HMAC Secret 或 DSTN Token，写入本机 0600 密钥文件并从 SQLite 补丁中彻底剥离
       const secretPatch = {}
@@ -3166,9 +4264,22 @@ export function createWorkbenchCore({
         capture?.resetRemoteAsrCircuit?.()
       }
 
-      const next = store.updateSettings(patch)
+      const next = store.updateSettings(nextPatch)
       capture?.refreshSettings?.()
-      void syncAssistantInstructions()
+      const nextEffectiveAssistantDir = resolveAssistantWorkspace()
+      const assistantWorkspaceChanged = normalizePathForCompare(prevEffectiveAssistantDir) !== normalizePathForCompare(nextEffectiveAssistantDir)
+      if (assistantWorkspaceChanged || 'assistantWorkspacePath' in patch) {
+        if (nextEffectiveAssistantDir) probeAssistantWorkspaceHealth({ healDetachedSciverse: Boolean(patch.repairAssistantWorkspaceDetached) })
+      }
+      await syncAssistantInstructions()
+      let dedicatedResult = null
+      if (assistantWorkspaceChanged && typeof service('sessionController')?.create === 'function') {
+        try {
+          dedicatedResult = await ensureDedicatedSession()
+        } catch (err) {
+          logger?.warn?.(`dsh-assistant: 切换小助理会话路径后自动切换专属会话失败（下次打开时自动重建）: ${err?.message ?? err}`)
+        }
+      }
       const modelChanged = (
         String(prev?.provider ?? '') !== String(next?.provider ?? '')
         || String(prev?.model ?? '') !== String(next?.model ?? '')
@@ -3192,7 +4303,57 @@ export function createWorkbenchCore({
       const resolvedSecretPath = remoteAsrSecretPath || (store.filePath && store.filePath !== ':memory:' ? join(dirname(store.filePath), 'ear-remote.json') : '')
       return {
         ...next,
+        assistantWorkspacePath: next.assistantWorkspacePath ?? '',
+        effectiveAssistantWorkspacePath: nextEffectiveAssistantDir,
+        defaultAssistantWorkspacePath: resolveDefaultAssistantWorkspace(),
+        assistantWorkspaceHealth: currentAssistantWorkspaceHealth(),
+        ...(dedicatedResult?.binding ? { binding: dedicatedResult.binding } : {}),
         remoteAsrSecrets: inspectRemoteAsrSecrets(resolvedSecretPath, { ignoreEnv: Boolean(remoteAsrSecretPath) }),
+      }
+    },
+    async repairAssistantWorkspace(opts = {}) {
+      const targetCustom = typeof opts?.path === 'string' && opts.path.trim() ? expandUserPath(opts.path) : ''
+      const activeDir = targetCustom || resolveAssistantWorkspace()
+      const repaired = []
+      const candidates = [
+        activeDir,
+        resolveDefaultAssistantWorkspace(),
+        resolveAnalysisWorkspace(),
+        resolveRoutineWorkspace(),
+      ].filter(Boolean)
+      const seen = new Set()
+      for (const dir of candidates) {
+        const key = normalizePathForCompare(dir)
+        if (!key || seen.has(key)) continue
+        seen.add(key)
+        const res = healDetachedSciverseProjectMetadata(dir, { logger })
+        if (res.healed) repaired.push({ dir, backupPath: res.backupPath, previousProjectId: res.previousProjectId })
+      }
+      const health = activeDir
+        ? ensureHiddenAssistantDir(activeDir, {
+          logger,
+          isCustom: targetCustom ? true : isCustomAssistantWorkspace(),
+          healDetachedSciverse: true,
+        })
+        : currentAssistantWorkspaceHealth()
+      if (!targetCustom) {
+        liveAssistantDirHealth = health
+        await syncAssistantInstructions()
+        if (typeof service('sessionController')?.create === 'function') {
+          try {
+            await ensureDedicatedSession({ forceRecreate: repaired.some((r) => normalizePathForCompare(r.dir) === normalizePathForCompare(activeDir)) })
+          } catch (err) {
+            logger?.warn?.(`dsh-assistant: 修复后重建专属小助理会话跳过: ${err?.message ?? err}`)
+          }
+        }
+        notify()
+      }
+      return {
+        ok: Boolean(health?.ok),
+        repaired,
+        assistantWorkspacePath: activeDir,
+        assistantWorkspaceHealth: health,
+        binding: store.binding(),
       }
     },
     saveReferences(input) {
@@ -3529,16 +4690,49 @@ export function createWorkbenchCore({
       return { ...res, audioQueue: store.taskQueueStats({ types: ['audio_transcribe'] }) }
     },
     async asrHealth({ force = true, providerId = '' } = {}) {
-      const remoteHealth = await capture?.asrHealth?.({ force: Boolean(force) })
-      const speechHealth = providerId && typeof capture?.probeSpeechHealth === 'function'
-        ? await capture.probeSpeechHealth({ providerId, force: Boolean(force) })
-        : null
+      let speechHealth = null
+      let remoteHealth = null
+      if (typeof capture?.probeSpeechHealth === 'function') {
+        speechHealth = await capture.probeSpeechHealth({ providerId: providerId || '', force: Boolean(force) })
+        const pMap = speechHealth?.providers ?? null
+        if (providerId) {
+          remoteHealth = speechHealth
+        } else if (pMap) {
+          const directRes = pMap.direct_h20 ?? null
+          const dstnRes = pMap.dstn_mcp ?? null
+          const legacyRes = pMap.remote_service ?? null
+          const chosen = (directRes?.ok ? directRes : null)
+            ?? (dstnRes?.ok ? dstnRes : null)
+            ?? (legacyRes?.ok ? legacyRes : null)
+            ?? (directRes?.enabled ? directRes : null)
+            ?? (dstnRes?.enabled ? dstnRes : null)
+            ?? legacyRes
+            ?? directRes
+            ?? dstnRes
+            ?? { ok: false, reason: 'unavailable' }
+          remoteHealth = {
+            ...chosen,
+            ok: Boolean(directRes?.ok || dstnRes?.ok || legacyRes?.ok),
+            providers: {
+              ...(directRes ? { direct_h20: directRes } : {}),
+              ...(dstnRes ? { dstn_mcp: dstnRes } : {}),
+              ...(legacyRes ? { remote_service: legacyRes } : {}),
+            },
+          }
+        }
+      }
+      if (!remoteHealth) {
+        remoteHealth = await capture?.asrHealth?.({ force: Boolean(force), providerId: providerId || '' })
+      }
       const worker = capture?.asrWorkerStatus?.() ?? capture?.audioStatus?.()?.asrWorker ?? null
+      const speechSt = capture?.speechStatus?.() ?? worker?.speech ?? null
       return {
         ok: Boolean(remoteHealth?.ok || speechHealth?.ok || worker?.available),
         remoteHealth: remoteHealth ?? { ok: false, reason: 'unavailable' },
         ...(speechHealth ? { speechHealth } : {}),
-        speech: capture?.speechStatus?.() ?? worker?.speech ?? null,
+        providers: speechHealth?.providers ?? remoteHealth?.providers ?? null,
+        activeByCapability: speechSt?.activeByCapability ?? null,
+        speech: speechSt,
         asrWorker: worker,
         audioQueue: store.taskQueueStats({ types: ['audio_transcribe'] }),
         refineQueue: store.taskQueueStats({ types: ['audio_refine'] }),
@@ -3546,9 +4740,27 @@ export function createWorkbenchCore({
     },
     speechRoutesStatus() {
       const worker = capture?.asrWorkerStatus?.() ?? capture?.audioStatus?.()?.asrWorker ?? null
+      const speechSt = capture?.speechStatus?.() ?? worker?.speech ?? null
+      const providerList = Array.isArray(speechSt?.providers) ? speechSt.providers : []
+      const routesSummary = providerList.map((p) => ({
+        id: p.id,
+        name: p.name,
+        kind: p.kind,
+        configured: Boolean(p.configured),
+        available: Boolean(p.available),
+        latencyMs: p.status?.health?.latencyMs ?? null,
+        lastHealthOk: p.status?.lastHealthOk ?? (p.kind === 'local_edge' ? Boolean(p.available) : null),
+        circuit: p.status?.circuit ?? null,
+        streamBackoff: p.status?.streamBackoff ?? null,
+        activeForStream: speechSt?.activeByCapability?.stream_asr?.providerId === p.id,
+        activeForRefine: speechSt?.activeByCapability?.deep_refine?.providerId === p.id,
+        activeForVoiceprint: speechSt?.activeByCapability?.voiceprint_embed?.providerId === p.id,
+      }))
       return {
         ok: true,
-        speech: capture?.speechStatus?.() ?? worker?.speech ?? null,
+        speech: speechSt,
+        routesSummary,
+        activeByCapability: speechSt?.activeByCapability ?? null,
         computeMesh: worker?.computeMesh ?? null,
         refineQueue: store.taskQueueStats({ types: ['audio_refine'] }),
       }
@@ -3906,10 +5118,18 @@ export function createWorkbenchCore({
     },
     isAnalysisSession,
     isRoutineSession,
+    isAssistantSession,
     search: (q) => ({ query: q, l1: store.searchL1(q, 20), l2: store.findByEvidence(q, 20) }),
     sessions,
     createSession,
     ensureDedicatedSession,
+    assistantSessionsSnapshot,
+    listAssistantSessions,
+    createAssistantSession,
+    selectAssistantSession,
+    renameAssistantSession,
+    removeAssistantSession,
+    quickReplyAssistantSession,
     syncAssistantInstructions,
     binding: bind,
     registerReference,
@@ -3972,6 +5192,27 @@ export function createWorkbenchCore({
       if (!dailyTodo) throw workbenchError('DAILY_TODO_UNAVAILABLE', '今日待办引擎未就绪', 503)
       const res = dailyTodo.deleteTodo(string(todoId, '待办 ID', 120))
       return { ...res, revision: store.revision() }
+    },
+    submitDailyTodoFeedback: (targetId, body = {}) => {
+      if (!dailyTodo) throw workbenchError('DAILY_TODO_UNAVAILABLE', '今日待办引擎未就绪', 503)
+      object(body, '反馈参数')
+      const res = dailyTodo.submitFeedback(string(targetId, '建议或待办 ID', 160), body)
+      return { ...res, dailyTodo: dailyTodo.snapshotSummary(), revision: store.revision() }
+    },
+    authorizeSystemSchedule: async (body = {}) => {
+      if (!dailyTodo) throw workbenchError('DAILY_TODO_UNAVAILABLE', '今日待办引擎未就绪', 503)
+      const res = await dailyTodo.authorizeSystemSchedule(body ?? {})
+      return { ...res, dailyTodo: dailyTodo.snapshotSummary(), revision: store.revision() }
+    },
+    startFeishuLogin: async (body = {}) => {
+      if (!dailyTodo) throw workbenchError('DAILY_TODO_UNAVAILABLE', '今日待办引擎未就绪', 503)
+      const res = await dailyTodo.startFeishuLogin(body ?? {})
+      return { ...res, dailyTodo: dailyTodo.snapshotSummary(), revision: store.revision() }
+    },
+    completeFeishuLogin: async (body = {}) => {
+      if (!dailyTodo) throw workbenchError('DAILY_TODO_UNAVAILABLE', '今日待办引擎未就绪', 503)
+      const res = await dailyTodo.completeFeishuLogin(body ?? {})
+      return { ...res, dailyTodo: dailyTodo.snapshotSummary(), revision: store.revision() }
     },
     promoteDailyTodoToTicket: async (todoId, body = {}) => {
       if (!dailyTodo) throw workbenchError('DAILY_TODO_UNAVAILABLE', '今日待办引擎未就绪', 503)
@@ -4181,6 +5422,28 @@ export function createWorkbenchCore({
     withdraw,
     sessionAllowed,
     readForAgent,
+    readForAgentWithNovaMemory,
+    novaMemoryStatus: () => novaMemoryBridge.status(),
+    queryNovaMemory: (opts = {}) => novaMemoryBridge.query(opts),
+    novaMemorySnapshot: (ns = null, opts = {}) => novaMemoryBridge.snapshot(ns, opts),
+    drainNovaMemory: (ns = null, opts = {}) => novaMemoryBridge.drain(ns, opts),
+    configureNovaMemory: (patch = {}) => {
+      const res = novaMemoryBridge.configure(patch)
+      notify({ kind: 'novamemory_configured' })
+      return res
+    },
+    listNovaMemoryMcpServices: (opts = {}) => novaMemoryBridge.listMcpServices(opts),
+    connectNovaMemoryMcpService: async (opts = {}) => {
+      const res = await novaMemoryBridge.connectMcpService(opts)
+      notify({ kind: 'novamemory_mcp_connected' })
+      return res
+    },
+    pairNovaMemoryMcpService: async (opts = {}) => {
+      const res = await novaMemoryBridge.pairMcpService(opts)
+      notify({ kind: 'novamemory_mcp_paired' })
+      return res
+    },
+    bridgeRecordingToNovaMemory: (sourceId, opts = {}) => novaMemoryBridge.bridgeRecordingSource(sourceId, opts),
     reply,
     agentUpdate: agentUpdateMatter,
     agentUpdateMaterial,

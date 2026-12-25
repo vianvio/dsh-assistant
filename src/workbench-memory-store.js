@@ -15,6 +15,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { mkdirSync, copyFileSync, existsSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { randomUUID } from 'node:crypto'
+import { DEFAULT_NOVAMEMORY_SETTINGS, normalizeNovaMemorySettings } from './workbench-memory-novamem.js'
 import {
   AUTHORITIES,
   CLAIM_KINDS,
@@ -48,8 +49,10 @@ import {
 } from './workbench-memory-rules.js'
 import {
   HIDDEN_ANALYSIS_DIR_NAME,
+  HIDDEN_ASSISTANT_DIR_NAME,
   HIDDEN_ROUTINE_DIR_NAME,
   basenameForDisplay,
+  expandUserPath,
   isPathInside,
   normalizePathForCompare,
   systemTimeZone,
@@ -79,13 +82,34 @@ function assertL2Table(table) {
 
 export const DEPRECATED_SETTINGS_KEYS = Object.freeze([
   'extractionEffort',
-  'assistantWorkspacePath',
   'excludeAssistantWorkspace',
   'excludedWorkspacePaths',
   'briefTimes',
   'briefNarrativeEnabled',
   'timezone',
 ])
+
+export const DEFAULT_EXCLUDED_SYSTEM_AUDIO_APPS = Object.freeze([
+  'com.apple.Music',
+  'com.spotify.client',
+  'com.netease.163music',
+  'com.tencent.QQMusicMac',
+  'com.kugou.mac',
+  'com.kugou.KugouMusic',
+  'com.kuwo.mac',
+  'com.kuwo.KuwoMusic',
+  'com.bytedance.luna.music',
+  'com.soda.music',
+  'com.tidal.desktop',
+  'com.amazon.music',
+])
+
+export const DEFAULT_FAST_TRACK_SETTINGS = Object.freeze({
+  maxBacklogMs: 20_000, // 快轨积压水位上限（ms，默认 20s；超过即跳帧对齐最新此刻，0 表示禁用）
+  maxUtteranceSec: 5.5, // 无停顿强制出字窗口（秒，4–6s 区间，打破 15s 等待）
+  minSilenceMs: 500, // VAD 句末停顿切段阈值（ms）
+  partialIntervalMs: 1200, // 句中 livePartial 实时草稿刷新间隔（ms）
+})
 
 export const DEFAULT_SETTINGS = Object.freeze({
   provider: '',
@@ -94,6 +118,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   extractionMaxTokens: 16384,
   dailyTokenBudget: 0,
   uiDensity: 'comfortable',
+  assistantWorkspacePath: '', // 留空使用默认隐藏专属目录（.assistant-workspace）；填绝对路径可自定义小助理默认会话目录
   workspacePaths: [],
   onboardingCompleted: false, // 初次使用引导（选择分析模型与数据源）是否已完成
   sessionEnabled: false,
@@ -122,11 +147,19 @@ export const DEFAULT_SETTINGS = Object.freeze({
   },
   dailyTodo: {
     enabled: true,
-    intervalMinutes: 60, // 默认每 60 分钟（整点）自动重排
+    intervalMinutes: 60, // 默认每 60 分钟（整点）自动重算下一步建议
     quietHoursStart: null, // 可选静默时段起始小时（0-23，null 表示关闭）
     quietHoursEnd: null, // 可选静默时段结束小时（0-23）
     carryOverManual: true, // 未完成手动任务自动滚存至次日
-    trackActiveSessions: true, // 通道 2：实时追踪白名单工作区手开活跃会话
+    trackActiveSessions: true, // 通道 2：实时追踪活跃项目会话状态
+    lifeContext: '', // 主人个人与生活节奏说明（如作息、接娃、家庭安排、个人重点）
+    includeAppleCalendar: true, // macOS 只读接入本机日历（未授权绝不自动弹窗）
+    includeAppleReminders: true, // macOS 只读接入本机提醒事项
+    includeFeishuCalendar: true, // 飞书日历只读接入（基于本机 lark-cli 个人授权）
+    includeFeishuIm: true, // 飞书近期重要对话只读接入（单聊与活跃未免打扰群聊）
+    feishuCliPath: '', // 可选自定义 lark-cli 路径（留空自动发现）
+    alertUrgentViaPet: true, // 高紧迫下一步联动桌面宠物气泡轻提醒
+    autoRefreshOnEvents: true, // 会话阻塞/录音消化/完成主建议后防抖重算
   },
   audioSources: {
     a1Ble: {
@@ -139,6 +172,11 @@ export const DEFAULT_SETTINGS = Object.freeze({
     },
     macAudio: {
       enabled: true, // 默认自动作为 Mac 本机兜底/顶班耳（强制内置麦 + 系统音频回环）
+      excludeMusicApps: true, // 在系统音频采集层排除常见纯音乐播放器，防歌声占通道与污染上下文
+      excludedSystemAudioApps: [...DEFAULT_EXCLUDED_SYSTEM_AUDIO_APPS],
+    },
+    fastTrack: {
+      ...DEFAULT_FAST_TRACK_SETTINGS,
     },
     dingtalkDws: {
       enabled: false, // 单一事实源（自动与历史 recordingEnabled 双向兼容迁移）
@@ -161,6 +199,10 @@ export const DEFAULT_SETTINGS = Object.freeze({
       displayName: '', // 用户自定义的远端语音服务显示名（留空默认展示「远端语音服务」）
       mode: 'auto', // 'auto'（远端优先 + 1.5s 熔断回落本地 MLX）| 'remote_h20' | 'remote_service' | 'local_mlx' | 'local_edge'
       transport: 'auto', // 'auto' | 'dsh_host_mcp' | 'dstn_mcp' | 'mcp_http' | 'direct_http'
+      directEnabled: null, // null=按旧配置自动推导 | true/false=独立开关直连 H20（HTTP+WS / MCP HTTP）路线
+      directTransport: 'auto', // 'auto' | 'direct_http' | 'mcp_http'
+      dstnEnabled: null, // null=按旧配置自动推导 | true/false=独立开关 DSTN 共享网络（dsh_host_mcp / dstn_mcp）路线
+      dstnTransport: 'auto', // 'auto' | 'dsh_host_mcp' | 'dstn_mcp'
       baseUrl: 'http://127.0.0.1:18100', // 直连或 MCP Streamable HTTP 网关地址
       mcpUrl: '', // 标准 MCP Streamable HTTP 端点地址（留空时沿用 baseUrl）
       dstnPlatformUrl: '', // DSTN 共享网络平台地址（wss://<host>/deepshare/v2/ws，由用户配置或 EAR_DSTN_PLATFORM_URL 注入）
@@ -182,10 +224,10 @@ export const DEFAULT_SETTINGS = Object.freeze({
     speech: {
       remoteServiceLabel: '', // 常驻远端语音服务的显示名称（留空默认「远端语音服务」）
       routes: {
-        stream_asr: ['remote_service', 'local_edge'],
-        batch_transcribe: ['local_edge', 'remote_service', 'compute_mesh'],
-        deep_refine: ['remote_service', 'compute_mesh'],
-        voiceprint_embed: ['remote_service', 'compute_mesh'],
+        stream_asr: ['direct_h20', 'local_edge', 'dstn_mcp'],
+        batch_transcribe: ['local_edge', 'direct_h20', 'dstn_mcp', 'compute_mesh'],
+        deep_refine: ['direct_h20', 'dstn_mcp', 'compute_mesh'],
+        voiceprint_embed: ['direct_h20', 'dstn_mcp', 'compute_mesh'],
       },
       computeMesh: {
         enabled: false, // 启用星河启智个人算力网听觉批处理路线（复用宿主 sciverseDispatch）
@@ -214,6 +256,16 @@ export const DEFAULT_SETTINGS = Object.freeze({
       },
     },
     asrIdleUnloadSeconds: 180, // 常驻本地 MLX ASR 空闲自动卸载秒数
+  },
+  novaMemory: {
+    ...DEFAULT_NOVAMEMORY_SETTINGS,
+  },
+  cloudSync: {
+    autoDeviceSync: true, // 通过加密 Google Drive 密区准实时双向同步「记忆 + 当日总结待办」
+    pollIntervalSeconds: 45, // 轮询其他设备变更间隔（秒，单次仅 1 次 lsjson 元数据查询）
+    pushDebounceSeconds: 10, // 本地写入防抖推送间隔（秒）
+    driveRemote: '', // 留空自动发现本机 gdrive* remote（如 gdrive-30tb）
+    vaultRemote: '', // 留空自动发现本机 *-vault 加密 remote（如 gdrive-30tb-vault）
   },
 })
 
@@ -1555,10 +1607,24 @@ export function createMemoryStore({ filePath = ':memory:', logger = console, now
     if (!['auto', 'dsh_host_mcp', 'dstn_mcp', 'mcp_http', 'direct_http'].includes(mergedRemote.transport)) {
       mergedRemote.transport = def.remoteAsr.transport
     }
+    mergedRemote.directEnabled = typeof mergedRemote.directEnabled === 'boolean' ? mergedRemote.directEnabled : null
+    if (!['auto', 'direct_http', 'mcp_http'].includes(mergedRemote.directTransport)) {
+      mergedRemote.directTransport = def.remoteAsr.directTransport
+    }
+    mergedRemote.dstnEnabled = typeof mergedRemote.dstnEnabled === 'boolean' ? mergedRemote.dstnEnabled : null
+    if (!['auto', 'dsh_host_mcp', 'dstn_mcp'].includes(mergedRemote.dstnTransport)) {
+      mergedRemote.dstnTransport = def.remoteAsr.dstnTransport
+    }
     if (!['firered', 'vibevoice', 'ensemble'].includes(mergedRemote.slowRefineAsrMode)) {
       mergedRemote.slowRefineAsrMode = def.remoteAsr.slowRefineAsrMode
     }
-    mergedRemote.enabled = Boolean(mergedRemote.enabled)
+    if (pat.remoteAsr && (pat.remoteAsr.directEnabled === true || pat.remoteAsr.dstnEnabled === true)) {
+      mergedRemote.enabled = true
+    } else if (mergedRemote.directEnabled === false && mergedRemote.dstnEnabled === false) {
+      mergedRemote.enabled = false
+    } else {
+      mergedRemote.enabled = Boolean(mergedRemote.enabled)
+    }
     mergedRemote.displayName = String(mergedRemote.displayName ?? '').trim().slice(0, 64)
     mergedRemote.baseUrl = String(mergedRemote.baseUrl ?? def.remoteAsr.baseUrl).trim().replace(/\/+$/, '') || def.remoteAsr.baseUrl
     mergedRemote.mcpUrl = String(mergedRemote.mcpUrl ?? '').trim().replace(/\/+$/, '')
@@ -1660,11 +1726,59 @@ export function createMemoryStore({ filePath = ':memory:', logger = console, now
           ? sanitizeDevices(pat.a1Ble.devices)
           : sanitizeDevices(cur.a1Ble?.devices ?? def.a1Ble.devices),
       },
-      macAudio: {
-        ...def.macAudio,
-        ...(cur.macAudio ?? {}),
-        ...(pat.macAudio ?? {}),
-      },
+      macAudio: (() => {
+        const curMac = cur.macAudio ?? {}
+        const patMac = pat.macAudio ?? {}
+        const rawExclude = patMac.excludedSystemAudioApps !== undefined
+          ? patMac.excludedSystemAudioApps
+          : (curMac.excludedSystemAudioApps !== undefined ? curMac.excludedSystemAudioApps : def.macAudio.excludedSystemAudioApps)
+        const parsedApps = Array.isArray(rawExclude)
+          ? rawExclude
+          : (typeof rawExclude === 'string' ? rawExclude.split(/[\n,;，；]+/u) : def.macAudio.excludedSystemAudioApps)
+        const excludedSystemAudioApps = [...new Set(
+          parsedApps.map((s) => String(s ?? '').trim()).filter((s) => s.length >= 2 && s.length <= 128),
+        )].slice(0, 64)
+        return {
+          ...def.macAudio,
+          ...curMac,
+          ...patMac,
+          enabled: (patMac.enabled ?? curMac.enabled ?? def.macAudio.enabled) !== false,
+          excludeMusicApps: (patMac.excludeMusicApps ?? curMac.excludeMusicApps ?? def.macAudio.excludeMusicApps) !== false,
+          excludedSystemAudioApps,
+        }
+      })(),
+      fastTrack: (() => {
+        const curFt = cur.fastTrack ?? {}
+        const patFt = pat.fastTrack ?? {}
+        const defFt = def.fastTrack ?? DEFAULT_FAST_TRACK_SETTINGS
+        const rawBacklog = patFt.maxBacklogMs !== undefined ? patFt.maxBacklogMs : curFt.maxBacklogMs
+        const numBacklog = rawBacklog === 0 || rawBacklog === '0'
+          ? 0
+          : (Number.isFinite(Number(rawBacklog)) && Number(rawBacklog) > 0
+            ? Math.max(2_000, Math.min(300_000, Math.round(Number(rawBacklog))))
+            : defFt.maxBacklogMs)
+        const rawMaxUtt = Number(patFt.maxUtteranceSec ?? curFt.maxUtteranceSec)
+        const maxUtteranceSec = Number.isFinite(rawMaxUtt) && rawMaxUtt > 0
+          ? Number(Math.max(2.5, Math.min(20, rawMaxUtt)).toFixed(1))
+          : defFt.maxUtteranceSec
+        const rawSilence = Number(patFt.minSilenceMs ?? curFt.minSilenceMs)
+        const minSilenceMs = Number.isFinite(rawSilence) && rawSilence > 0
+          ? Math.max(200, Math.min(3000, Math.round(rawSilence)))
+          : defFt.minSilenceMs
+        const rawPartial = Number(patFt.partialIntervalMs ?? curFt.partialIntervalMs)
+        const partialIntervalMs = Number.isFinite(rawPartial) && rawPartial > 0
+          ? Math.max(400, Math.min(5000, Math.round(rawPartial)))
+          : defFt.partialIntervalMs
+        return {
+          ...defFt,
+          ...curFt,
+          ...patFt,
+          maxBacklogMs: numBacklog,
+          maxUtteranceSec,
+          minSilenceMs,
+          partialIntervalMs,
+        }
+      })(),
       dingtalkDws: {
         ...def.dingtalkDws,
         ...(cur.dingtalkDws ?? {}),
@@ -1723,6 +1837,7 @@ export function createMemoryStore({ filePath = ':memory:', logger = console, now
     return {
       ...DEFAULT_SETTINGS,
       ...stored,
+      assistantWorkspacePath: expandUserPath(stored.assistantWorkspacePath ?? ''),
       recordingEnabled: Boolean(audioSources.dingtalkDws.enabled),
       asrBackendMode: audioSources.remoteAsr.mode,
       remoteAsrBaseUrl: audioSources.remoteAsr.baseUrl,
@@ -1730,7 +1845,9 @@ export function createMemoryStore({ filePath = ':memory:', logger = console, now
       remoteAsrSlowRefineEnabled: audioSources.remoteAsr.slowRefineEnabled,
       orchestration: { ...DEFAULT_SETTINGS.orchestration, ...(stored.orchestration ?? {}) },
       dailyTodo: { ...DEFAULT_SETTINGS.dailyTodo, ...(stored.dailyTodo ?? {}) },
+      cloudSync: { ...DEFAULT_SETTINGS.cloudSync, ...(stored.cloudSync ?? {}) },
       audioSources,
+      novaMemory: normalizeNovaMemorySettings(stored.novaMemory),
       timezone: systemTimeZone(),
     }
   }
@@ -1739,8 +1856,10 @@ export function createMemoryStore({ filePath = ':memory:', logger = console, now
     return withImmediateTx(() => {
       const current = stripDeprecatedSettings(parseJson(db.prepare('SELECT settings_json FROM state WHERE id = 1').get()?.settings_json, {}) ?? {})
       const sanitizedPatch = stripDeprecatedSettings(patch)
+      delete sanitizedPatch.repairAssistantWorkspaceDetached
       const flatRemoteAliases = extractFlatRemoteAsrAliases(sanitizedPatch)
       const next = { ...DEFAULT_SETTINGS, ...current, ...sanitizedPatch }
+      next.assistantWorkspacePath = expandUserPath(next.assistantWorkspacePath ?? '')
       if (sanitizedPatch.syncPolicies) {
         next.syncPolicies = {
           sessions: { ...DEFAULT_SETTINGS.syncPolicies.sessions, ...(current.syncPolicies?.sessions ?? {}), ...(sanitizedPatch.syncPolicies.sessions ?? {}) },
@@ -1755,11 +1874,29 @@ export function createMemoryStore({ filePath = ':memory:', logger = console, now
         }
       }
       if (sanitizedPatch.dailyTodo || current.dailyTodo) {
+        const prevLifeCtx = String(current.dailyTodo?.lifeContext ?? '')
         next.dailyTodo = {
           ...DEFAULT_SETTINGS.dailyTodo,
           ...(current.dailyTodo ?? {}),
           ...(sanitizedPatch.dailyTodo ?? {}),
         }
+        if (sanitizedPatch.dailyTodo?.lifeContext !== undefined && String(next.dailyTodo.lifeContext ?? '') !== prevLifeCtx) {
+          db.prepare('INSERT INTO meta(key, value, updated_at) VALUES (?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at')
+            .run('life_context_updated_at', JSON.stringify(iso()), iso())
+        }
+      }
+      if (sanitizedPatch.cloudSync || current.cloudSync) {
+        next.cloudSync = {
+          ...DEFAULT_SETTINGS.cloudSync,
+          ...(current.cloudSync ?? {}),
+          ...(sanitizedPatch.cloudSync ?? {}),
+        }
+      }
+      if (sanitizedPatch.novaMemory || current.novaMemory) {
+        next.novaMemory = normalizeNovaMemorySettings({
+          ...(current.novaMemory ?? {}),
+          ...(sanitizedPatch.novaMemory ?? {}),
+        })
       }
       const dwsExplicitInPatch = typeof sanitizedPatch.audioSources?.dingtalkDws?.enabled === 'boolean'
       const legacyRecInPatch = typeof sanitizedPatch.recordingEnabled === 'boolean'
@@ -1793,6 +1930,74 @@ export function createMemoryStore({ filePath = ':memory:', logger = console, now
     const row = db.prepare('SELECT binding_json, binding_generation FROM state WHERE id = 1').get()
     const value = parseJson(row?.binding_json, null)
     return value ? { ...value, revision: Number(row?.binding_generation ?? 1) } : null
+  }
+
+  function bindingRevision() {
+    const row = db.prepare('SELECT binding_generation FROM state WHERE id = 1').get()
+    return Number(row?.binding_generation ?? 0)
+  }
+
+  function normalizeAssistantSessionEntry(raw) {
+    if (!raw || typeof raw !== 'object') return null
+    const sessionId = String(raw.sessionId ?? '').trim()
+    if (!sessionId) return null
+    const stamp = iso()
+    return {
+      sessionId,
+      title: String(raw.title ?? '小助理').trim().slice(0, 80) || '小助理',
+      cwd: raw.cwd ? String(raw.cwd) : null,
+      dedicated: raw.dedicated !== false,
+      createdAt: typeof raw.createdAt === 'string' && raw.createdAt ? raw.createdAt : stamp,
+      updatedAt: typeof raw.updatedAt === 'string' && raw.updatedAt ? raw.updatedAt : stamp,
+      lastMessageAt: typeof raw.lastMessageAt === 'string' && raw.lastMessageAt ? raw.lastMessageAt : null,
+      lastUserMessageAt: typeof raw.lastUserMessageAt === 'string' && raw.lastUserMessageAt ? raw.lastUserMessageAt : null,
+      lastAssistantMessageAt: typeof raw.lastAssistantMessageAt === 'string' && raw.lastAssistantMessageAt ? raw.lastAssistantMessageAt : null,
+    }
+  }
+
+  function listAssistantSessions() {
+    const raw = getMeta('assistant_sessions', [])
+    const items = []
+    const seen = new Set()
+    if (Array.isArray(raw)) {
+      for (const entry of raw) {
+        const normalized = normalizeAssistantSessionEntry(entry)
+        if (!normalized || seen.has(normalized.sessionId)) continue
+        seen.add(normalized.sessionId)
+        items.push(normalized)
+      }
+    }
+    const current = binding()
+    if (current?.sessionId && !seen.has(String(current.sessionId))) {
+      const fallback = normalizeAssistantSessionEntry({
+        sessionId: current.sessionId,
+        title: current.title || '小助理',
+        cwd: current.cwd ?? null,
+        dedicated: current.dedicated !== false,
+      })
+      if (fallback) items.push(fallback)
+    }
+    return items
+  }
+
+  function saveAssistantSessions(entries) {
+    return withImmediateTx(() => {
+      const cleaned = []
+      const seen = new Set()
+      for (const entry of Array.isArray(entries) ? entries : []) {
+        const normalized = normalizeAssistantSessionEntry(entry)
+        if (!normalized || seen.has(normalized.sessionId)) continue
+        seen.add(normalized.sessionId)
+        cleaned.push(normalized)
+      }
+      setMeta('assistant_sessions', cleaned)
+      bumpRevision()
+      return cleaned
+    })
+  }
+
+  function assistantSessionIds() {
+    return new Set(listAssistantSessions().map((item) => item.sessionId))
   }
 
   function setBinding(value, expectedRevision) {
@@ -2272,6 +2477,7 @@ export function createMemoryStore({ filePath = ':memory:', logger = console, now
         speakerTrackId: ev.locator?.speakerTrackId ?? null,
         captureMode: ev.locator?.captureMode ?? srcMeta.captureMode ?? null,
         mediaSource: ev.locator?.mediaSource ?? srcMeta.mediaSource ?? null,
+        ...(ev.locator?.mediaLyricsFiltered ? { mediaLyricsFiltered: true } : {}),
         title: row.source_title || ev.sourceId,
         seq: ev.sourceSeq,
         startMs: ev.locator?.startMs ?? null,
@@ -4852,6 +5058,8 @@ export function createMemoryStore({ filePath = ':memory:', logger = console, now
         if (src.kind === 'session' && cwd) {
           if (
             (assistantRoot && isPathInside(cwd, assistantRoot, pathOpts))
+            || basenameForDisplay(cwd) === HIDDEN_ASSISTANT_DIR_NAME
+            || cwd.includes(`/${HIDDEN_ASSISTANT_DIR_NAME}/`)
             || (analysisRoot && isPathInside(cwd, analysisRoot, pathOpts))
             || basenameForDisplay(cwd) === HIDDEN_ANALYSIS_DIR_NAME
             || cwd.includes(`/${HIDDEN_ANALYSIS_DIR_NAME}/`)
@@ -7868,6 +8076,473 @@ export function createMemoryStore({ filePath = ':memory:', logger = console, now
     return { ok: true, path: clean, createdAt: iso() }
   }
 
+  /**
+   * 导出跨设备加密同步包：严格只包含「记忆（L2/L3 + 纪要摘要 + 声纹）」与「当日/近期总结待办 + 计划 + 反馈 + 个人节奏」，
+   * 严禁包含本机路径（workspacePaths / assistantWorkspacePath / sample_audio_path）、本机会话绑定、10万+原始 L1 切片或密钥。
+   */
+  function exportMemoryAndTodosSyncBundle({ recentTodoDays = 14 } = {}) {
+    const curMs = now()
+    const cutoffDay = new Date(curMs - Math.max(1, Number(recentTodoDays) || 14) * 86_400_000).toISOString().slice(0, 10)
+    const curSettings = settings()
+
+    const memory = {
+      mem_domains: db.prepare('SELECT * FROM mem_domains ORDER BY domain_id ASC').all(),
+      mem_matters: db.prepare('SELECT * FROM mem_matters ORDER BY matter_id ASC').all(),
+      mem_people: db.prepare('SELECT * FROM mem_people ORDER BY person_id ASC').all(),
+      mem_claims: db.prepare('SELECT * FROM mem_claims ORDER BY claim_id ASC').all(),
+      mem_relations: db.prepare('SELECT * FROM mem_relations ORDER BY relation_id ASC').all(),
+      mem_proposals: db.prepare('SELECT * FROM mem_proposals ORDER BY created_at DESC LIMIT 200').all()
+        .sort((a, b) => String(a.proposal_id).localeCompare(String(b.proposal_id))),
+      episodes: db.prepare('SELECT * FROM episodes ORDER BY episode_id ASC').all(),
+      attention_snapshots: db.prepare('SELECT * FROM attention_snapshots ORDER BY created_at DESC LIMIT 3').all()
+        .sort((a, b) => String(a.snapshot_id).localeCompare(String(b.snapshot_id))),
+      matter_presentations: db.prepare('SELECT * FROM matter_presentations ORDER BY matter_id ASC').all(),
+      briefs: db.prepare('SELECT * FROM briefs ORDER BY created_at DESC LIMIT 30').all()
+        .sort((a, b) => String(a.id).localeCompare(String(b.id))),
+      voiceprint_profiles: db.prepare('SELECT * FROM voiceprint_profiles ORDER BY profile_id ASC').all()
+        .map((row) => ({ ...row, sample_audio_path: null })),
+    }
+
+    const todos = {
+      daily_todo_templates: db.prepare('SELECT * FROM daily_todo_templates ORDER BY template_id ASC').all()
+        .map((row) => ({ ...row, workspace_path: null })),
+      daily_todos: db.prepare(`
+        SELECT * FROM daily_todos
+        WHERE origin IN ('manual', 'recurring', 'plan_generated', 'assistant_routine', 'auto_hourly', 'external')
+          AND (day >= ? OR bucket IN ('daily', 'in_progress'))
+        ORDER BY todo_id ASC
+      `).all(cutoffDay).map((row) => ({
+        ...row,
+        ticket_id: null,
+        session_id: null,
+        workspace_path: null,
+      })),
+      daily_routine_runs: db.prepare('SELECT * FROM daily_routine_runs ORDER BY started_at DESC LIMIT 50').all()
+        .map((row) => ({ ...row, session_id: null }))
+        .sort((a, b) => String(a.run_id).localeCompare(String(b.run_id))),
+      meta: {
+        daily_todo_next_step_plan_v1: getMeta('daily_todo_next_step_plan_v1', null),
+        daily_todo_feedback_v1: getMeta('daily_todo_feedback_v1', []),
+      },
+      sharedLifeContext: {
+        value: String(curSettings.dailyTodo?.lifeContext ?? ''),
+        updatedAt: String(getMeta('life_context_updated_at', '') ?? ''),
+      },
+    }
+
+    return {
+      schemaVersion: 1,
+      memory,
+      todos,
+    }
+  }
+
+  /**
+   * 幂等、无冲突地将对端设备的「记忆 + 当日总结待办」增量包合并至本地 SQLite（LWW + 软删除墓碑 + 唯一约束保护）。
+   * 绝不触碰本地 workspacePaths / assistantWorkspacePath / sessionId / 硬件开关或密钥。
+   */
+  function mergeMemoryAndTodosSyncBundle(bundle = {}) {
+    if (!bundle || typeof bundle !== 'object') {
+      return { changed: 0, memoryApplied: 0, todosApplied: 0 }
+    }
+    const peerNewer = (peerTs, localTs, peerVer = 0, localVer = 0) => {
+      const p = String(peerTs ?? '')
+      const l = String(localTs ?? '')
+      if (p !== l) return p > l
+      return Number(peerVer || 0) > Number(localVer || 0)
+    }
+
+    let memoryApplied = 0
+    let todosApplied = 0
+
+    withImmediateTx(() => {
+      db.exec('PRAGMA foreign_keys = OFF')
+      try {
+        const mem = bundle.memory && typeof bundle.memory === 'object' ? bundle.memory : null
+        if (mem) {
+          // 1) mem_domains (PK: domain_id, UNIQUE: name)
+          const getDomainById = db.prepare('SELECT domain_id, name, updated_at, version FROM mem_domains WHERE domain_id = ?')
+          const getDomainByName = db.prepare('SELECT domain_id, name, updated_at, version FROM mem_domains WHERE name = ?')
+          const insDomain = db.prepare(`
+            INSERT INTO mem_domains(domain_id, name, definition, aliases_json, status, user_overrides_json, version, created_at, updated_at)
+            VALUES (?,?,?,?,?,?,?,?,?)
+          `)
+          const updDomain = db.prepare(`
+            UPDATE mem_domains SET name=?, definition=?, aliases_json=?, status=?, user_overrides_json=?, version=?, updated_at=?
+            WHERE domain_id=?
+          `)
+          for (const r of Array.isArray(mem.mem_domains) ? mem.mem_domains : []) {
+            if (!r?.domain_id || !r?.name) continue
+            const ex = getDomainById.get(r.domain_id) ?? getDomainByName.get(r.name)
+            if (!ex) {
+              insDomain.run(r.domain_id, r.name, r.definition ?? '', r.aliases_json ?? '[]', r.status ?? 'active', r.user_overrides_json ?? '{}', Number(r.version) || 1, r.created_at || iso(), r.updated_at || iso())
+              memoryApplied += 1
+            } else if (peerNewer(r.updated_at, ex.updated_at, r.version, ex.version)) {
+              const nameOwner = getDomainByName.get(r.name)
+              const safeName = nameOwner && nameOwner.domain_id !== ex.domain_id ? ex.name : r.name
+              updDomain.run(safeName, r.definition ?? '', r.aliases_json ?? '[]', r.status ?? 'active', r.user_overrides_json ?? '{}', Math.max(Number(r.version) || 1, Number(ex.version) || 1), r.updated_at || iso(), ex.domain_id)
+              memoryApplied += 1
+            }
+          }
+
+          // 2) mem_matters (PK: matter_id, UNIQUE: identity_key)
+          const getMatterById = db.prepare('SELECT matter_id, identity_key, updated_at, version FROM mem_matters WHERE matter_id = ?')
+          const getMatterByKey = db.prepare('SELECT matter_id, identity_key, updated_at, version FROM mem_matters WHERE identity_key = ?')
+          const insMatter = db.prepare(`
+            INSERT INTO mem_matters(matter_id, domain_id, identity_attrs_json, identity_key, title, summary, lifecycle_status, snooze_until, user_overrides_json, synthesis_dirty, presentation_dirty, version, created_at, updated_at)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+          `)
+          const updMatter = db.prepare(`
+            UPDATE mem_matters SET domain_id=?, identity_attrs_json=?, title=?, summary=?, lifecycle_status=?, snooze_until=?, user_overrides_json=?, synthesis_dirty=?, presentation_dirty=?, version=?, updated_at=?
+            WHERE matter_id=?
+          `)
+          for (const r of Array.isArray(mem.mem_matters) ? mem.mem_matters : []) {
+            if (!r?.matter_id || !r?.identity_key) continue
+            const ex = getMatterById.get(r.matter_id) ?? getMatterByKey.get(r.identity_key)
+            if (!ex) {
+              insMatter.run(r.matter_id, r.domain_id ?? null, r.identity_attrs_json ?? '{}', r.identity_key, r.title ?? '', r.summary ?? '', r.lifecycle_status ?? 'active', r.snooze_until ?? null, r.user_overrides_json ?? '{}', Number(r.synthesis_dirty ?? 0), Number(r.presentation_dirty ?? 0), Number(r.version) || 1, r.created_at || iso(), r.updated_at || iso())
+              memoryApplied += 1
+            } else if (peerNewer(r.updated_at, ex.updated_at, r.version, ex.version)) {
+              updMatter.run(r.domain_id ?? null, r.identity_attrs_json ?? '{}', r.title ?? '', r.summary ?? '', r.lifecycle_status ?? 'active', r.snooze_until ?? null, r.user_overrides_json ?? '{}', Number(r.synthesis_dirty ?? 0), Number(r.presentation_dirty ?? 0), Math.max(Number(r.version) || 1, Number(ex.version) || 1), r.updated_at || iso(), ex.matter_id)
+              memoryApplied += 1
+            }
+          }
+
+          // 3) mem_people
+          const getPerson = db.prepare('SELECT person_id, updated_at, version FROM mem_people WHERE person_id = ?')
+          const insPerson = db.prepare(`
+            INSERT INTO mem_people(person_id, source_scope, label, aliases_json, status, user_overrides_json, version, created_at, updated_at)
+            VALUES (?,?,?,?,?,?,?,?,?)
+          `)
+          const updPerson = db.prepare(`
+            UPDATE mem_people SET source_scope=?, label=?, aliases_json=?, status=?, user_overrides_json=?, version=?, updated_at=?
+            WHERE person_id=?
+          `)
+          for (const r of Array.isArray(mem.mem_people) ? mem.mem_people : []) {
+            if (!r?.person_id) continue
+            const ex = getPerson.get(r.person_id)
+            if (!ex) {
+              insPerson.run(r.person_id, r.source_scope ?? '', r.label ?? '', r.aliases_json ?? '[]', r.status ?? 'candidate', r.user_overrides_json ?? '{}', Number(r.version) || 1, r.created_at || iso(), r.updated_at || iso())
+              memoryApplied += 1
+            } else if (peerNewer(r.updated_at, ex.updated_at, r.version, ex.version)) {
+              updPerson.run(r.source_scope ?? '', r.label ?? '', r.aliases_json ?? '[]', r.status ?? 'candidate', r.user_overrides_json ?? '{}', Math.max(Number(r.version) || 1, Number(ex.version) || 1), r.updated_at || iso(), ex.person_id)
+              memoryApplied += 1
+            }
+          }
+
+          // 4) mem_claims
+          const getClaim = db.prepare('SELECT claim_id, updated_at, version FROM mem_claims WHERE claim_id = ?')
+          const insClaim = db.prepare(`
+            INSERT INTO mem_claims(claim_id, subject_kind, subject_id, domain_id, attribute, claim_kind, value_json, condition_json, condition_text, scope_level, status, supersedes, derived_from_json, observed_at, valid_from, valid_to, version, created_at, updated_at)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+          `)
+          const updClaim = db.prepare(`
+            UPDATE mem_claims SET subject_kind=?, subject_id=?, domain_id=?, attribute=?, claim_kind=?, value_json=?, condition_json=?, condition_text=?, scope_level=?, status=?, supersedes=?, derived_from_json=?, observed_at=?, valid_from=?, valid_to=?, version=?, updated_at=?
+            WHERE claim_id=?
+          `)
+          for (const r of Array.isArray(mem.mem_claims) ? mem.mem_claims : []) {
+            if (!r?.claim_id) continue
+            const ex = getClaim.get(r.claim_id)
+            if (!ex) {
+              insClaim.run(r.claim_id, r.subject_kind, r.subject_id, r.domain_id ?? null, r.attribute, r.claim_kind, r.value_json ?? 'null', r.condition_json ?? null, r.condition_text ?? null, r.scope_level ?? 'subject', r.status ?? 'unverified', r.supersedes ?? null, r.derived_from_json ?? '[]', r.observed_at || iso(), r.valid_from ?? null, r.valid_to ?? null, Number(r.version) || 1, r.created_at || iso(), r.updated_at || iso())
+              memoryApplied += 1
+            } else if (peerNewer(r.updated_at, ex.updated_at, r.version, ex.version)) {
+              updClaim.run(r.subject_kind, r.subject_id, r.domain_id ?? null, r.attribute, r.claim_kind, r.value_json ?? 'null', r.condition_json ?? null, r.condition_text ?? null, r.scope_level ?? 'subject', r.status ?? 'unverified', r.supersedes ?? null, r.derived_from_json ?? '[]', r.observed_at || iso(), r.valid_from ?? null, r.valid_to ?? null, Math.max(Number(r.version) || 1, Number(ex.version) || 1), r.updated_at || iso(), ex.claim_id)
+              memoryApplied += 1
+            }
+          }
+
+          // 5) mem_relations
+          const getRel = db.prepare('SELECT relation_id, updated_at, version FROM mem_relations WHERE relation_id = ?')
+          const insRel = db.prepare(`
+            INSERT INTO mem_relations(relation_id, from_kind, from_id, to_kind, to_id, relation_kind, condition_json, condition_text, outcome, support_ids_json, counter_ids_json, status, version, created_at, updated_at)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+          `)
+          const updRel = db.prepare(`
+            UPDATE mem_relations SET from_kind=?, from_id=?, to_kind=?, to_id=?, relation_kind=?, condition_json=?, condition_text=?, outcome=?, support_ids_json=?, counter_ids_json=?, status=?, version=?, updated_at=?
+            WHERE relation_id=?
+          `)
+          for (const r of Array.isArray(mem.mem_relations) ? mem.mem_relations : []) {
+            if (!r?.relation_id) continue
+            const ex = getRel.get(r.relation_id)
+            if (!ex) {
+              insRel.run(r.relation_id, r.from_kind, r.from_id, r.to_kind, r.to_id, r.relation_kind, r.condition_json ?? null, r.condition_text ?? null, r.outcome ?? null, r.support_ids_json ?? '[]', r.counter_ids_json ?? '[]', r.status ?? 'active', Number(r.version) || 1, r.created_at || iso(), r.updated_at || iso())
+              memoryApplied += 1
+            } else if (peerNewer(r.updated_at, ex.updated_at, r.version, ex.version)) {
+              updRel.run(r.from_kind, r.from_id, r.to_kind, r.to_id, r.relation_kind, r.condition_json ?? null, r.condition_text ?? null, r.outcome ?? null, r.support_ids_json ?? '[]', r.counter_ids_json ?? '[]', r.status ?? 'active', Math.max(Number(r.version) || 1, Number(ex.version) || 1), r.updated_at || iso(), ex.relation_id)
+              memoryApplied += 1
+            }
+          }
+
+          // 6) mem_proposals
+          const getProp = db.prepare('SELECT proposal_id, status, decided_at, created_at FROM mem_proposals WHERE proposal_id = ?')
+          const insProp = db.prepare(`
+            INSERT INTO mem_proposals(proposal_id, session_id, call_id, title, rationale, changes_json, status, applied_change_ids_json, batch_id, created_at, decided_at)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?)
+          `)
+          const updProp = db.prepare(`
+            UPDATE mem_proposals SET title=?, rationale=?, changes_json=?, status=?, applied_change_ids_json=?, batch_id=?, decided_at=?
+            WHERE proposal_id=?
+          `)
+          for (const r of Array.isArray(mem.mem_proposals) ? mem.mem_proposals : []) {
+            if (!r?.proposal_id) continue
+            const ex = getProp.get(r.proposal_id)
+            if (!ex) {
+              insProp.run(r.proposal_id, r.session_id ?? 'synced', r.call_id ?? null, r.title ?? '', r.rationale ?? '', r.changes_json ?? '[]', r.status ?? 'pending', r.applied_change_ids_json ?? '[]', r.batch_id ?? null, r.created_at || iso(), r.decided_at ?? null)
+              memoryApplied += 1
+            } else if (peerNewer(r.decided_at || r.created_at, ex.decided_at || ex.created_at) || (ex.status === 'pending' && r.status && r.status !== 'pending')) {
+              updProp.run(r.title ?? '', r.rationale ?? '', r.changes_json ?? '[]', r.status ?? ex.status, r.applied_change_ids_json ?? '[]', r.batch_id ?? null, r.decided_at ?? null, ex.proposal_id)
+              memoryApplied += 1
+            }
+          }
+
+          // 7) episodes (PK: episode_id, UNIQUE(source_id, source_version, from_seq, to_seq))
+          const getEpById = db.prepare('SELECT episode_id, updated_at, status FROM episodes WHERE episode_id = ?')
+          const getEpBySeq = db.prepare('SELECT episode_id, updated_at, status FROM episodes WHERE source_id = ? AND source_version = ? AND from_seq = ? AND to_seq = ?')
+          const insEp = db.prepare(`
+            INSERT INTO episodes(episode_id, source_id, source_version, from_seq, to_seq, episode_kind, status, title, summary, content_hash, started_at, ended_at, metadata_json, created_at, updated_at)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+          `)
+          const updEp = db.prepare(`
+            UPDATE episodes SET episode_kind=?, status=?, title=?, summary=?, content_hash=?, started_at=?, ended_at=?, metadata_json=?, updated_at=?
+            WHERE episode_id=?
+          `)
+          for (const r of Array.isArray(mem.episodes) ? mem.episodes : []) {
+            if (!r?.episode_id || !r?.source_id) continue
+            const ex = getEpById.get(r.episode_id) ?? getEpBySeq.get(r.source_id, Number(r.source_version) || 1, Number(r.from_seq) || 0, Number(r.to_seq) || 0)
+            if (!ex) {
+              insEp.run(r.episode_id, r.source_id, Number(r.source_version) || 1, Number(r.from_seq) || 0, Number(r.to_seq) || 0, r.episode_kind ?? 'work_session', r.status ?? 'settled', r.title ?? null, r.summary ?? null, r.content_hash ?? '', r.started_at ?? null, r.ended_at ?? null, r.metadata_json ?? '{}', r.created_at || iso(), r.updated_at || iso())
+              memoryApplied += 1
+            } else if (peerNewer(r.updated_at, ex.updated_at) || (ex.status !== 'digested' && r.status === 'digested')) {
+              updEp.run(r.episode_kind ?? 'work_session', r.status ?? ex.status, r.title ?? null, r.summary ?? null, r.content_hash ?? '', r.started_at ?? null, r.ended_at ?? null, r.metadata_json ?? '{}', r.updated_at || iso(), ex.episode_id)
+              memoryApplied += 1
+            }
+          }
+
+          // 8) attention_snapshots, matter_presentations, briefs
+          const getSnap = db.prepare('SELECT snapshot_id FROM attention_snapshots WHERE snapshot_id = ?')
+          const insSnap = db.prepare('INSERT INTO attention_snapshots(snapshot_id, input_fingerprint, payload_json, excluded_summary_json, created_at) VALUES (?,?,?,?,?)')
+          for (const r of Array.isArray(mem.attention_snapshots) ? mem.attention_snapshots : []) {
+            if (!r?.snapshot_id || getSnap.get(r.snapshot_id)) continue
+            insSnap.run(r.snapshot_id, r.input_fingerprint ?? '', r.payload_json ?? '{}', r.excluded_summary_json ?? '[]', r.created_at || iso())
+            memoryApplied += 1
+          }
+
+          const getPres = db.prepare('SELECT matter_id, created_at FROM matter_presentations WHERE matter_id = ?')
+          const upsertPres = db.prepare(`
+            INSERT INTO matter_presentations(matter_id, fingerprint, payload_json, created_at) VALUES (?,?,?,?)
+            ON CONFLICT(matter_id) DO UPDATE SET fingerprint=excluded.fingerprint, payload_json=excluded.payload_json, created_at=excluded.created_at
+          `)
+          for (const r of Array.isArray(mem.matter_presentations) ? mem.matter_presentations : []) {
+            if (!r?.matter_id) continue
+            const ex = getPres.get(r.matter_id)
+            if (!ex || peerNewer(r.created_at, ex.created_at)) {
+              upsertPres.run(r.matter_id, r.fingerprint ?? '', r.payload_json ?? '{}', r.created_at || iso())
+              memoryApplied += 1
+            }
+          }
+
+          const getBrief = db.prepare('SELECT id FROM briefs WHERE id = ?')
+          const insBrief = db.prepare('INSERT INTO briefs(id, slot, day, mode, input_hash, content, payload_json, created_at) VALUES (?,?,?,?,?,?,?,?)')
+          for (const r of Array.isArray(mem.briefs) ? mem.briefs : []) {
+            if (!r?.id || getBrief.get(r.id)) continue
+            insBrief.run(r.id, r.slot ?? 'daily', r.day ?? '', r.mode ?? 'brief', r.input_hash ?? '', r.content ?? '', r.payload_json ?? '{}', r.created_at || iso())
+            memoryApplied += 1
+          }
+
+          // 9) voiceprint_profiles（绝不覆盖本机 sample_audio_path）
+          const getVp = db.prepare('SELECT profile_id, updated_at, sample_audio_path FROM voiceprint_profiles WHERE profile_id = ?')
+          const insVp = db.prepare(`
+            INSERT INTO voiceprint_profiles(profile_id, is_owner, person_id, display_name, relation_to_owner, status, embedding_engine, centroid_json, sample_count, sample_audio_path, created_at, updated_at)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+          `)
+          const updVp = db.prepare(`
+            UPDATE voiceprint_profiles SET is_owner=?, person_id=?, display_name=?, relation_to_owner=?, status=?, embedding_engine=?, centroid_json=?, sample_count=?, updated_at=?
+            WHERE profile_id=?
+          `)
+          for (const r of Array.isArray(mem.voiceprint_profiles) ? mem.voiceprint_profiles : []) {
+            if (!r?.profile_id) continue
+            const ex = getVp.get(r.profile_id)
+            if (!ex) {
+              insVp.run(r.profile_id, Number(r.is_owner ?? 0), r.person_id ?? null, r.display_name ?? '', r.relation_to_owner ?? '', r.status ?? 'active', r.embedding_engine ?? 'unknown', r.centroid_json ?? '[]', Number(r.sample_count) || 1, null, r.created_at || iso(), r.updated_at || iso())
+              memoryApplied += 1
+            } else if (peerNewer(r.updated_at, ex.updated_at)) {
+              updVp.run(Number(r.is_owner ?? 0), r.person_id ?? null, r.display_name ?? '', r.relation_to_owner ?? '', r.status ?? 'active', r.embedding_engine ?? 'unknown', r.centroid_json ?? '[]', Number(r.sample_count) || 1, r.updated_at || iso(), ex.profile_id)
+              memoryApplied += 1
+            }
+          }
+        }
+
+        const td = bundle.todos && typeof bundle.todos === 'object' ? bundle.todos : null
+        if (td) {
+          // 1) daily_todo_templates（保留本地 workspace_path）
+          const getTpl = db.prepare('SELECT template_id, updated_at, workspace_path FROM daily_todo_templates WHERE template_id = ?')
+          const insTpl = db.prepare(`
+            INSERT INTO daily_todo_templates(template_id, owner, generation_mode, title, notes, plan_spec_json, execution_prompt, schedule_time, schedule_days_json, notify_policy, priority, domain_id, matter_id, workspace_path, enabled, sort_order, last_run_day, last_run_at, last_run_status, last_summary, seen_keys_json, created_at, updated_at)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+          `)
+          const updTpl = db.prepare(`
+            UPDATE daily_todo_templates SET owner=?, generation_mode=?, title=?, notes=?, plan_spec_json=?, execution_prompt=?, schedule_time=?, schedule_days_json=?, notify_policy=?, priority=?, domain_id=?, matter_id=?, enabled=?, sort_order=?, last_run_day=?, last_run_at=?, last_run_status=?, last_summary=?, seen_keys_json=?, updated_at=?
+            WHERE template_id=?
+          `)
+          for (const r of Array.isArray(td.daily_todo_templates) ? td.daily_todo_templates : []) {
+            if (!r?.template_id) continue
+            const ex = getTpl.get(r.template_id)
+            if (!ex) {
+              insTpl.run(r.template_id, r.owner ?? 'user', r.generation_mode ?? 'static', r.title ?? '', r.notes ?? '', r.plan_spec_json ?? '{}', r.execution_prompt ?? '', r.schedule_time ?? '09:00', r.schedule_days_json ?? '["mon","tue","wed","thu","fri","sat","sun"]', r.notify_policy ?? 'always', Number(r.priority ?? 1), r.domain_id ?? null, r.matter_id ?? null, null, Number(r.enabled ?? 1), Number(r.sort_order ?? 0), r.last_run_day ?? null, r.last_run_at ?? null, r.last_run_status ?? null, r.last_summary ?? '', r.seen_keys_json ?? '[]', r.created_at || iso(), r.updated_at || iso())
+              todosApplied += 1
+            } else if (peerNewer(r.updated_at, ex.updated_at)) {
+              updTpl.run(r.owner ?? 'user', r.generation_mode ?? 'static', r.title ?? '', r.notes ?? '', r.plan_spec_json ?? '{}', r.execution_prompt ?? '', r.schedule_time ?? '09:00', r.schedule_days_json ?? '["mon","tue","wed","thu","fri","sat","sun"]', r.notify_policy ?? 'always', Number(r.priority ?? 1), r.domain_id ?? null, r.matter_id ?? null, Number(r.enabled ?? 1), Number(r.sort_order ?? 0), r.last_run_day ?? null, r.last_run_at ?? null, r.last_run_status ?? null, r.last_summary ?? '', r.seen_keys_json ?? '[]', r.updated_at || iso(), ex.template_id)
+              todosApplied += 1
+            }
+          }
+
+          // 2) daily_todos（当日总结/手动/计划/例行/助理代办；保留软删除墓碑与本地链接字段）
+          const getTodoById = db.prepare('SELECT todo_id, updated_at, version, deleted, status FROM daily_todos WHERE todo_id = ?')
+          const getRecurringByDayTpl = db.prepare("SELECT todo_id, updated_at, version, deleted, status FROM daily_todos WHERE day = ? AND template_id = ? AND origin = 'recurring'")
+          const insTodo = db.prepare(`
+            INSERT INTO daily_todos(todo_id, day, bucket, origin, template_id, run_id, title, summary, priority, status, phase_text, progress_percent, todo_progress_json, needs_attention, wait_reason, matter_id, domain_id, ticket_id, session_id, workspace_path, callback_key, external_ref, source_ref, evidence_ids_json, metadata_json, pinned, snooze_until, user_locked, deleted, last_callback_at, last_synthesized_at, completed_at, sort_order, version, created_at, updated_at)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+          `)
+          const updTodo = db.prepare(`
+            UPDATE daily_todos SET day=?, bucket=?, origin=?, template_id=?, run_id=?, title=?, summary=?, priority=?, status=?, phase_text=?, progress_percent=?, todo_progress_json=?, needs_attention=?, wait_reason=?, matter_id=?, domain_id=?, callback_key=?, external_ref=?, source_ref=?, evidence_ids_json=?, metadata_json=?, pinned=?, snooze_until=?, user_locked=?, deleted=?, last_callback_at=?, last_synthesized_at=?, completed_at=?, sort_order=?, version=?, updated_at=?
+            WHERE todo_id=?
+          `)
+          const allowedOrigins = new Set(['manual', 'recurring', 'plan_generated', 'assistant_routine', 'auto_hourly', 'external'])
+          for (const r of Array.isArray(td.daily_todos) ? td.daily_todos : []) {
+            if (!r?.todo_id || !allowedOrigins.has(r.origin)) continue
+            const ex = getTodoById.get(r.todo_id)
+              ?? (r.origin === 'recurring' && r.template_id ? getRecurringByDayTpl.get(r.day, r.template_id) : null)
+            if (!ex) {
+              insTodo.run(
+                r.todo_id, r.day, r.bucket ?? 'daily', r.origin, r.template_id ?? null, r.run_id ?? null,
+                r.title ?? '', r.summary ?? '', Number(r.priority ?? 1), r.status ?? 'open',
+                r.phase_text ?? null, r.progress_percent ?? null, r.todo_progress_json ?? null,
+                Number(r.needs_attention ?? 0), r.wait_reason ?? null, r.matter_id ?? null, r.domain_id ?? null,
+                null, null, null,
+                r.callback_key ?? null, r.external_ref ?? null, r.source_ref ?? null,
+                r.evidence_ids_json ?? '[]', r.metadata_json ?? '{}', Number(r.pinned ?? 0),
+                r.snooze_until ?? null, Number(r.user_locked ?? 0), Number(r.deleted ?? 0),
+                r.last_callback_at ?? null, r.last_synthesized_at ?? null, r.completed_at ?? null,
+                Number(r.sort_order ?? 0), Number(r.version) || 1, r.created_at || iso(), r.updated_at || iso(),
+              )
+              todosApplied += 1
+            } else {
+              const peerWins = peerNewer(r.updated_at, ex.updated_at, r.version, ex.version)
+                || (String(r.updated_at ?? '') === String(ex.updated_at ?? '') && Number(r.deleted ?? 0) > Number(ex.deleted ?? 0))
+              if (peerWins) {
+                updTodo.run(
+                  r.day, r.bucket ?? 'daily', r.origin, r.template_id ?? null, r.run_id ?? null,
+                  r.title ?? '', r.summary ?? '', Number(r.priority ?? 1), r.status ?? 'open',
+                  r.phase_text ?? null, r.progress_percent ?? null, r.todo_progress_json ?? null,
+                  Number(r.needs_attention ?? 0), r.wait_reason ?? null, r.matter_id ?? null, r.domain_id ?? null,
+                  r.callback_key ?? null, r.external_ref ?? null, r.source_ref ?? null,
+                  r.evidence_ids_json ?? '[]', r.metadata_json ?? '{}', Number(r.pinned ?? 0),
+                  r.snooze_until ?? null, Number(r.user_locked ?? 0), Number(r.deleted ?? 0),
+                  r.last_callback_at ?? null, r.last_synthesized_at ?? null, r.completed_at ?? null,
+                  Number(r.sort_order ?? 0), Math.max(Number(r.version) || 1, Number(ex.version) || 1), r.updated_at || iso(),
+                  ex.todo_id,
+                )
+                todosApplied += 1
+              }
+            }
+          }
+
+          // 3) daily_routine_runs
+          const getRun = db.prepare('SELECT run_id, finished_at, started_at, status FROM daily_routine_runs WHERE run_id = ?')
+          const insRun = db.prepare(`
+            INSERT INTO daily_routine_runs(run_id, template_id, owner, day, status, session_id, todo_id, has_new_findings, headline, report_markdown, items_json, error_message, started_at, finished_at)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+          `)
+          const updRun = db.prepare(`
+            UPDATE daily_routine_runs SET status=?, todo_id=?, has_new_findings=?, headline=?, report_markdown=?, items_json=?, error_message=?, finished_at=?
+            WHERE run_id=?
+          `)
+          for (const r of Array.isArray(td.daily_routine_runs) ? td.daily_routine_runs : []) {
+            if (!r?.run_id || !r?.template_id) continue
+            const ex = getRun.get(r.run_id)
+            if (!ex) {
+              insRun.run(r.run_id, r.template_id, r.owner ?? 'assistant', r.day ?? '', r.status ?? 'completed', null, r.todo_id ?? null, Number(r.has_new_findings ?? 0), r.headline ?? '', r.report_markdown ?? '', r.items_json ?? '[]', r.error_message ?? null, r.started_at || iso(), r.finished_at ?? null)
+              todosApplied += 1
+            } else if (peerNewer(r.finished_at || r.started_at, ex.finished_at || ex.started_at)) {
+              updRun.run(r.status ?? ex.status, r.todo_id ?? null, Number(r.has_new_findings ?? 0), r.headline ?? '', r.report_markdown ?? '', r.items_json ?? '[]', r.error_message ?? null, r.finished_at ?? null, ex.run_id)
+              todosApplied += 1
+            }
+          }
+
+          // 4) meta: nextStepPlan & user feedback
+          const peerPlan = td.meta?.daily_todo_next_step_plan_v1
+          if (peerPlan && typeof peerPlan === 'object' && peerPlan.day) {
+            const localPlan = getMeta('daily_todo_next_step_plan_v1', null)
+            const localDay = String(localPlan?.day ?? '')
+            const peerDay = String(peerPlan.day ?? '')
+            if (!localPlan || peerDay > localDay || (peerDay === localDay && String(peerPlan.generatedAt ?? '') > String(localPlan.generatedAt ?? ''))) {
+              db.prepare('INSERT INTO meta(key, value, updated_at) VALUES (?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at')
+                .run('daily_todo_next_step_plan_v1', JSON.stringify(peerPlan), iso())
+              todosApplied += 1
+            }
+          }
+
+          const peerFeedback = Array.isArray(td.meta?.daily_todo_feedback_v1) ? td.meta.daily_todo_feedback_v1 : []
+          if (peerFeedback.length > 0) {
+            const localFeedback = getMeta('daily_todo_feedback_v1', [])
+            const localList = Array.isArray(localFeedback) ? localFeedback : []
+            const byKey = new Map()
+            for (const item of [...localList, ...peerFeedback]) {
+              if (!item || typeof item !== 'object') continue
+              const k = `${item.day ?? ''}|${item.targetId ?? item.todoId ?? ''}|${item.action ?? ''}|${item.at ?? ''}`
+              if (!byKey.has(k)) byKey.set(k, item)
+            }
+            if (byKey.size > localList.length) {
+              const merged = [...byKey.values()]
+                .sort((a, b) => String(a.at ?? '').localeCompare(String(b.at ?? '')))
+                .slice(-200)
+              db.prepare('INSERT INTO meta(key, value, updated_at) VALUES (?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at')
+                .run('daily_todo_feedback_v1', JSON.stringify(merged), iso())
+              todosApplied += 1
+            }
+          }
+
+          // 5) sharedLifeContext（仅同步 lifeContext 文案，绝不覆盖任何本机路径或模型配置）
+          const peerLife = td.sharedLifeContext
+          if (peerLife && typeof peerLife.value === 'string') {
+            const row = db.prepare('SELECT settings_json FROM state WHERE id = 1').get()
+            const curRaw = parseJson(row?.settings_json, {}) ?? {}
+            const localVal = String(curRaw.dailyTodo?.lifeContext ?? '')
+            const localTs = String(getMeta('life_context_updated_at', '') ?? '')
+            const shouldAdopt = (peerLife.value && !localVal)
+              || (peerLife.updatedAt && peerLife.updatedAt > localTs && peerLife.value !== localVal)
+            if (shouldAdopt) {
+              const nextRaw = {
+                ...curRaw,
+                dailyTodo: {
+                  ...(curRaw.dailyTodo ?? {}),
+                  lifeContext: peerLife.value,
+                },
+              }
+              db.prepare('UPDATE state SET settings_json = ? WHERE id = 1').run(JSON.stringify(nextRaw))
+              db.prepare('INSERT INTO meta(key, value, updated_at) VALUES (?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at')
+                .run('life_context_updated_at', JSON.stringify(peerLife.updatedAt || iso()), iso())
+              todosApplied += 1
+            }
+          }
+        }
+
+        if (memoryApplied + todosApplied > 0) {
+          bumpRevision()
+        }
+      } finally {
+        db.exec('PRAGMA foreign_keys = ON')
+      }
+    })
+
+    return {
+      changed: memoryApplied + todosApplied,
+      memoryApplied,
+      todosApplied,
+    }
+  }
+
   // ------------------------------------------------------------ 逐调用遥测账本（llm_usage_ledger）
 
   function recordUsageLedger(entry) {
@@ -8049,7 +8724,11 @@ export function createMemoryStore({ filePath = ':memory:', logger = console, now
     settings,
     updateSettings,
     binding,
+    bindingRevision,
     setBinding,
+    listAssistantSessions,
+    saveAssistantSessions,
+    assistantSessionIds,
     references,
     saveReferences,
     getMeta,
@@ -8264,6 +8943,8 @@ export function createMemoryStore({ filePath = ':memory:', logger = console, now
     importInfraTopologyData,
     exportInfraTopologyData,
     vacuumBackupTo,
+    exportMemoryAndTodosSyncBundle,
+    mergeMemoryAndTodosSyncBundle,
     // Telemetry ledger
     recordUsageLedger,
     updateUsageDelta,

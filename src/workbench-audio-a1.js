@@ -280,6 +280,7 @@ export function createA1BleAudioProvider({
     let activeStreamId = null
     let activeStreamFid = null
     let activeStreamFirstFrameSeen = false
+    let lastPcmChunkKey = ''
     let lastPcmHeartbeatWallMs = 0
     let supportedCommands = new Set()
 
@@ -595,6 +596,7 @@ export function createA1BleAudioProvider({
           activeStreamId = streamId
           activeStreamFid = fid != null ? Number(fid) : null
           activeStreamFirstFrameSeen = false
+          lastPcmChunkKey = ''
           lastPcmHeartbeatWallMs = 0
           devState.connected = true
           devState.streaming = true
@@ -641,6 +643,11 @@ export function createA1BleAudioProvider({
         case 'pcm_chunk': {
           const streamId = String(msg.streamId || activeStreamId || '')
           if (!streamId || !msg.pcmBase64) break
+          if (msg.seq != null && msg.startMs != null) {
+            const chunkKey = `${streamId}:${msg.seq}:${msg.startMs}:${msg.durationMs ?? ''}`
+            if (chunkKey === lastPcmChunkKey) break
+            lastPcmChunkKey = chunkKey
+          }
           const nowMs = now()
           devState.connected = true
           devState.streaming = true
@@ -689,6 +696,7 @@ export function createA1BleAudioProvider({
             activeStreamId = null
             activeStreamFid = null
             activeStreamFirstFrameSeen = false
+            lastPcmChunkKey = ''
           }
           devState.streaming = false
           devState.state = devState.connected ? 'connected' : 'scanning'

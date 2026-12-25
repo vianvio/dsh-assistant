@@ -210,6 +210,15 @@ public final class MacAudioEngine {
         systemLoopback.status
     }
 
+    public func updateSystemAudioFilter(excludeMusicApps: Bool, excludedBundleIds: [String]?) -> MacSystemAudioStatus {
+        systemLoopback.updateProcessFilter(enabled: excludeMusicApps, blacklist: excludedBundleIds)
+    }
+
+    public var onSystemAudioFilterChanged: ((MacSystemAudioStatus) -> Void)? {
+        get { systemLoopback.onFilterStatusChanged }
+        set { systemLoopback.onFilterStatusChanged = newValue }
+    }
+
     public var vadActive: Bool {
         withSnapshotLock { mirroredVadActive }
     }

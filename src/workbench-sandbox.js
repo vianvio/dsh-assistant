@@ -258,6 +258,7 @@ function buildDockerManifest({ taskId, slug, sandboxVersion, image = 'node:22-al
 export function createSandboxEngine({
   store,
   assistantWorkspaceDir = '',
+  resolveAssistantWorkspace = null,
   topologyPath = '',
   logger = console,
   now = () => Date.now(),
@@ -268,6 +269,16 @@ export function createSandboxEngine({
 
   function resolveTopologyPath() {
     if (topologyPath) return String(topologyPath).trim()
+    const dynamicDir = typeof resolveAssistantWorkspace === 'function' ? String(resolveAssistantWorkspace() || '').trim() : ''
+    if (dynamicDir) return join(dynamicDir, TOPOLOGY_FILENAME)
+    if (assistantWorkspaceDir) return join(String(assistantWorkspaceDir).trim(), TOPOLOGY_FILENAME)
+    if (store.filePath && store.filePath !== ':memory:') {
+      return join(dirname(store.filePath), '.assistant-workspace', TOPOLOGY_FILENAME)
+    }
+    return ''
+  }
+
+  function resolveFallbackSeedTopologyPath() {
     if (assistantWorkspaceDir) return join(String(assistantWorkspaceDir).trim(), TOPOLOGY_FILENAME)
     if (store.filePath && store.filePath !== ':memory:') {
       return join(dirname(store.filePath), '.assistant-workspace', TOPOLOGY_FILENAME)
@@ -286,7 +297,11 @@ export function createSandboxEngine({
       && existingTasks.length === 0
       && existingProfiles.length === 0
 
-    const file = resolveTopologyPath()
+    const primaryFile = resolveTopologyPath()
+    const fallbackFile = resolveFallbackSeedTopologyPath()
+    const file = (primaryFile && existsSync(primaryFile))
+      ? primaryFile
+      : ((fallbackFile && existsSync(fallbackFile)) ? fallbackFile : primaryFile)
     let importedFromFile = null
     if (isAllEmpty && file && existsSync(file)) {
       try {

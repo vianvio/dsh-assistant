@@ -53,6 +53,7 @@ dsh plugin --profile desktop add link:$HOME/dsh-assistant
 | `~/.dsh/profiles/<profile>/dsh-assistant/workbench.sqlite` | 工作台三层记忆库（L1/L2/L3）、今日待办、声纹、沙箱与运维台账 | 自动创建 |
 | `~/.dsh/profiles/<profile>/dsh-assistant/.assistant-workspace` | 专属小助理会话固定隐藏目录（含自动维护的 `AGENTS.md`） | 自动创建并永久排除采集 |
 | `$DSH_HOME/dsh-assistant/layout.json` | 桌面宠物窗口位置与配色布局 | 自动保存 |
+| `$DSH_HOME/dsh-assistant/skins/` | 自定义宠物形象包与序列帧素材目录 | 见 [自定义形象指南](pet-skin-guide.md) |
 | `$DSH_HOME/profiles/<profile>/cordis.patch.yml` | 宠物偏好设置（`dsh-assistant` 段） | 由 DSH 设置服务托管 |
 | `~/.cache/dsh-assistant/asr-venv/bin/python` | 本地 Apple Silicon MLX ASR 虚拟环境（可选） | 见 3.1 节 |
 | `~/.cache/dsh-assistant/models/` | 自动缓存的 Silero VAD v5 / 3D-Speaker ONNX 声纹模型 | 首次转写自动下载 |
@@ -63,7 +64,14 @@ dsh plugin --profile desktop add link:$HOME/dsh-assistant
 
 ## 3. 按需开启可选扩展能力
 
-在工作台右上角 **「设置」** 中，配置分为 **「工作区 / 语音与设备 / 分析模型」** 三页；运维统计、Token 预算、熔断器与全量重建位于顶栏 **「用量与运维」**。
+工作台右上角的 **「设置」** 包含 **「工作区」「语音与设备」「分析模型」** 三类常规设置。切换分类会保留草稿，点击底部「保存」可一次提交这三类改动。运维统计、Token 预算、熔断器与全量重建位于顶栏 **「用量与运维」**。
+
+「设置」菜单还可打开两个独立页面。打开后，可通过工作台顶栏在这两页和「记忆图谱」之间切换。
+
+- 在 **「来源与同步 → 来源概览」** 点击「同步会话和录音」，即可分别查看两类来源的结果。只需更新一类时，点击「工作区会话」里的「同步会话」或进入「录音与转写」点击「同步录音」。在「听觉与转录」查看设备与实时转录，在「声纹确认」试听并标记说话人。「整理记录」显示近期处理的内容，云端备份在「算力与沙箱」中单独操作。
+- 在 **「记忆设置 → 模式与范围」** 选择记忆模式，按需开启精修录音同步和代码工作区联合检索。在「模型服务」配置 novaMemory 使用的模型，最后点击「保存记忆设置」。兑换配对码会立即绑定服务，放弃草稿不会取消绑定。未安装或暂停 novaMemory 时，小助理仍使用内置记忆。可在「运行状态」核对生效模式和同步情况。
+
+在 **「设置 → 工作区 → 待办整理规则」** 可设置整理间隔（5–360 分钟）、静默时段、未完成的手动任务是否顺延，以及是否跟踪活跃会话。也可以点击「今日待办」下方的时间提示直接进入。静默时段支持跨午夜，此时自动整理、动态计划和助理代办都会暂停。单独关闭「定时整理今日待办」仍会保留计划和代办的定时执行。
 
 ### 3.1 本地 Apple Silicon 语音转写与声纹（MLX ASR，零云端额度）
 
@@ -186,6 +194,7 @@ export DSH_EAR_SECRET_PATH="$HOME/.config/dsh-assistant/ear-remote.json"
 
 在 DSH 设置 → **「DSH小助手」** 中调整，或写在 `$DSH_HOME/profiles/<profile>/cordis.patch.yml` 的 `dsh-assistant.config` 段：
 - `enabled`（默认 `true`）：开关桌面悬浮窗
+- `skin`（默认 `builtin`）/ `skinPath`（默认空）：自定义宠物形象包 ID 或外部序列帧目录路径；支持在设置页「宠物形象与动画」中克隆/新建/上传序列帧并实时热切换与试播，详见 **[桌面宠物自定义形象指南](pet-skin-guide.md)**
 - `scale`（默认 `0.4`，范围 `0.15–2.0`）：缩放比例（右键菜单支持 `40% / 55% / 70% / 100%` 快切）
 - `bubbleEnabled`（默认 `true`）/ `bubbleTheme`（`light` | `dark`）：状态气泡与明暗配色
 - `reducedMotion` / `soundEnabled` / `includeSubagents`（默认均 `false`）

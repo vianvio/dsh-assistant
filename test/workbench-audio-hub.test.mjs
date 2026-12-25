@@ -20,6 +20,7 @@ import { createCapture } from '../src/workbench-capture.js'
 import { createWorkbenchCore } from '../src/workbench-core.js'
 import { createWorkbenchHandler } from '../src/workbench-endpoint.js'
 import { registerWorkbenchTools } from '../src/workbench-tools.js'
+import { waitFor } from './helpers/pet-harness.mjs'
 import {
   buildA1DedupKeys,
   defineAudioSourceProvider,
@@ -1034,9 +1035,9 @@ test('Loopback push endpoints + extended dsh_assistant_recordings tool + AGENTS.
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ reason: 'test_done' }),
     })).json()
-    await waitTick(160)
-    const topbarAfterStop = container.walk((n) => n.tagName === 'BUTTON').find((b) => b.dataset?.liveTranscriptEntry === 'true')
-    assert.equal(topbarAfterStop?.dataset?.listening, 'false', '推流结束后顶栏入口应恢复非收音态')
+    const topbarAfterStop = () => container.walk((n) => n.tagName === 'BUTTON').find((b) => b.dataset?.liveTranscriptEntry === 'true')
+    assert.ok(await waitFor(() => topbarAfterStop()?.dataset?.listening === 'false', { timeoutMs: 1500 }),
+      '推流结束后顶栏入口应恢复非收音态')
 
     const finalTxt = container.textContent
     for (const banned of ['0 LLM', 'user_calibration', 'L1 ', 'L2 ', 'L3 ']) {

@@ -939,7 +939,7 @@ test('First-time onboarding guide: configures dedicated assistantWorkspacePath, 
     await waitTick(40)
     assert.equal(container.walk((n) => n.getAttribute('role') === 'dialog' && n.getAttribute('aria-label') === '初始配置').length, 1)
 
-    // 4) 注入原生 mountWorkspacePicker + mountModelSelector 后：设置与引导弹窗均复用原生组件且正常释放
+    // 4) 注入原生 mountWorkspacePicker 后：设置→工作区复用 2 处原生项目选择器（自定义小助理路径 + 业务白名单），保存生效且关闭时完整释放
     disposeView()
     const pickerMounts = []
     let disposedCount = 0
@@ -949,7 +949,8 @@ test('First-time onboarding guide: configures dedicated assistantWorkspacePath, 
         pickerMounts.push(opts)
         const trigger = document.createElement('button')
         trigger.textContent = `原生选择器:${opts.placeholder}`
-        trigger.addEventListener('click', () => opts.onChange('/Users/example/picked-via-dsh'))
+        const picked = opts.mode === 'single' ? customAssistantDir : '/Users/example/picked-via-dsh'
+        trigger.addEventListener('click', () => opts.onChange(picked))
         slotEl.append(trigger)
         return { isMenuOpen: () => false, dispose() { disposedCount += 1 } }
       },
@@ -958,7 +959,29 @@ test('First-time onboarding guide: configures dedicated assistantWorkspacePath, 
     const settingsBtn2 = container2.walk((n) => n.tagName === 'BUTTON' && String(n.getAttribute('aria-label') || '') === '设置')[0]
     settingsBtn2.click()
     await waitTick(40)
-    assert.equal(pickerMounts.length, 1, '设置→数据源仅保留业务目录白名单 1 处原生项目选择器')
+    assert.equal(pickerMounts.length, 2, '设置→工作区应提供小助理默认会话路径 + 业务目录白名单 2 处原生项目选择器')
+    assert.equal(pickerMounts.some((p) => p.mode === 'single' && p.registerWorkspace === false), true)
+    assert.equal(pickerMounts.some((p) => p.mode === 'add' && p.registerWorkspace === false), true)
+
+    // 4a) 自定义小助理默认会话路径并保存：自动创建目录并切换专属会话
+    const assistantPickerBtn = container2.walk((n) => n.tagName === 'BUTTON' && n.textContent.includes('选择自定义小助理目录'))[0]
+    assert.ok(assistantPickerBtn)
+    assistantPickerBtn.click()
+    await waitTick(20)
+    const saveSettingsBtn = container2.walk((n) => n.tagName === 'BUTTON' && n.textContent === '保存')[0]
+    assert.ok(saveSettingsBtn)
+    saveSettingsBtn.click()
+    await waitTick(140)
+    assert.equal(store.settings().assistantWorkspacePath, customAssistantDir, '保存后应持久化自定义小助理会话路径')
+    assert.equal(existsSync(customAssistantDir), true, '自定义小助理目录应自动创建')
+    assert.equal(createdSessions.length, 2, '切换自定义路径后应自动创建新的专属小助理会话')
+    assert.equal(createdSessions[1].cwd, customAssistantDir)
+    assert.equal(store.binding()?.cwd, customAssistantDir)
+
+    // 4b) 重新打开设置测试业务白名单选择器 + 取消放弃修改 + 完整释放选择器实例
+    const settingsBtn3 = container2.walk((n) => n.tagName === 'BUTTON' && String(n.getAttribute('aria-label') || '') === '设置')[0]
+    settingsBtn3.click()
+    await waitTick(40)
     const triggerBtn = container2.walk((n) => n.tagName === 'BUTTON' && n.textContent.includes('添加业务项目'))[0]
     assert.ok(triggerBtn)
     triggerBtn.click()
@@ -966,6 +989,9 @@ test('First-time onboarding guide: configures dedicated assistantWorkspacePath, 
     assert.equal(container2.textContent.includes('picked-via-dsh'), true)
     const closeSettingsBtn = container2.walk((n) => n.tagName === 'BUTTON' && n.textContent === '取消')[0]
     closeSettingsBtn.click()
+    const discardBtn = container2.walk((n) => n.tagName === 'BUTTON' && n.textContent === '放弃修改')[0]
+    assert.ok(discardBtn, '添加目录后取消，应先提示放弃修改')
+    discardBtn.click()
     await waitTick(20)
     assert.equal(disposedCount, pickerMounts.length, '关闭弹窗时应完整释放所有原生项目选择器实例')
   } finally {

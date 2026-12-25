@@ -3,7 +3,7 @@ import Foundation
 
 /// 启动参数：
 ///   --headless          只跑协议、不建窗口（自检 / CI 用，走 PetHeadless）
-///   --manifest <path>   指定素材清单
+///   --manifest <path>   指定素材清单或形象目录
 ///   --layout <path>     指定布局文件
 struct LaunchOptions {
     var headless = false
@@ -31,35 +31,55 @@ private extension Array {
     func dropFirstOrEmpty() -> [Element] { isEmpty ? [] : Array(dropFirst()) }
 }
 
-private func locateManifest(explicit: String?) -> URL? {
-    if let explicit, FileManager.default.fileExists(atPath: explicit) {
-        return URL(fileURLWithPath: explicit)
+private func resolveManifestTarget(at path: String) -> URL? {
+    let fm = FileManager.default
+    var isDir: ObjCBool = false
+    guard fm.fileExists(atPath: path, isDirectory: &isDir) else { return nil }
+    let url = URL(fileURLWithPath: path)
+    if isDir.boolValue {
+        for name in PetManifest.manifestFileNames {
+            let candidate = url.appendingPathComponent(name)
+            if fm.fileExists(atPath: candidate.path) { return candidate }
+        }
+        return url
     }
-    if let env = ProcessInfo.processInfo.environment["DSH_ASSISTANT_ASSET_ROOT"], !env.isEmpty {
-        let candidate = URL(fileURLWithPath: env).appendingPathComponent("pet-manifest.json")
-        if FileManager.default.fileExists(atPath: candidate.path) { return candidate }
-    }
+    return url
+}
+
+private func locateBuiltinManifest() -> URL? {
+    let fm = FileManager.default
     if let resources = Bundle.main.resourceURL {
-        let candidate = resources.appendingPathComponent("pet-manifest.json")
-        if FileManager.default.fileExists(atPath: candidate.path) { return candidate }
+        for name in PetManifest.manifestFileNames {
+            let candidate = resources.appendingPathComponent(name)
+            if fm.fileExists(atPath: candidate.path) { return candidate }
+        }
     }
     // 开发态：从可执行文件往上找 assets/pack
     var directory = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
     for _ in 0..<8 {
         let candidate = directory.appendingPathComponent("assets/pack/pet-manifest.json")
-        if FileManager.default.fileExists(atPath: candidate.path) { return candidate }
+        if fm.fileExists(atPath: candidate.path) { return candidate }
         directory = directory.deletingLastPathComponent()
     }
     return nil
 }
 
+private func locateManifest(explicit: String?, builtin: URL?) -> URL? {
+    if let explicit, let resolved = resolveManifestTarget(at: explicit) {
+        return resolved
+    }
+    if let env = ProcessInfo.processInfo.environment["DSH_ASSISTANT_ASSET_ROOT"], !env.isEmpty,
+       let resolved = resolveManifestTarget(at: env) {
+        return resolved
+    }
+    return builtin
+}
+
 /// 逐行读 stdin，把每条消息交给 handler；handler 返回 false 即退出。
 private func runProtocolLoop(_ handle: ([String: Any]) -> Bool) -> Never {
-    // ready 必须最先发出，且带 v（宿主按 v 校验，缺了整条会被丢掉 —— 握手就永远不成立）
     PetProtocol.write(["kind": "ready"])
     while let line = readLine() {
         guard let message = PetProtocol.decode(line) else {
-            // 空行忽略；其它脏输入回一条 error，方便宿主定位
             if !line.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 PetProtocol.write(["kind": "error", "message": "invalid json"])
             }
@@ -73,24 +93,31 @@ private func runProtocolLoop(_ handle: ([String: Any]) -> Bool) -> Never {
 // MARK: - 启动
 
 let options = LaunchOptions.parse(Array(CommandLine.arguments.dropFirst()))
+let builtinManifestURL = locateBuiltinManifest()
 
-guard let manifestURL = locateManifest(explicit: options.manifestPath) else {
+guard let manifestURL = locateManifest(explicit: options.manifestPath, builtin: builtinManifestURL) else {
     FileHandle.standardError.write(Data("dsh-assistant: pet-manifest.json not found (pass --manifest or set DSH_ASSISTANT_ASSET_ROOT)\n".utf8))
     exit(2)
 }
 
 let loaded: (manifest: PetManifest, root: URL)
 do {
-    loaded = try PetManifest.load(from: manifestURL)
+    loaded = try PetManifest.load(from: manifestURL, fallbackManifestURL: builtinManifestURL)
 } catch {
-    FileHandle.standardError.write(Data("dsh-assistant: \(error)\n".utf8))
-    exit(2)
+    if let builtinManifestURL, builtinManifestURL.standardizedFileURL != manifestURL.standardizedFileURL,
+       let fallback = try? PetManifest.load(from: builtinManifestURL, fallbackManifestURL: nil) {
+        FileHandle.standardError.write(Data("dsh-assistant: \(error); falling back to builtin pack\n".utf8))
+        loaded = fallback
+    } else {
+        FileHandle.standardError.write(Data("dsh-assistant: \(error)\n".utf8))
+        exit(2)
+    }
 }
 
 let layoutStore = PetLayoutStore(url: options.layoutPath.map { URL(fileURLWithPath: $0) })
 
 if options.headless {
-    let headless = PetHeadless(manifest: loaded.manifest, layout: layoutStore)
+    let headless = PetHeadless(manifest: loaded.manifest, layout: layoutStore, builtinManifestURL: builtinManifestURL)
     runProtocolLoop { headless.apply($0) }
 }
 
@@ -99,7 +126,12 @@ if options.headless {
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
 
-let controller = PetController(manifest: loaded.manifest, root: loaded.root, layout: layoutStore)
+let controller = PetController(
+    manifest: loaded.manifest,
+    root: loaded.root,
+    layout: layoutStore,
+    builtinManifestURL: builtinManifestURL
+)
 controller.start()
 
 // stdin 读取放后台队列，UI 变更回主线程串行执行（动画状态因此只有一个写入者）

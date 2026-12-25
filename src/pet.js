@@ -13,10 +13,11 @@
 import { PetProcess, defaultAssetRoot, helperAvailable, resolveHelperPath } from './pet-process.js'
 import { PetReducer } from './pet-reducer.js'
 import { sessionId } from './events.js'
-import { INTERACTIONS, createPatTracker, interactionMessage, zoneToAction } from './pet-interactions.js'
+import { INTERACTIONS, MIN_INTERACTION_MS, createPatTracker, interactionMessage, zoneToAction } from './pet-interactions.js'
 import { PetMessageKind, PetState, createMessage } from './protocol.js'
 import { noticeMessage } from './pet-reducer.js'
 import { NATIVE_FIELDS, WRITABLE_FIELDS, normalizeField } from './pet-settings.js'
+import { BUILTIN_SKIN_ID, ENV_SKIN_ID, EXTERNAL_SKIN_ID, createSkinManager } from './pet-skins.js'
 import { createWindowRaiser } from './pet-window.js'
 import { resolveEventBus } from './dsh-context.js'
 
@@ -32,14 +33,30 @@ import { resolveEventBus } from './dsh-context.js'
  * @param {() => boolean} [options.raiseWindow] 把 DSH 窗口抬到最前（默认见 pet-window.js；测试可注入）
  * @returns {PetHandle}
  */
-export function mountPet({ ctx, settings, eventCtx, logger = console, tuning = {}, raiseWindow, isIgnoredSession = null } = {}) {
+export function mountPet({
+  ctx,
+  settings,
+  eventCtx,
+  logger = console,
+  tuning = {},
+  raiseWindow,
+  isIgnoredSession = null,
+  assistant = null,
+} = {}) {
   if (!settings) throw new TypeError('mountPet 需要 settings 作用域（见 createSettingsScope）')
   const raise = raiseWindow ?? createWindowRaiser(logger)
 
   let process
   let reducer
+  const skinManager = tuning.skinManager ?? createSkinManager({ logger })
+  let activeSkin = skinManager.resolveActiveSkin(settings.get())
+  let lastSkinKey = skinSelectionKey(settings.get())
+  let previewRestoreTimer
   // 客户端当前正在查看的会话；独立于 helper，关闭再开启小助理时仍然有效。
   let viewedSessionId = null
+  // 最近同步到原生端的小助理会话列表快照（用于 helper 重启补发与菜单展示）
+  let assistantSessions = null
+  let assistantSessionsSignature = ''
   /**
    * 这一次 ready 是不是"进程刚起来的那一次"。
    *
@@ -48,6 +65,86 @@ export function mountPet({ ctx, settings, eventCtx, logger = console, tuning = {
    * 它是个空进程：没有排队消息要补的时候，桌面上的气泡会一直空着。
    */
   let readyOnce = false
+
+  const cancelPreviewRestore = () => {
+    if (!previewRestoreTimer) return
+    clearTimeout(previewRestoreTimer)
+    previewRestoreTimer = undefined
+  }
+
+  const buildSkinsListMessage = (current) => {
+    const items = skinManager.listSkins().map((s) => ({
+      id: s.id,
+      name: s.name,
+      builtin: Boolean(s.builtin),
+    }))
+    if (current?.id === EXTERNAL_SKIN_ID) {
+      items.push({ id: EXTERNAL_SKIN_ID, name: `外部目录：${current.name}`, builtin: false })
+    } else if (current?.id === ENV_SKIN_ID) {
+      items.push({ id: ENV_SKIN_ID, name: `环境变量：${current.name}`, builtin: false })
+    }
+    return createMessage(PetMessageKind.SKINS, {
+      active: current?.id ?? BUILTIN_SKIN_ID,
+      skins: items,
+    })
+  }
+
+  const buildSkinMessage = (target) => createMessage(PetMessageKind.SKIN, {
+    id: target.id,
+    manifestPath: target.manifestPath,
+    fallbackManifestPath: target.fallbackManifestPath ?? skinManager.builtinManifestPath,
+    ...(target.selfName ? { selfName: target.selfName } : {}),
+  })
+
+  const syncSkins = ({ sendSkin = true, forceReload = false } = {}) => {
+    cancelPreviewRestore()
+    const resolved = settings.get()
+    activeSkin = skinManager.resolveActiveSkin(resolved)
+    lastSkinKey = skinSelectionKey(resolved)
+    if (!process) return activeSkin
+    process.send(buildSkinsListMessage(activeSkin))
+    if (sendSkin && (forceReload || activeSkin.id !== BUILTIN_SKIN_ID)) {
+      process.send(buildSkinMessage(activeSkin))
+    }
+    return activeSkin
+  }
+
+  const normalizeAssistantSessions = (raw) => {
+    if (!raw || typeof raw !== 'object') return null
+    const list = Array.isArray(raw.sessions) ? raw.sessions : []
+    const sessions = list
+      .filter((item) => item && typeof item.sessionId === 'string' && item.sessionId.trim())
+      .map((item) => ({
+        sessionId: item.sessionId.trim(),
+        title: String(item.title ?? '小助理').trim().slice(0, 60) || '小助理',
+        status: String(item.status ?? 'idle'),
+        busy: Boolean(item.busy),
+        blank: Boolean(item.blank),
+        active: Boolean(item.active),
+        recent: Boolean(item.recent),
+      }))
+    return {
+      activeSessionId: typeof raw.activeSessionId === 'string' && raw.activeSessionId.trim()
+        ? raw.activeSessionId.trim()
+        : (sessions[0]?.sessionId ?? null),
+      recentSessionId: typeof raw.recentSessionId === 'string' && raw.recentSessionId.trim()
+        ? raw.recentSessionId.trim()
+        : (sessions.find((item) => item.recent)?.sessionId ?? sessions[0]?.sessionId ?? null),
+      sessions,
+    }
+  }
+
+  const syncAssistantSessions = (raw, { force = false } = {}) => {
+    const normalized = normalizeAssistantSessions(raw)
+    if (!normalized) return false
+    const signature = JSON.stringify(normalized)
+    assistantSessions = normalized
+    if (!process) return false
+    if (!force && signature === assistantSessionsSignature) return true
+    assistantSessionsSignature = signature
+    process.send(createMessage(PetMessageKind.SESSIONS, normalized))
+    return true
+  }
 
   const startProcess = (resolved) => {
     if (resolved.enabled === false) {
@@ -78,9 +175,16 @@ export function mountPet({ ctx, settings, eventCtx, logger = console, tuning = {
         logger.info?.('dsh-assistant: helper 重新就绪，已补发当前画面')
         process.send(configMessage(settings.get(), settings))
         process.send(createMessage(PetMessageKind.HELLO, {
-          label: '桌面宠物',
+          label: activeSkin?.selfName || '桌面宠物',
           version: tuning.version ?? '0.0.0',
         }))
+        syncSkins({ sendSkin: true, forceReload: false })
+        const latestSessions = assistantSessions ?? normalizeAssistantSessions(assistant?.getSessions?.())
+        if (latestSessions) {
+          assistantSessions = latestSessions
+          assistantSessionsSignature = JSON.stringify(latestSessions)
+          process.send(createMessage(PetMessageKind.SESSIONS, latestSessions))
+        }
         // 快照自己去重，这里强制要一份：没有跑着的项目时它给的就是待机文案
         for (const message of reducer?.snapshot?.() ?? []) process.send(message)
       },
@@ -88,12 +192,24 @@ export function mountPet({ ctx, settings, eventCtx, logger = console, tuning = {
     reducer = new PetReducer({ includeSubagents: resolved.includeSubagents })
     process.options.onMessage = (message) => handleHelperMessage(message)
     process.start()
-    // 先把配置与首帧状态发出去，helper 就绪后会按顺序补发
+    // 先把配置、形象与首帧状态发出去，helper 就绪后会按顺序补发
+    activeSkin = skinManager.resolveActiveSkin(resolved)
+    lastSkinKey = skinSelectionKey(resolved)
     process.send(configMessage(resolved, settings))
     process.send(createMessage(PetMessageKind.HELLO, {
-      label: '桌面宠物',
+      label: activeSkin?.selfName || '桌面宠物',
       version: tuning.version ?? '0.0.0',
     }))
+    process.send(buildSkinsListMessage(activeSkin))
+    if (activeSkin.id !== BUILTIN_SKIN_ID) {
+      process.send(buildSkinMessage(activeSkin))
+    }
+    const initialSessions = assistantSessions ?? normalizeAssistantSessions(assistant?.getSessions?.())
+    if (initialSessions) {
+      assistantSessions = initialSessions
+      assistantSessionsSignature = JSON.stringify(initialSessions)
+      process.send(createMessage(PetMessageKind.SESSIONS, initialSessions))
+    }
     process.send(createMessage(PetMessageKind.STATE, {
       state: PetState.IDLE,
       message: '待机中，随时可以开工',
@@ -103,6 +219,7 @@ export function mountPet({ ctx, settings, eventCtx, logger = console, tuning = {
   }
 
   const stopProcess = (reason) => {
+    cancelPreviewRestore()
     process?.stop(reason)
     process = undefined
     reducer = undefined
@@ -140,12 +257,132 @@ export function mountPet({ ctx, settings, eventCtx, logger = console, tuning = {
     }
   }
 
+  const clipOverlayLabel = (text, max = 10) => {
+    const clean = String(text ?? '小助理').trim() || '小助理'
+    return clean.length > max ? `${clean.slice(0, max - 1)}…` : clean
+  }
+
+  const handleOpenAssistantSession = async (requestedId = '', { preferRecent = false, silentUnavailable = false } = {}) => {
+    try {
+      let snap = normalizeAssistantSessions(assistant?.getSessions?.()) ?? assistantSessions
+      let targetId = String(requestedId || '').trim()
+      if (!targetId) {
+        targetId = preferRecent
+          ? (snap?.recentSessionId || snap?.activeSessionId || '')
+          : (snap?.activeSessionId || snap?.recentSessionId || '')
+      }
+      if (!targetId && typeof assistant?.ensureSession === 'function') {
+        const ensured = await assistant.ensureSession()
+        if (ensured) {
+          syncAssistantSessions(ensured)
+          snap = normalizeAssistantSessions(ensured) ?? snap
+          targetId = String(ensured.binding?.sessionId ?? ensured.activeSessionId ?? '').trim()
+        }
+      }
+      if (!targetId) {
+        if (!silentUnavailable) {
+          send(createMessage(PetMessageKind.OVERLAY, {
+            action: 'poke',
+            message: '小助理会话暂未就绪',
+            ttlMs: 2800,
+          }))
+        }
+        return
+      }
+      const meta = snap?.sessions?.find((item) => item.sessionId === targetId) ?? null
+      enqueueCommand({
+        kind: 'open-session',
+        sessionId: targetId,
+        assistantSession: true,
+        blank: Boolean(meta?.blank),
+      })
+      if (!raise()) logger.debug?.('dsh-assistant: 当前环境没有可抬起的 DSH 窗口')
+    } catch (error) {
+      logger.warn?.(`dsh-assistant: 宠物快捷打开小助理会话失败: ${errorText(error)}`)
+      if (!silentUnavailable) {
+        send(createMessage(PetMessageKind.OVERLAY, {
+          action: 'poke',
+          message: '打开小助理会话失败',
+          ttlMs: 2800,
+        }))
+      }
+    }
+  }
+
+  const handleNewAssistantSession = async () => {
+    try {
+      if (typeof assistant?.createSession !== 'function') {
+        await handleOpenAssistantSession('')
+        return
+      }
+      const created = await assistant.createSession({ select: true })
+      if (created) syncAssistantSessions(created)
+      const targetId = String(created?.session?.sessionId ?? created?.activeSessionId ?? created?.binding?.sessionId ?? '').trim()
+      if (!targetId) return
+      enqueueCommand({
+        kind: 'open-session',
+        sessionId: targetId,
+        assistantSession: true,
+        blank: true,
+      })
+      if (!raise()) logger.debug?.('dsh-assistant: 当前环境没有可抬起的 DSH 窗口')
+    } catch (error) {
+      logger.warn?.(`dsh-assistant: 宠物新建小助理会话失败: ${errorText(error)}`)
+      send(createMessage(PetMessageKind.OVERLAY, {
+        action: 'poke',
+        message: '新建小助理对话失败',
+        ttlMs: 2800,
+      }))
+    }
+  }
+
+  const handleQuickReply = async ({ sessionId = null, source = 'pet-double-click', openAfter = false } = {}) => {
+    if (typeof assistant?.quickReply !== 'function') {
+      send(createMessage(PetMessageKind.OVERLAY, {
+        action: 'poke',
+        message: '小助理会话暂未就绪',
+        ttlMs: 2800,
+      }))
+      return
+    }
+    try {
+      const res = await assistant.quickReply({ sessionId, source })
+      if (!res) return
+      if (openAfter && res.sessionId) {
+        enqueueCommand({
+          kind: 'open-session',
+          sessionId: res.sessionId,
+          assistantSession: true,
+          blank: false,
+          forceOpenTab: true,
+        })
+        if (!raise()) logger.debug?.('dsh-assistant: 当前环境没有可抬起的 DSH 窗口')
+      }
+      if (res.deduped) return
+      const label = clipOverlayLabel(res.title || '小助理', 10)
+      send(createMessage(PetMessageKind.OVERLAY, {
+        action: 'praise',
+        message: res.queued ? `已排队：${label} 回复中` : `已触发「${label}」自动回复`,
+        ttlMs: 2800,
+      }))
+    } catch (error) {
+      logger.warn?.(`dsh-assistant: 宠物触发小助理自动回复失败: ${errorText(error)}`)
+      send(createMessage(PetMessageKind.OVERLAY, {
+        action: 'poke',
+        message: '触发自动回复失败',
+        ttlMs: 3000,
+      }))
+    }
+  }
+
   /**
    * 原生端只上报「用户在哪个分区做了什么」，动作语义在这里落定。
    *
    * 有几种 action 不属于互动动作，而是状态同步：
    *   · notice-dismiss / notice-seen / notice-open —— 用户看过某条通知了（原生已本地清掉），
    *     宿主侧的通知账本要跟着清，否则它会一直挂在 pendingNotices 里。
+   *   · open-assistant-session / new-assistant-session —— 右键快捷打开/新建小助理对话窗口。
+   *   · quick-reply / quick-reply-recent / 双击（clickCount === 2）—— 触发小助理 AI 自动回复。
    */
   const handleInteraction = (message) => {
     const action = String(message.action ?? '')
@@ -162,10 +399,69 @@ export function mountPet({ ctx, settings, eventCtx, logger = console, tuning = {
         const target = String(message.sessionId ?? '')
         const wbCmd = parseWorkbenchCommand(target)
         if (wbCmd) enqueueCommand(wbCmd)
-        else if (target) openSession(target)
+        else if (target) {
+          const snap = normalizeAssistantSessions(assistant?.getSessions?.()) ?? assistantSessions
+          const matchedAssistant = snap?.sessions?.find((item) => item.sessionId === target) ?? null
+          if (matchedAssistant) {
+            enqueueCommand({ kind: 'open-session', sessionId: target, assistantSession: true, blank: Boolean(matchedAssistant.blank) })
+          } else {
+            openSession(target)
+          }
+        }
         // 光切会话不够：窗口还压在别的 app 后面等于没切。宿主就在 Electron 主进程里，
         // 顺手把窗口抬起来（网页版没有窗口可抬，那边靠客户端自己的 window.focus）。
         if (!raise()) logger.debug?.('dsh-assistant: 当前环境没有可抬起的 DSH 窗口')
+      }
+      return
+    }
+    if (action === 'open-assistant-session') {
+      void handleOpenAssistantSession(String(message.sessionId ?? ''))
+      return
+    }
+    if (action === 'new-assistant-session') {
+      void handleNewAssistantSession()
+      return
+    }
+    if (action === 'quick-reply') {
+      const targetId = String(message.sessionId ?? '').trim() || null
+      void handleQuickReply({ sessionId: targetId, source: 'pet-menu' })
+      return
+    }
+    if (action === 'quick-reply-recent') {
+      const fromDoubleClick = message.source === 'click'
+      void handleQuickReply({
+        sessionId: null,
+        source: fromDoubleClick ? 'pet-double-click' : 'pet-menu',
+        openAfter: fromDoubleClick,
+      })
+      return
+    }
+    if (message.source === 'click') {
+      const clicks = Number(message.clickCount ?? 1)
+      if (clicks === 2) {
+        void handleQuickReply({ sessionId: null, source: 'pet-double-click', openAfter: true })
+        return
+      }
+      if (clicks > 2) return
+      // 单击宠物：触发「戳一下」动画，同时打开小助理最近会话窗口
+      send(interactionMessage('poke', { seed: Date.now(), lines: activeSkin?.lines }))
+      if (assistant) {
+        void handleOpenAssistantSession('', { preferRecent: true, silentUnavailable: true })
+      }
+      return
+    }
+    if (message.source === 'auto') {
+      const clip = typeof message.clip === 'string' && message.clip.trim() ? message.clip.trim() : undefined
+      if (INTERACTIONS[action]) {
+        send(interactionMessage(action, { seed: Date.now(), lines: activeSkin?.lines, clip }))
+        return
+      }
+      if (action === 'auto' && clip) {
+        // 纯状态动画自动展示：仅播放指定 clip，不传 message 以避免覆盖当前任务状态气泡文案
+        send(createMessage(PetMessageKind.OVERLAY, {
+          clip,
+          ttlMs: MIN_INTERACTION_MS,
+        }))
       }
       return
     }
@@ -173,7 +469,7 @@ export function mountPet({ ctx, settings, eventCtx, logger = console, tuning = {
     const resolved = INTERACTIONS[action] ? action : zoneToAction(message.zone)
     if (!INTERACTIONS[resolved]) return
     const celebrate = resolved === 'pat' ? registerPat() : false
-    send(interactionMessage(resolved, { seed: Date.now(), celebrate }))
+    send(interactionMessage(resolved, { seed: Date.now(), celebrate, lines: activeSkin?.lines }))
   }
 
   /**
@@ -192,6 +488,10 @@ export function mountPet({ ctx, settings, eventCtx, logger = console, tuning = {
       patch[field] = normalized
     }
     if (Object.keys(patch).length === 0) return
+    // 右键菜单切回内置或某个已注册形象时，顺手清空外部 skinPath 覆盖，避免切换无效
+    if ('skin' in patch && !('skinPath' in patch) && patch.skin !== EXTERNAL_SKIN_ID && settings.get().skinPath) {
+      patch.skinPath = ''
+    }
     void Promise.resolve(settings.update(patch)).catch((error) => {
       logger.warn?.(`dsh-assistant: 回写设置失败: ${errorText(error)}`)
     })
@@ -259,7 +559,16 @@ export function mountPet({ ctx, settings, eventCtx, logger = console, tuning = {
   const offEvent = bus?.on?.('session/event', (session, event) => {
     if (!process || !reducer || shouldIgnore(session)) return
     try {
-      for (const message of reducer.handle(session, event, { viewedSessionId })) process.send(message)
+      let enrichedEvent = event
+      if (event && !event?.data?.projectName) {
+        const sid = sessionId(session)
+        const snap = assistantSessions ?? normalizeAssistantSessions(assistant?.getSessions?.())
+        const matched = snap?.sessions?.find((item) => item.sessionId === sid)
+        if (matched?.title) {
+          enrichedEvent = { ...event, data: { ...(event.data ?? {}), projectName: matched.title } }
+        }
+      }
+      for (const message of reducer.handle(session, enrichedEvent, { viewedSessionId })) process.send(message)
     } catch (error) {
       logger.error?.(`dsh-assistant: 处理会话事件失败: ${errorText(error)}`)
     }
@@ -317,11 +626,15 @@ export function mountPet({ ctx, settings, eventCtx, logger = console, tuning = {
         startProcess(next)
         return
       }
-      // 子 Agent 开关要重建项目表；其余字段热更新即可
+      // 子 Agent 开关要重建项目表；其余字段与形象变更全部热更新，不重启 helper
       if (reducer) {
         for (const message of reducer.setIncludeSubagents(next.includeSubagents === true)) process.send(message)
       }
       process.send(configMessage(next, settings))
+      const nextSkinKey = skinSelectionKey(next)
+      if (nextSkinKey !== lastSkinKey) {
+        syncSkins({ sendSkin: true, forceReload: true })
+      }
     } catch (error) {
       logger.error?.(`dsh-assistant: 应用设置失败: ${errorText(error)}`)
     }
@@ -388,6 +701,9 @@ export function mountPet({ ctx, settings, eventCtx, logger = console, tuning = {
      */
     nextCommand: (timeoutMs) => nextCommand(timeoutMs),
 
+    /** 同步小助理多对话列表给原生悬浮窗（右键快捷打开 / 快速回复菜单）。 */
+    syncAssistantSessions: (payload) => syncAssistantSessions(payload),
+
     /** 透传工作台/外部轻量通知到宠物气泡（纯展示，不做模型总结）。 */
     pushNotice(payload) {
       if (!process) return false
@@ -404,6 +720,75 @@ export function mountPet({ ctx, settings, eventCtx, logger = console, tuning = {
       return true
     },
 
+    /** 形象注册表实例（供设置端点与测试共用同一份）。 */
+    skins: skinManager,
+
+    /** 当前解析并生效的形象包摘要。 */
+    activeSkin: () => activeSkin,
+
+    /** 形象文件/清单变更后立刻向原生端热推（不重启 helper）。 */
+    reloadSkin: ({ sendSkin = true, forceReload = true } = {}) => syncSkins({ sendSkin, forceReload }),
+
+    /** 在桌宠上试播指定形象的某个动画 / 状态 / 动作（不影响持久化设置）。 */
+    preview({ skinId, clip, state, action, message, ttlMs = 4500 } = {}) {
+      if (!process) return { delivered: false, reason: 'helper-not-running' }
+      const duration = Math.min(15_000, Math.max(1000, Math.round(Number(ttlMs) || 4500)))
+      let targetSkin = activeSkin
+      let temporarySwap = false
+      if (skinId && skinId !== activeSkin?.id) {
+        const detail = skinManager.getSkinDetail(skinId)
+        if (!detail.valid) return { delivered: false, reason: 'skin-invalid' }
+        targetSkin = {
+          id: detail.id,
+          manifestPath: detail.manifestPath,
+          fallbackManifestPath: skinManager.builtinManifestPath,
+          selfName: detail.selfName,
+          effective: detail,
+          lines: detail.lines,
+        }
+        temporarySwap = true
+      }
+
+      const eff = targetSkin?.effective ?? targetSkin
+      let resolvedClip = typeof clip === 'string' && clip.trim() ? clip.trim() : undefined
+      let resolvedAction = typeof action === 'string' && action.trim() ? action.trim() : undefined
+      if (!resolvedClip && typeof state === 'string' && state.trim()) {
+        const stateList = eff?.states?.[state.trim()] ?? []
+        resolvedClip = stateList.find((cid) => eff?.clips?.[cid]?.valid !== false) ?? stateList[0]
+      }
+      if (!resolvedClip && !resolvedAction) {
+        const idleList = eff?.states?.[PetState.IDLE] ?? []
+        resolvedClip = idleList[0] ?? Object.keys(eff?.clips ?? {})[0]
+      }
+      if (!resolvedClip && !resolvedAction) return { delivered: false, reason: 'no-clip' }
+
+      cancelPreviewRestore()
+      if (temporarySwap) {
+        process.send(buildSkinMessage(targetSkin))
+        previewRestoreTimer = setTimeout(() => {
+          previewRestoreTimer = undefined
+          if (process && activeSkin) {
+            process.send(buildSkinMessage(activeSkin))
+          }
+        }, duration + 300)
+        previewRestoreTimer.unref?.()
+      }
+
+      process.send(createMessage(PetMessageKind.OVERLAY, {
+        ...(resolvedClip ? { clip: resolvedClip } : {}),
+        ...(resolvedAction ? { action: resolvedAction } : {}),
+        message: String(message || (resolvedClip ? `试播：${resolvedClip}` : '试播预览')).slice(0, 48),
+        ttlMs: duration,
+      }))
+      return {
+        delivered: true,
+        skinId: targetSkin.id,
+        clip: resolvedClip ?? null,
+        action: resolvedAction ?? null,
+        temporarySwap,
+      }
+    },
+
     /** 宿主/设置面板触发一次互动。 */
     act(action) {
       if (!process) return false
@@ -411,12 +796,16 @@ export function mountPet({ ctx, settings, eventCtx, logger = console, tuning = {
         process.send(createMessage(PetMessageKind.COMMAND, { action }))
         return true
       }
-      const overlay = interactionMessage(action, { seed: Date.now() })
+      const overlay = interactionMessage(action, { seed: Date.now(), lines: activeSkin?.lines })
       if (!overlay) return false
       process.send(overlay)
       return true
     },
   }
+}
+
+function skinSelectionKey(resolved = {}) {
+  return `${resolved.skin ?? BUILTIN_SKIN_ID}\u0001${resolved.skinPath ?? ''}\u0001${globalThis.process?.env?.DSH_ASSISTANT_ASSET_ROOT ?? ''}`
 }
 
 /**

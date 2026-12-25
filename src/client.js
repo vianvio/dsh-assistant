@@ -36,6 +36,7 @@ window.__ModuleLoader__.load({
     function createWorkbenchBridge() {
       let sessionId = null
       let sessionCwd = null
+      let assistantSessions = []
       let references = []
       let pickerActive = false
       let railOpen = true
@@ -45,6 +46,7 @@ window.__ModuleLoader__.load({
       const listeners = {
         session: new Set(),
         sessionCwd: new Set(),
+        assistantSessions: new Set(),
         refs: new Set(),
         picker: new Set(),
         rail: new Set(),
@@ -72,6 +74,11 @@ window.__ModuleLoader__.load({
           if (sessionCwd === val) return
           sessionCwd = val
           emit('sessionCwd', sessionCwd)
+        },
+        getAssistantSessions: () => assistantSessions,
+        setAssistantSessions(next) {
+          assistantSessions = Array.isArray(next) ? next : []
+          emit('assistantSessions', assistantSessions)
         },
         getReferences: () => references,
         pushReference(ref) {
@@ -960,7 +967,7 @@ window.__ModuleLoader__.load({
           React.createElement('strong', { style: { fontSize: 13.5, fontWeight: 600 } }, '小助理已就绪'),
           React.createElement('span', {
             'data-wb-assistant-space': 'true',
-            title: boundCwd ? `默认专属空间：${boundCwd}` : '默认专属隐藏目录（.assistant-workspace）',
+            title: boundCwd ? `小助理会话目录：${boundCwd}` : '默认专属隐藏目录（.assistant-workspace）',
             style: {
               display: 'inline-flex', alignItems: 'center', gap: 4,
               padding: '2px 8px', borderRadius: 999,
@@ -979,6 +986,906 @@ window.__ModuleLoader__.load({
       return React.createElement(React.Fragment, null,
         welcome,
         props.renderSlot('conversation.session', { view: 'chat' }),
+      )
+    }
+
+    function AssistantSessionTabs({
+      sessions = [],
+      activeId = null,
+      palette,
+      busyAction = false,
+      onSelect,
+      onRemove,
+      onRename,
+    }) {
+      const [editingId, setEditingId] = useState(null)
+      const [draft, setDraft] = useState('')
+      if (!Array.isArray(sessions) || sessions.length === 0) return null
+
+      const commitRename = (sessionId) => {
+        const nextTitle = draft.trim()
+        setEditingId(null)
+        setDraft('')
+        if (nextTitle && typeof onRename === 'function') onRename(sessionId, nextTitle)
+      }
+
+      return React.createElement('div', {
+        'data-wb-assistant-tabs': 'true',
+        role: 'tablist',
+        'aria-label': '小助理多对话切换',
+        style: {
+          display: 'flex',
+          alignItems: 'center',
+          gap: 6,
+          padding: '6px 10px',
+          overflowX: 'auto',
+          flex: 'none',
+          background: 'var(--dsw-alias-bg-layer-1, transparent)',
+          borderBottom: '1px solid var(--dsw-alias-border-l2, var(--dsw-alias-border-l1, rgba(128,128,128,0.2)))',
+        },
+      },
+        sessions.map((item) => {
+          const isActive = Boolean(activeId && item.sessionId === activeId)
+          const isWaiting = item.status === 'waiting'
+          const isError = item.status === 'error'
+          const isBusy = Boolean(item.busy || item.status === 'working' || item.status === 'thinking')
+          const dotColor = isWaiting
+            ? palette.warnFg
+            : isError
+              ? palette.errFg
+              : isBusy
+                ? palette.brandFg
+                : isActive
+                  ? palette.okFg
+                  : 'var(--dsw-alias-border-l2, rgba(128,128,128,0.45))'
+          const statusTag = isWaiting ? '待确认' : isBusy ? '忙' : ''
+          const isEditing = editingId === item.sessionId
+
+          return React.createElement('div', {
+            key: item.sessionId,
+            role: 'tab',
+            'aria-selected': isActive,
+            'data-wb-assistant-tab': item.sessionId,
+            'data-active': isActive ? 'true' : 'false',
+            'data-busy': isBusy ? 'true' : 'false',
+            title: `${item.title || '小助理'}${isWaiting ? ' · 等你确认' : isBusy ? ' · 处理中' : ' · 空闲'}（双击重命名）`,
+            onClick: () => {
+              if (!isEditing && !isActive && !busyAction && typeof onSelect === 'function') {
+                onSelect(item.sessionId)
+              }
+            },
+            style: {
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 5,
+              padding: '3px 8px',
+              borderRadius: 999,
+              flex: 'none',
+              maxWidth: 168,
+              cursor: isActive ? 'default' : 'pointer',
+              fontSize: 11.5,
+              fontWeight: isActive ? 600 : 400,
+              border: `1px solid ${isActive ? palette.brandBorder : 'var(--dsw-alias-border-l2, rgba(128,128,128,0.24))'}`,
+              background: isActive ? palette.brandBg : 'transparent',
+              color: isActive ? palette.brandFg : 'var(--dsw-alias-label-secondary, inherit)',
+            },
+          },
+            React.createElement('span', {
+              'aria-hidden': true,
+              style: {
+                width: 6,
+                height: 6,
+                borderRadius: 999,
+                flex: 'none',
+                background: dotColor,
+              },
+            }),
+            isEditing
+              ? React.createElement('input', {
+                type: 'text',
+                value: draft,
+                autoFocus: true,
+                maxLength: 40,
+                onClick: (e) => e.stopPropagation(),
+                onChange: (e) => setDraft(e.target.value),
+                onBlur: () => commitRename(item.sessionId),
+                onKeyDown: (e) => {
+                  if (e.key === 'Enter') commitRename(item.sessionId)
+                  else if (e.key === 'Escape') { setEditingId(null); setDraft('') }
+                },
+                style: {
+                  width: 84,
+                  fontSize: 11.5,
+                  padding: '0 3px',
+                  border: '1px solid var(--dsw-alias-border-l2, rgba(128,128,128,0.4))',
+                  borderRadius: 4,
+                  background: 'var(--dsw-alias-bg-base, transparent)',
+                  color: 'var(--dsw-alias-label-primary, inherit)',
+                },
+              })
+              : React.createElement('span', {
+                onDoubleClick: (e) => {
+                  e.stopPropagation()
+                  if (busyAction || typeof onRename !== 'function') return
+                  setEditingId(item.sessionId)
+                  setDraft(item.title || '小助理')
+                },
+                style: {
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap',
+                  minWidth: 0,
+                },
+              }, item.title || '小助理'),
+            statusTag ? React.createElement('span', {
+              style: {
+                fontSize: 10,
+                padding: '0 4px',
+                borderRadius: 4,
+                background: isWaiting ? palette.warnBg : palette.subtleBg,
+                color: isWaiting ? palette.warnFg : palette.brandFg,
+                flex: 'none',
+              },
+            }, statusTag) : null,
+            sessions.length > 1 && typeof onRemove === 'function' ? React.createElement('button', {
+              type: 'button',
+              'data-wb-assistant-close': item.sessionId,
+              'aria-label': `关闭 ${item.title || '小助理'} 对话`,
+              title: '移出小助理列表',
+              disabled: busyAction,
+              onClick: (e) => {
+                e.stopPropagation()
+                onRemove(item.sessionId)
+              },
+              style: {
+                border: 'none',
+                background: 'transparent',
+                color: 'var(--dsw-alias-label-tertiary, inherit)',
+                cursor: 'pointer',
+                padding: '0 2px',
+                fontSize: 11,
+                lineHeight: 1,
+                flex: 'none',
+              },
+            }, '×') : null,
+          )
+        }),
+      )
+    }
+
+    function normalizeClientPath(raw) {
+      const s = String(raw || '').trim().replace(/\\/g, '/').replace(/\/+$/u, '')
+      return /^[a-z]:/i.test(s) ? s.toLowerCase() : s
+    }
+
+    function isAssistantWorkspaceCwd(cwd) {
+      const raw = String(cwd || '').trim()
+      if (!raw) return false
+      if (/(?:^|[\\/])\.assistant-workspace(?:[\\/]|$)/u.test(raw)) return true
+      const activeCwd = normalizeClientPath(workbenchBridge.getSessionCwd())
+      if (!activeCwd) return false
+      const norm = normalizeClientPath(raw)
+      return norm === activeCwd || norm.startsWith(`${activeCwd}/`)
+    }
+
+    function mergeLiveAssistantSessions(sessions, liveById, fallbackId = null, fallbackBlank = false) {
+      const list = Array.isArray(sessions) && sessions.length > 0
+        ? sessions
+        : (fallbackId ? [{ sessionId: fallbackId, title: '小助理', status: 'idle', busy: false, blank: fallbackBlank, active: true }] : [])
+      return list.map((item) => {
+        const live = liveById?.[item.sessionId]
+        if (!live) return item
+        const liveRunning = Boolean(live.running || live.busy || live.status === 'running' || live.status === 'working')
+        const liveWaiting = live.status === 'waiting'
+        return {
+          ...item,
+          title: (typeof live.title === 'string' && live.title.trim()) ? live.title.trim() : item.title,
+          blank: typeof live.blank === 'boolean' ? live.blank : item.blank,
+          busy: Boolean(item.busy || liveRunning || liveWaiting),
+          status: liveWaiting ? 'waiting' : (liveRunning ? 'working' : item.status),
+        }
+      })
+    }
+
+    function formatRelativeBrief(isoStr) {
+      if (!isoStr) return ''
+      const ms = Date.parse(String(isoStr))
+      if (!Number.isFinite(ms)) return ''
+      const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000))
+      if (diffSec < 60) return '刚刚'
+      const diffMin = Math.floor(diffSec / 60)
+      if (diffMin < 60) return `${diffMin}分钟前`
+      const diffHour = Math.floor(diffMin / 60)
+      if (diffHour < 24) return `${diffHour}小时前`
+      const diffDay = Math.floor(diffHour / 24)
+      return diffDay === 1 ? '昨天' : `${diffDay}天前`
+    }
+
+    let pendingAssistantSessionsRefresh = null
+    function applyAssistantSessionsPayload(data) {
+      if (!data || typeof data !== 'object') return data
+      if (Array.isArray(data.sessions)) {
+        workbenchBridge.setAssistantSessions(data.sessions)
+      }
+      const sid = data?.binding?.sessionId ?? data?.activeSessionId ?? null
+      const cwd = data?.binding?.cwd ?? null
+      if (cwd) workbenchBridge.setSessionCwd(cwd)
+      if (sid) workbenchBridge.setSessionId(sid)
+      return data
+    }
+
+    function refreshAssistantSessions({ refresh = false } = {}) {
+      if (pendingAssistantSessionsRefresh) return pendingAssistantSessionsRefresh
+      const url = `${WORKBENCH_API}/assistant-sessions${refresh ? '?refresh=1' : ''}`
+      pendingAssistantSessionsRefresh = fetch(url, { cache: 'no-store' })
+        .then(async (res) => {
+          if (!res.ok) return null
+          const data = await res.json().catch(() => null)
+          return applyAssistantSessionsPayload(data)
+        })
+        .catch(() => null)
+        .finally(() => { pendingAssistantSessionsRefresh = null })
+      return pendingAssistantSessionsRefresh
+    }
+
+    async function createAssistantSessionApi({ select = true, title } = {}) {
+      const res = await fetch(`${WORKBENCH_API}/assistant-sessions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ select, ...(title ? { title } : {}) }),
+        cache: 'no-store',
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) throw new Error(data?.error?.message || `HTTP ${res.status}`)
+      return applyAssistantSessionsPayload(data)
+    }
+
+    async function selectAssistantSessionApi(targetSessionId) {
+      const res = await fetch(`${WORKBENCH_API}/assistant-session/select`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ sessionId: targetSessionId }),
+        cache: 'no-store',
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) throw new Error(data?.error?.message || `HTTP ${res.status}`)
+      return applyAssistantSessionsPayload(data)
+    }
+
+    async function renameAssistantSessionApi(targetSessionId, title) {
+      const res = await fetch(`${WORKBENCH_API}/assistant-sessions/${encodeURIComponent(targetSessionId)}`, {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ title }),
+        cache: 'no-store',
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) throw new Error(data?.error?.message || `HTTP ${res.status}`)
+      return applyAssistantSessionsPayload(data)
+    }
+
+    async function removeAssistantSessionApi(targetSessionId) {
+      const res = await fetch(`${WORKBENCH_API}/assistant-sessions/${encodeURIComponent(targetSessionId)}`, {
+        method: 'DELETE',
+        cache: 'no-store',
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) throw new Error(data?.error?.message || `HTTP ${res.status}`)
+      return applyAssistantSessionsPayload(data)
+    }
+
+    function openAssistantSessionTarget(ctx, item, { preferStandalone = true } = {}) {
+      const sid = typeof item === 'string' ? item : item?.sessionId
+      if (!sid) return
+      const openSession = resolveSessionOpener(ctx)
+      const layout = readClientService(ctx, 'layout')
+      const liveById = readClientService(ctx, 'sessions')?.list?.getSnapshot?.()?.byId ?? null
+      const live = liveById?.[sid]
+      const isBlank = live ? live.blank === true : Boolean(typeof item === 'object' && item?.blank === true)
+      workbenchBridge.setSessionId(sid)
+      void selectAssistantSessionApi(sid).catch(() => {})
+      if (preferStandalone && !isBlank && typeof openSession === 'function') {
+        openSession(sid)
+        window.focus?.()
+        return
+      }
+      if (typeof layout?.selectPanel === 'function') {
+        workbenchBridge.setRailOpen(true)
+        layout.selectPanel('dsh-assistant')
+        window.focus?.()
+        return
+      }
+      openSession?.(sid)
+      window.focus?.()
+    }
+
+    function AssistantSessionsPopover({
+      anchorRect,
+      placement = 'bottom',
+      sessions = [],
+      currentSessionId = null,
+      activeSessionId = null,
+      palette,
+      busyAction = false,
+      onSelect,
+      onCreate,
+      onRename,
+      onRemove,
+      onOpenWorkbench,
+      onClose,
+    }) {
+      const popRef = useRef(null)
+      const [editingId, setEditingId] = useState(null)
+      const [draft, setDraft] = useState('')
+
+      useEffect(() => {
+        if (typeof document === 'undefined') return undefined
+        const onMouseDown = (event) => {
+          if (popRef.current && typeof popRef.current.contains === 'function' && popRef.current.contains(event.target)) return
+          onClose?.()
+        }
+        const onKeyDown = (event) => {
+          if (event.key === 'Escape') {
+            if (editingId) { setEditingId(null); setDraft('') }
+            else onClose?.()
+          }
+        }
+        document.addEventListener('mousedown', onMouseDown, true)
+        document.addEventListener('keydown', onKeyDown)
+        return () => {
+          document.removeEventListener('mousedown', onMouseDown, true)
+          document.removeEventListener('keydown', onKeyDown)
+        }
+      }, [onClose, editingId])
+
+      const width = 288
+      const viewportW = typeof window !== 'undefined' && Number.isFinite(window.innerWidth) ? window.innerWidth : 1280
+      const viewportH = typeof window !== 'undefined' && Number.isFinite(window.innerHeight) ? window.innerHeight : 800
+      const leftRaw = anchorRect ? anchorRect.left : 16
+      const left = Math.max(8, Math.min(leftRaw, viewportW - width - 8))
+      const posStyle = placement === 'top' && anchorRect
+        ? { left, bottom: Math.max(8, viewportH - anchorRect.top + 6) }
+        : { left, top: Math.min(viewportH - 120, Math.max(8, (anchorRect ? anchorRect.bottom : 48) + 6)) }
+
+      const commitRename = (sessionId) => {
+        const nextTitle = draft.trim()
+        setEditingId(null)
+        setDraft('')
+        if (nextTitle && typeof onRename === 'function') onRename(sessionId, nextTitle)
+      }
+
+      const content = React.createElement('div', {
+        ref: popRef,
+        'data-wb-assistant-popover': 'true',
+        role: 'dialog',
+        'aria-label': '切换小助理会话',
+        style: {
+          position: 'fixed',
+          zIndex: 9999,
+          width,
+          ...posStyle,
+          borderRadius: 'var(--dsw-radius-lg, 12px)',
+          border: '1px solid var(--dsw-alias-border-l2, rgba(128,128,128,0.28))',
+          background: 'var(--dsw-menu-surface-fill, var(--dsw-alias-bg-overlay, var(--dsw-alias-bg-layer-1, #ffffff)))',
+          color: 'var(--dsw-alias-label-primary, inherit)',
+          boxShadow: '0 12px 32px rgba(0, 0, 0, 0.24)',
+          overflow: 'hidden',
+          fontSize: 12.5,
+        },
+      },
+        React.createElement('div', {
+          style: {
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 8,
+            padding: '8px 10px',
+            borderBottom: '1px solid var(--dsw-alias-border-l1, rgba(128,128,128,0.18))',
+          },
+        },
+          React.createElement('div', { style: { display: 'flex', alignItems: 'center', gap: 6 } },
+            React.createElement('strong', { style: { fontSize: 12.5, fontWeight: 600 } }, '小助理会话'),
+            React.createElement('span', {
+              style: {
+                fontSize: 10.5,
+                padding: '1px 6px',
+                borderRadius: 999,
+                background: palette.subtleBg,
+                color: 'var(--dsw-alias-label-secondary, inherit)',
+              },
+            }, `${sessions.length}`),
+          ),
+          typeof onOpenWorkbench === 'function' ? React.createElement('button', {
+            type: 'button',
+            'data-wb-switcher-workbench': 'true',
+            onClick: () => { onOpenWorkbench(); onClose?.() },
+            style: {
+              border: 'none',
+              background: 'transparent',
+              color: palette.brandFg,
+              fontSize: 11.5,
+              cursor: 'pointer',
+              padding: '2px 4px',
+            },
+          }, '工作台 ↗') : null,
+        ),
+        React.createElement('div', {
+          style: {
+            maxHeight: 280,
+            overflowY: 'auto',
+            padding: '6px',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 3,
+          },
+        },
+          sessions.length === 0
+            ? React.createElement('div', {
+              style: { padding: '14px 8px', textAlign: 'center', fontSize: 12, color: 'var(--dsw-alias-label-tertiary, inherit)' },
+            }, '暂无小助理会话，点下方即可新建')
+            : sessions.map((item) => {
+              const isCurrent = Boolean(currentSessionId ? item.sessionId === currentSessionId : item.sessionId === activeSessionId)
+              const isWaiting = item.status === 'waiting'
+              const isError = item.status === 'error'
+              const isBusy = Boolean(item.busy || item.status === 'working' || item.status === 'thinking')
+              const dotColor = isWaiting
+                ? palette.warnFg
+                : isError
+                  ? palette.errFg
+                  : isBusy
+                    ? palette.brandFg
+                    : isCurrent
+                      ? palette.okFg
+                      : 'var(--dsw-alias-border-l2, rgba(128,128,128,0.45))'
+              const statusText = isWaiting ? '待确认' : isBusy ? '忙碌' : isError ? '出错' : (item.blank ? '新对话' : '')
+              const timeText = formatRelativeBrief(item.lastMessageAt || item.updatedAt)
+              const isEditing = editingId === item.sessionId
+
+              return React.createElement('div', {
+                key: item.sessionId,
+                'data-wb-switcher-item': item.sessionId,
+                'data-current': isCurrent ? 'true' : 'false',
+                'data-busy': isBusy ? 'true' : 'false',
+                onClick: () => {
+                  if (isEditing || busyAction) return
+                  onSelect?.(item)
+                  onClose?.()
+                },
+                style: {
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 8,
+                  padding: '7px 8px',
+                  borderRadius: 'var(--dsw-radius-md, 8px)',
+                  cursor: busyAction ? 'wait' : 'pointer',
+                  background: isCurrent ? 'var(--dsw-specific-sidebar-nav-item-active, rgba(47,84,235,0.10))' : 'transparent',
+                  border: `1px solid ${isCurrent ? palette.brandBorder : 'transparent'}`,
+                },
+              },
+                React.createElement('span', {
+                  'aria-hidden': true,
+                  style: {
+                    width: 7,
+                    height: 7,
+                    borderRadius: 999,
+                    flex: 'none',
+                    background: dotColor,
+                  },
+                }),
+                React.createElement('div', { style: { flex: '1 1 auto', minWidth: 0, display: 'flex', flexDirection: 'column', gap: 2 } },
+                  isEditing
+                    ? React.createElement('input', {
+                      type: 'text',
+                      value: draft,
+                      autoFocus: true,
+                      maxLength: 40,
+                      onClick: (e) => e.stopPropagation(),
+                      onChange: (e) => setDraft(e.target.value),
+                      onBlur: () => commitRename(item.sessionId),
+                      onKeyDown: (e) => {
+                        if (e.key === 'Enter') commitRename(item.sessionId)
+                        else if (e.key === 'Escape') { setEditingId(null); setDraft('') }
+                      },
+                      style: {
+                        width: '100%',
+                        fontSize: 12,
+                        padding: '1px 4px',
+                        borderRadius: 4,
+                        border: '1px solid var(--dsw-alias-border-l2, rgba(128,128,128,0.4))',
+                        background: 'var(--dsw-alias-bg-base, transparent)',
+                        color: 'var(--dsw-alias-label-primary, inherit)',
+                      },
+                    })
+                    : React.createElement('div', {
+                      style: { display: 'flex', alignItems: 'center', gap: 5, minWidth: 0 },
+                    },
+                      React.createElement('span', {
+                        onDoubleClick: (e) => {
+                          e.stopPropagation()
+                          if (busyAction || typeof onRename !== 'function') return
+                          setEditingId(item.sessionId)
+                          setDraft(item.title || '小助理')
+                        },
+                        title: `${item.title || '小助理'}（双击重命名）`,
+                        style: {
+                          fontWeight: isCurrent ? 600 : 500,
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                          minWidth: 0,
+                        },
+                      }, item.title || '小助理'),
+                      isCurrent ? React.createElement('span', {
+                        style: {
+                          fontSize: 10,
+                          padding: '0 4px',
+                          borderRadius: 4,
+                          background: palette.brandBg,
+                          color: palette.brandFg,
+                          flex: 'none',
+                        },
+                      }, '当前') : null,
+                      item.recent && !isCurrent ? React.createElement('span', {
+                        style: {
+                          fontSize: 10,
+                          padding: '0 4px',
+                          borderRadius: 4,
+                          background: palette.subtleBg,
+                          color: 'var(--dsw-alias-label-secondary, inherit)',
+                          flex: 'none',
+                        },
+                      }, '最近') : null,
+                    ),
+                  (statusText || timeText) ? React.createElement('div', {
+                    style: {
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 6,
+                      fontSize: 10.5,
+                      color: isWaiting ? palette.warnFg : isBusy ? palette.brandFg : 'var(--dsw-alias-label-tertiary, inherit)',
+                    },
+                  },
+                    statusText ? React.createElement('span', null, statusText) : null,
+                    timeText ? React.createElement('span', { style: { color: 'var(--dsw-alias-label-tertiary, inherit)' } }, timeText) : null,
+                  ) : null,
+                ),
+                sessions.length > 1 && typeof onRemove === 'function' ? React.createElement('button', {
+                  type: 'button',
+                  'data-wb-switcher-close': item.sessionId,
+                  'aria-label': `移出 ${item.title || '小助理'}`,
+                  title: '移出小助理列表',
+                  disabled: busyAction,
+                  onClick: (e) => {
+                    e.stopPropagation()
+                    onRemove(item.sessionId)
+                  },
+                  style: {
+                    border: 'none',
+                    background: 'transparent',
+                    color: 'var(--dsw-alias-label-tertiary, inherit)',
+                    cursor: 'pointer',
+                    padding: '2px 4px',
+                    fontSize: 12,
+                    lineHeight: 1,
+                    flex: 'none',
+                  },
+                }, '×') : null,
+              )
+            }),
+        ),
+        React.createElement('div', {
+          style: {
+            padding: '6px',
+            borderTop: '1px solid var(--dsw-alias-border-l1, rgba(128,128,128,0.18))',
+          },
+        },
+          React.createElement('button', {
+            type: 'button',
+            'data-wb-switcher-create': 'true',
+            disabled: busyAction,
+            onClick: () => {
+              onCreate?.()
+              onClose?.()
+            },
+            style: {
+              width: '100%',
+              padding: '6px 10px',
+              borderRadius: 'var(--dsw-radius-md, 8px)',
+              border: '1px solid var(--dsw-alias-border-l2, rgba(128,128,128,0.28))',
+              background: 'transparent',
+              color: 'var(--dsw-alias-label-primary, inherit)',
+              cursor: busyAction ? 'wait' : 'pointer',
+              fontSize: 12,
+              fontWeight: 500,
+              textAlign: 'center',
+            },
+          }, '+ 新建小助理对话'),
+        ),
+      )
+
+      if (typeof createPortal === 'function' && typeof document !== 'undefined' && document.body) {
+        return createPortal(content, document.body)
+      }
+      return content
+    }
+
+    function useSyncedAssistantSessions(ctx, useSessionsHook) {
+      const [sessions, setSessions] = useState(() => workbenchBridge.getAssistantSessions())
+      const [activeId, setActiveId] = useState(() => workbenchBridge.getSessionId())
+      const [busyAction, setBusyAction] = useState(false)
+      const hookById = typeof useSessionsHook === 'function' ? useSessionsHook((s) => s?.byId) : undefined
+      const liveById = hookById ?? readClientService(ctx, 'sessions')?.list?.getSnapshot?.()?.byId ?? null
+
+      useEffect(() => {
+        const u1 = workbenchBridge.subscribe('assistantSessions', (next) => setSessions(Array.isArray(next) ? [...next] : []))
+        const u2 = workbenchBridge.subscribe('session', (next) => setActiveId(next || null))
+        if (workbenchBridge.getAssistantSessions().length === 0) {
+          void refreshAssistantSessions()
+        }
+        return () => { u1(); u2() }
+      }, [])
+
+      const merged = mergeLiveAssistantSessions(sessions, liveById, activeId, false)
+
+      const handleCreate = async () => {
+        if (busyAction) return
+        setBusyAction(true)
+        try {
+          const created = await createAssistantSessionApi({ select: true })
+          const target = created?.session ?? (created?.activeSessionId ? { sessionId: created.activeSessionId, blank: true } : null)
+          if (target) openAssistantSessionTarget(ctx, target, { preferStandalone: false })
+        } catch (err) {
+          console.warn('[dsh-assistant] 新建小助理对话失败:', err)
+        } finally {
+          setBusyAction(false)
+        }
+      }
+
+      const handleRename = async (sid, title) => {
+        if (busyAction) return
+        setBusyAction(true)
+        try { await renameAssistantSessionApi(sid, title) }
+        catch (err) { console.warn('[dsh-assistant] 重命名小助理对话失败:', err) }
+        finally { setBusyAction(false) }
+      }
+
+      const handleRemove = async (sid) => {
+        if (busyAction) return
+        setBusyAction(true)
+        try { await removeAssistantSessionApi(sid) }
+        catch (err) { console.warn('[dsh-assistant] 移出小助理对话失败:', err) }
+        finally { setBusyAction(false) }
+      }
+
+      const handleOpenWorkbench = () => {
+        const layout = readClientService(ctx, 'layout')
+        workbenchBridge.setRailOpen(true)
+        layout?.selectPanel?.('dsh-assistant')
+      }
+
+      return {
+        sessions: merged,
+        activeId,
+        liveById,
+        busyAction,
+        handleCreate,
+        handleRename,
+        handleRemove,
+        handleOpenWorkbench,
+      }
+    }
+
+    /**
+     * 独立小助理会话界面的顶部切换器（注册在 conversation.session.header.actions）。
+     * 仅在当前打开的是小助理会话时出现，普通业务会话完全隐藏，零干扰。
+     */
+    function AssistantConversationHeaderSwitcher({ ctx, sessionId, useSessions }) {
+      const palette = hostAccentPalette(useHostDarkTheme())
+      const btnRef = useRef(null)
+      const [open, setOpen] = useState(false)
+      const [anchorRect, setAnchorRect] = useState(null)
+      const {
+        sessions,
+        activeId,
+        liveById,
+        busyAction,
+        handleCreate,
+        handleRename,
+        handleRemove,
+        handleOpenWorkbench,
+      } = useSyncedAssistantSessions(ctx, useSessions)
+
+      const isAssistant = Boolean(
+        sessionId && (
+          sessions.some((item) => item.sessionId === sessionId)
+          || isAssistantWorkspaceCwd(liveById?.[sessionId]?.cwd)
+        ),
+      )
+
+      useEffect(() => {
+        if (isAssistant) void refreshAssistantSessions()
+      }, [sessionId, isAssistant])
+
+      if (!isAssistant) return null
+
+      const anyWaiting = sessions.some((item) => item.status === 'waiting')
+      const anyBusy = sessions.some((item) => item.busy || item.status === 'working' || item.status === 'thinking')
+      const toggle = () => {
+        if (!open) {
+          const rect = btnRef.current?.getBoundingClientRect?.() ?? null
+          setAnchorRect(rect)
+          void refreshAssistantSessions({ refresh: true })
+        }
+        setOpen((v) => !v)
+      }
+
+      return React.createElement(React.Fragment, null,
+        React.createElement('button', {
+          ref: btnRef,
+          type: 'button',
+          'data-wb-header-switcher': 'true',
+          'aria-expanded': open,
+          'aria-haspopup': 'dialog',
+          title: '查看并切换小助理会话',
+          onClick: toggle,
+          style: {
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: 5,
+            padding: '3px 9px',
+            borderRadius: 999,
+            border: `1px solid ${open ? palette.brandBorder : 'var(--dsw-alias-border-l2, rgba(128,128,128,0.28))'}`,
+            background: open ? palette.brandBg : 'var(--dsw-alias-bg-layer-1, transparent)',
+            color: open ? palette.brandFg : 'var(--dsw-alias-label-primary, inherit)',
+            fontSize: 12,
+            fontWeight: 500,
+            cursor: 'pointer',
+            flex: 'none',
+            lineHeight: 1.4,
+          },
+        },
+          React.createElement(WorkbenchIcon, { size: 13, active: open }),
+          React.createElement('span', null, '小助理会话'),
+          React.createElement('span', {
+            style: {
+              fontSize: 10.5,
+              padding: '0 5px',
+              borderRadius: 999,
+              background: palette.subtleBg,
+              color: anyWaiting ? palette.warnFg : anyBusy ? palette.brandFg : 'var(--dsw-alias-label-secondary, inherit)',
+              fontWeight: 600,
+            },
+          }, String(Math.max(1, sessions.length))),
+          (anyWaiting || anyBusy) ? React.createElement('span', {
+            'aria-hidden': true,
+            style: {
+              width: 6,
+              height: 6,
+              borderRadius: 999,
+              background: anyWaiting ? palette.warnFg : palette.brandFg,
+            },
+          }) : null,
+          React.createElement('span', { style: { fontSize: 10, opacity: 0.7 } }, '▾'),
+        ),
+        open ? React.createElement(AssistantSessionsPopover, {
+          anchorRect,
+          placement: 'bottom',
+          sessions,
+          currentSessionId: sessionId,
+          activeSessionId: activeId,
+          palette,
+          busyAction,
+          onSelect: (item) => openAssistantSessionTarget(ctx, item, { preferStandalone: true }),
+          onCreate: () => void handleCreate(),
+          onRename: (sid, title) => void handleRename(sid, title),
+          onRemove: (sid) => void handleRemove(sid),
+          onOpenWorkbench: handleOpenWorkbench,
+          onClose: () => setOpen(false),
+        }) : null,
+      )
+    }
+
+    /**
+     * 左侧全局导航栏底部「小助理会话」快速切换入口（注册在 sidebar.footer.action）。
+     * 无论当前处于哪个项目会话或页面，均可一键查看所有小助理对话状态并切换/新建。
+     */
+    function AssistantSidebarSessionsTrigger({ ctx, wide = true, useSessions }) {
+      const palette = hostAccentPalette(useHostDarkTheme())
+      const btnRef = useRef(null)
+      const [open, setOpen] = useState(false)
+      const [anchorRect, setAnchorRect] = useState(null)
+      const {
+        sessions,
+        activeId,
+        busyAction,
+        handleCreate,
+        handleRename,
+        handleRemove,
+        handleOpenWorkbench,
+      } = useSyncedAssistantSessions(ctx, useSessions)
+
+      const listSnap = typeof useSessions === 'function'
+        ? useSessions((s) => s)
+        : readClientService(ctx, 'sessions')?.list?.getSnapshot?.()
+      const viewedSid = activeSessionId(listSnap) ?? null
+      const currentAssistantSid = sessions.some((item) => item.sessionId === viewedSid) ? viewedSid : null
+
+      const anyWaiting = sessions.some((item) => item.status === 'waiting')
+      const anyBusy = sessions.some((item) => item.busy || item.status === 'working' || item.status === 'thinking')
+      const count = sessions.length
+
+      const toggle = () => {
+        if (!open) {
+          const rect = btnRef.current?.getBoundingClientRect?.() ?? null
+          setAnchorRect(rect)
+          void refreshAssistantSessions({ refresh: true })
+        }
+        setOpen((v) => !v)
+      }
+
+      return React.createElement(React.Fragment, null,
+        React.createElement('button', {
+          ref: btnRef,
+          type: 'button',
+          'data-wb-sidebar-switcher': 'true',
+          'aria-expanded': open,
+          'aria-haspopup': 'dialog',
+          title: count > 0 ? `小助理会话（${count}）` : '小助理会话',
+          onClick: toggle,
+          style: {
+            display: 'inline-flex',
+            alignItems: 'center',
+            justifyContent: wide ? 'flex-start' : 'center',
+            gap: 6,
+            padding: wide ? '5px 8px' : '6px',
+            borderRadius: 'var(--dsw-radius-md, 8px)',
+            border: open ? `1px solid ${palette.brandBorder}` : '1px solid transparent',
+            background: open ? 'var(--dsw-specific-sidebar-nav-item-active, rgba(47,84,235,0.10))' : 'transparent',
+            color: open ? palette.brandFg : 'var(--dsw-alias-label-secondary, inherit)',
+            cursor: 'pointer',
+            fontSize: 12,
+            fontWeight: 500,
+            position: 'relative',
+          },
+        },
+          React.createElement(WorkbenchIcon, { size: 15, active: open }),
+          wide ? React.createElement('span', { style: { whiteSpace: 'nowrap' } }, '小助理会话') : null,
+          wide && count > 0 ? React.createElement('span', {
+            style: {
+              fontSize: 10.5,
+              padding: '0 5px',
+              borderRadius: 999,
+              background: palette.subtleBg,
+              color: anyWaiting ? palette.warnFg : anyBusy ? palette.brandFg : 'var(--dsw-alias-label-secondary, inherit)',
+              fontWeight: 600,
+            },
+          }, String(count)) : null,
+          (anyWaiting || anyBusy) ? React.createElement('span', {
+            'aria-hidden': true,
+            style: {
+              width: 6,
+              height: 6,
+              borderRadius: 999,
+              background: anyWaiting ? palette.warnFg : palette.brandFg,
+              ...(wide ? {} : { position: 'absolute', top: 4, right: 4 }),
+            },
+          }) : null,
+        ),
+        open ? React.createElement(AssistantSessionsPopover, {
+          anchorRect,
+          placement: 'top',
+          sessions,
+          currentSessionId: currentAssistantSid,
+          activeSessionId: activeId,
+          palette,
+          busyAction,
+          onSelect: (item) => openAssistantSessionTarget(ctx, item, { preferStandalone: true }),
+          onCreate: () => void handleCreate(),
+          onRename: (sid, title) => void handleRename(sid, title),
+          onRemove: (sid) => void handleRemove(sid),
+          onOpenWorkbench: handleOpenWorkbench,
+          onClose: () => setOpen(false),
+        }) : null,
       )
     }
 
@@ -1002,6 +1909,29 @@ window.__ModuleLoader__.load({
     // 配色选项的**值**来自端点的字段元数据（fields.bubbleTheme.values），
     // 这里只留显示用的中文标签（文案属于面板）
     const BUBBLE_THEME_LABELS = { light: '浅色（黑字）', dark: '深色（白字）' }
+    const SKIN_STATE_LABELS = [
+      ['IDLE', '待机'],
+      ['THINKING', '思考'],
+      ['WORKING', '干活'],
+      ['WAITING', '等你确认'],
+      ['SUCCESS', '完成'],
+      ['ERROR', '出错'],
+    ]
+    const SKIN_ACTION_LABELS = [
+      ['pat', '摸头'],
+      ['poke', '戳一下'],
+      ['feed', '投喂'],
+      ['praise', '夸夸'],
+    ]
+    const LOOP_MODE_LABELS = [
+      ['loop', '循环'],
+      ['pingpong', '往返'],
+      ['once', '单次'],
+    ]
+    const RENDER_MODE_LABELS = [
+      ['smooth', '平滑'],
+      ['pixel', '像素风'],
+    ]
     const ACTIONS = [
       ['pat', '摸摸头'],
       ['poke', '戳一下'],
@@ -1051,6 +1981,1097 @@ window.__ModuleLoader__.load({
       })
     }
 
+    function readFileAsBase64(file) {
+      return new Promise((resolve, reject) => {
+        const reader = new window.FileReader()
+        reader.onload = () => {
+          const result = String(reader.result ?? '')
+          const comma = result.indexOf(',')
+          resolve(comma >= 0 ? result.slice(comma + 1) : result)
+        }
+        reader.onerror = () => reject(new Error(`读取文件失败：${file.name}`))
+        reader.readAsDataURL(file)
+      })
+    }
+
+    function skinAssetUrl(skinId, file, source) {
+      if (!skinId || !file) return ''
+      const params = new URLSearchParams({ file })
+      if (source === 'builtin') params.set('source', 'builtin')
+      return `${CONFIG_ENDPOINT}/skins/${encodeURIComponent(skinId)}/asset?${params.toString()}`
+    }
+
+    function PetSkinSection({ value, palette, running, writable, writePatch }) {
+      const [skins, setSkins] = useState([])
+      const [activeSkin, setActiveSkin] = useState(value.activeSkin ?? null)
+      const [skinsDir, setSkinsDir] = useState('')
+      const [envOverride, setEnvOverride] = useState(Boolean(value.envOverride))
+      const [skinPathInput, setSkinPathInput] = useState(value.skinPath ?? '')
+      const [editingId, setEditingId] = useState('')
+      const [detail, setDetail] = useState(null)
+      const [detailLoading, setDetailLoading] = useState(false)
+      const [metaDraft, setMetaDraft] = useState(null)
+      const [clipDrafts, setClipDrafts] = useState({})
+      const [slotTab, setSlotTab] = useState({ type: 'state', key: 'IDLE' })
+      const [panelMode, setPanelMode] = useState('') // '' | 'create' | 'clone' | 'import'
+      const [formDraft, setFormDraft] = useState({ id: '', name: '', sourceId: 'builtin', sourcePath: '', extends: 'builtin', renderMode: 'smooth' })
+      const [uploadDraft, setUploadDraft] = useState({ clipId: '', fps: 12, loopMode: 'loop', weight: 1 })
+      const [bindClipId, setBindClipId] = useState('')
+      const [confirmDeleteId, setConfirmDeleteId] = useState('')
+      const [sectionBusy, setSectionBusy] = useState(false)
+      const [notice, setNotice] = useState('')
+      const [errMsg, setErrMsg] = useState('')
+      const fileInputRef = useRef(null)
+
+      const inputStyle = {
+        padding: '4px 8px',
+        borderRadius: 7,
+        border: '1px solid var(--dsw-alias-border-l2, rgba(128,128,128,0.3))',
+        background: 'var(--dsw-alias-bg-layer-1, transparent)',
+        color: 'var(--dsw-alias-label-primary, inherit)',
+        fontSize: 12,
+      }
+      const btnStyle = {
+        padding: '4px 10px',
+        borderRadius: 7,
+        border: '1px solid var(--dsw-alias-border-l2, rgba(128,128,128,0.3))',
+        background: 'var(--dsw-alias-bg-layer-1, transparent)',
+        color: 'var(--dsw-alias-label-primary, inherit)',
+        cursor: 'pointer',
+        fontSize: 12,
+      }
+      const primaryBtnStyle = {
+        ...btnStyle,
+        border: `1px solid ${palette.brandBorder}`,
+        background: palette.brandBg,
+        color: palette.brandFg,
+        fontWeight: 600,
+      }
+
+      const syncMetaFromDetail = (skin) => {
+        if (!skin) {
+          setMetaDraft(null)
+          setClipDrafts({})
+          return
+        }
+        setMetaDraft({
+          name: skin.name ?? '',
+          selfName: skin.selfName ?? '',
+          author: skin.author ?? '',
+          description: skin.description ?? '',
+          extends: skin.extends ?? '',
+          renderMode: skin.renderMode ?? 'smooth',
+          bubbleBand: skin.bubbleBand ?? 84,
+          defaultScale: skin.defaultScale ?? '',
+          headRatio: skin.clickZones?.headRatio ?? 0.45,
+          tailRatio: skin.clickZones?.tailRatio ?? 0.72,
+          linesPat: (skin.lines?.pat ?? []).join('\n'),
+          linesPoke: (skin.lines?.poke ?? []).join('\n'),
+          linesFeed: (skin.lines?.feed ?? []).join('\n'),
+          linesPraise: (skin.lines?.praise ?? []).join('\n'),
+        })
+        const drafts = {}
+        for (const [cid, c] of Object.entries(skin.clips ?? {})) {
+          if (c.inherited) continue
+          drafts[cid] = {
+            fps: c.fps ?? (c.frameMs ? Number((1000 / c.frameMs).toFixed(1)) : 12),
+            loopMode: c.loopMode ?? 'loop',
+            weight: c.weight ?? 1,
+            scale: c.scale ?? 1,
+            top: c.top ?? 0,
+            enabled: c.enabled !== false,
+          }
+        }
+        setClipDrafts(drafts)
+      }
+
+      const loadSkins = async () => {
+        try {
+          const res = await fetch(`${CONFIG_ENDPOINT}/skins`, { cache: 'no-store' })
+          if (!res.ok) return
+          const data = await res.json()
+          setSkins(Array.isArray(data.skins) ? data.skins : [])
+          if (data.activeSkin) setActiveSkin(data.activeSkin)
+          if (data.skinsDir) setSkinsDir(data.skinsDir)
+          setEnvOverride(Boolean(data.envOverride))
+        } catch {
+          // 静默跳过，由主卡片负责可用性状态
+        }
+      }
+
+      const loadDetail = async (id) => {
+        if (!id) return
+        setDetailLoading(true)
+        setErrMsg('')
+        try {
+          const res = await fetch(`${CONFIG_ENDPOINT}/skins/${encodeURIComponent(id)}`, { cache: 'no-store' })
+          const data = await res.json().catch(() => ({}))
+          if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`)
+          setEditingId(id)
+          setDetail(data.skin)
+          syncMetaFromDetail(data.skin)
+        } catch (err) {
+          setErrMsg(err instanceof Error ? err.message : String(err))
+        } finally {
+          setDetailLoading(false)
+        }
+      }
+
+      useEffect(() => {
+        void loadSkins()
+      }, [value.skin, value.skinPath])
+
+      useEffect(() => {
+        setSkinPathInput(value.skinPath ?? '')
+      }, [value.skinPath])
+
+      const activateSkin = async (skinId) => {
+        setErrMsg('')
+        setNotice('')
+        await writePatch({ skin: skinId, skinPath: '' })
+        await loadSkins()
+        setNotice(`已切换为「${skins.find((s) => s.id === skinId)?.name || skinId}」`)
+      }
+
+      const applySkinPath = async (nextPath) => {
+        setErrMsg('')
+        setNotice('')
+        await writePatch({ skinPath: nextPath })
+        await loadSkins()
+        setNotice(nextPath ? '已应用外部形象目录' : '已清除外部目录覆盖')
+      }
+
+      const submitManageForm = async () => {
+        setSectionBusy(true)
+        setErrMsg('')
+        setNotice('')
+        try {
+          let url = `${CONFIG_ENDPOINT}/skins`
+          let body = {}
+          if (panelMode === 'create') {
+            body = {
+              id: formDraft.id.trim(),
+              name: formDraft.name.trim() || formDraft.id.trim(),
+              extends: formDraft.extends,
+              renderMode: formDraft.renderMode,
+            }
+          } else if (panelMode === 'clone') {
+            url = `${CONFIG_ENDPOINT}/skins/clone`
+            body = {
+              sourceId: formDraft.sourceId || 'builtin',
+              id: formDraft.id.trim(),
+              name: formDraft.name.trim() || `${formDraft.id.trim()}`,
+            }
+          } else if (panelMode === 'import') {
+            url = `${CONFIG_ENDPOINT}/skins/import`
+            body = {
+              sourcePath: formDraft.sourcePath.trim(),
+              id: formDraft.id.trim() || undefined,
+              name: formDraft.name.trim() || undefined,
+            }
+          }
+          const res = await fetch(url, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(body),
+          })
+          const data = await res.json().catch(() => ({}))
+          if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`)
+          setPanelMode('')
+          if (Array.isArray(data.skins)) setSkins(data.skins)
+          if (data.skin) {
+            setEditingId(data.skin.id)
+            setDetail(data.skin)
+            syncMetaFromDetail(data.skin)
+            setNotice(`已创建形象「${data.skin.name}」，可立即上传序列帧或点击启用`)
+          }
+        } catch (err) {
+          setErrMsg(err instanceof Error ? err.message : String(err))
+        } finally {
+          setSectionBusy(false)
+        }
+      }
+
+      const deleteSkinItem = async (id) => {
+        setSectionBusy(true)
+        setErrMsg('')
+        setNotice('')
+        try {
+          const res = await fetch(`${CONFIG_ENDPOINT}/skins/${encodeURIComponent(id)}`, { method: 'DELETE' })
+          const data = await res.json().catch(() => ({}))
+          if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`)
+          setConfirmDeleteId('')
+          if (editingId === id) {
+            setEditingId('')
+            setDetail(null)
+            setMetaDraft(null)
+          }
+          if (Array.isArray(data.skins)) setSkins(data.skins)
+          if (data.activeSkin) setActiveSkin(data.activeSkin)
+          setNotice(`已删除形象「${id}」`)
+        } catch (err) {
+          setErrMsg(err instanceof Error ? err.message : String(err))
+        } finally {
+          setSectionBusy(false)
+        }
+      }
+
+      const saveMeta = async () => {
+        if (!detail || !detail.editable || !metaDraft) return
+        setSectionBusy(true)
+        setErrMsg('')
+        setNotice('')
+        try {
+          const parseLines = (text) => String(text ?? '').split('\n').map((l) => l.trim()).filter(Boolean)
+          const lines = {}
+          for (const [k, rawText] of [
+            ['pat', metaDraft.linesPat],
+            ['poke', metaDraft.linesPoke],
+            ['feed', metaDraft.linesFeed],
+            ['praise', metaDraft.linesPraise],
+          ]) {
+            const arr = parseLines(rawText)
+            if (arr.length > 0) lines[k] = arr
+          }
+          const res = await fetch(`${CONFIG_ENDPOINT}/skins/${encodeURIComponent(detail.id)}`, {
+            method: 'PATCH',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              name: metaDraft.name,
+              selfName: metaDraft.selfName,
+              author: metaDraft.author,
+              description: metaDraft.description,
+              extends: metaDraft.extends,
+              renderMode: metaDraft.renderMode,
+              bubbleBand: Number(metaDraft.bubbleBand) || 84,
+              defaultScale: metaDraft.defaultScale === '' ? null : Number(metaDraft.defaultScale),
+              clickZones: { headRatio: Number(metaDraft.headRatio) || 0.45, tailRatio: Number(metaDraft.tailRatio) || 0.72 },
+              lines,
+            }),
+          })
+          const data = await res.json().catch(() => ({}))
+          if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`)
+          setDetail(data.skin)
+          syncMetaFromDetail(data.skin)
+          if (Array.isArray(data.skins)) setSkins(data.skins)
+          if (data.activeSkin) setActiveSkin(data.activeSkin)
+          setNotice('已保存形象配置并热更新')
+        } catch (err) {
+          setErrMsg(err instanceof Error ? err.message : String(err))
+        } finally {
+          setSectionBusy(false)
+        }
+      }
+
+      const saveClipConfig = async (clipId) => {
+        if (!detail || !detail.editable || !clipDrafts[clipId]) return
+        setSectionBusy(true)
+        setErrMsg('')
+        setNotice('')
+        try {
+          const draft = clipDrafts[clipId]
+          const res = await fetch(`${CONFIG_ENDPOINT}/skins/${encodeURIComponent(detail.id)}`, {
+            method: 'PATCH',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              clips: {
+                [clipId]: {
+                  fps: Number(draft.fps) || 12,
+                  loopMode: draft.loopMode,
+                  weight: Number(draft.weight) || 1,
+                  scale: Number(draft.scale) || 1,
+                  top: Number(draft.top) || 0,
+                  enabled: draft.enabled !== false,
+                },
+              },
+            }),
+          })
+          const data = await res.json().catch(() => ({}))
+          if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`)
+          setDetail(data.skin)
+          syncMetaFromDetail(data.skin)
+          setNotice(`已保存动画「${clipId}」参数`)
+        } catch (err) {
+          setErrMsg(err instanceof Error ? err.message : String(err))
+        } finally {
+          setSectionBusy(false)
+        }
+      }
+
+      const updateSlotBinding = async (nextList) => {
+        if (!detail || !detail.editable) return
+        setSectionBusy(true)
+        setErrMsg('')
+        setNotice('')
+        try {
+          const body = slotTab.type === 'state'
+            ? { states: { [slotTab.key]: nextList } }
+            : { actions: { [slotTab.key]: nextList } }
+          const res = await fetch(`${CONFIG_ENDPOINT}/skins/${encodeURIComponent(detail.id)}`, {
+            method: 'PATCH',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(body),
+          })
+          const data = await res.json().catch(() => ({}))
+          if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`)
+          setDetail(data.skin)
+          syncMetaFromDetail(data.skin)
+          setNotice('已更新绑定并实时生效')
+        } catch (err) {
+          setErrMsg(err instanceof Error ? err.message : String(err))
+        } finally {
+          setSectionBusy(false)
+        }
+      }
+
+      const handleUploadFiles = async (fileList) => {
+        if (!detail || !detail.editable) return
+        const files = Array.from(fileList || [])
+        if (files.length === 0) return
+        setSectionBusy(true)
+        setErrMsg('')
+        setNotice('')
+        try {
+          const encoded = []
+          for (const file of files) {
+            encoded.push({
+              filename: file.name,
+              data: await readFileAsBase64(file),
+            })
+          }
+          const res = await fetch(`${CONFIG_ENDPOINT}/skins/${encodeURIComponent(detail.id)}/clips`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              clipId: uploadDraft.clipId.trim() || undefined,
+              fps: Number(uploadDraft.fps) || 12,
+              loopMode: uploadDraft.loopMode,
+              weight: Number(uploadDraft.weight) || 1,
+              targetType: slotTab.type,
+              targetKey: slotTab.key,
+              files: encoded,
+            }),
+          })
+          const data = await res.json().catch(() => ({}))
+          if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`)
+          setDetail(data.skin)
+          syncMetaFromDetail(data.skin)
+          if (Array.isArray(data.skins)) setSkins(data.skins)
+          setUploadDraft((prev) => ({ ...prev, clipId: '' }))
+          if (fileInputRef.current) fileInputRef.current.value = ''
+          setNotice(`已上传并绑定「${data.clipId}」（${encoded.length} 帧）`)
+        } catch (err) {
+          setErrMsg(err instanceof Error ? err.message : String(err))
+        } finally {
+          setSectionBusy(false)
+        }
+      }
+
+      const removeClip = async (clipId) => {
+        if (!detail || !detail.editable) return
+        setSectionBusy(true)
+        setErrMsg('')
+        setNotice('')
+        try {
+          const res = await fetch(`${CONFIG_ENDPOINT}/skins/${encodeURIComponent(detail.id)}/clips/${encodeURIComponent(clipId)}`, {
+            method: 'DELETE',
+          })
+          const data = await res.json().catch(() => ({}))
+          if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`)
+          setDetail(data.skin)
+          syncMetaFromDetail(data.skin)
+          if (Array.isArray(data.skins)) setSkins(data.skins)
+          setNotice(`已删除动画「${clipId}」`)
+        } catch (err) {
+          setErrMsg(err instanceof Error ? err.message : String(err))
+        } finally {
+          setSectionBusy(false)
+        }
+      }
+
+      const previewOnPet = async ({ skinId, clip, state, action, label }) => {
+        setErrMsg('')
+        try {
+          const res = await fetch(`${CONFIG_ENDPOINT}/preview`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              skinId,
+              clip,
+              state,
+              action,
+              message: label ? `试播：${label}` : undefined,
+              ttlMs: 4500,
+            }),
+          })
+          const data = await res.json().catch(() => ({}))
+          if (res.status === 409) {
+            setErrMsg('桌面宠物当前未运行，无法试播')
+            return
+          }
+          if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`)
+          setNotice(`已在桌面宠物上试播「${clip || label || skinId}」`)
+        } catch (err) {
+          setErrMsg(err instanceof Error ? err.message : String(err))
+        }
+      }
+
+      const activeId = activeSkin?.id || value.skin || 'builtin'
+      const currentSlotClips = detail
+        ? (slotTab.type === 'state' ? (detail.states?.[slotTab.key] ?? []) : (detail.actions?.[slotTab.key] ?? []))
+        : []
+      const currentSlotInherited = detail
+        ? Boolean(slotTab.type === 'state' ? detail.inheritedStates?.[slotTab.key] : detail.inheritedActions?.[slotTab.key])
+        : false
+      const allAvailableClips = detail ? Object.keys(detail.clips ?? {}) : []
+      const unbindableCandidates = allAvailableClips.filter((cid) => !currentSlotClips.includes(cid))
+
+      return React.createElement('li', {
+        style: {
+          borderTop: '1px solid var(--dsw-alias-border-l2, rgba(128,128,128,0.22))',
+          paddingTop: 12,
+          display: 'grid',
+          gap: 10,
+        },
+      },
+        React.createElement('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
+          React.createElement('div', null,
+            React.createElement('strong', { style: { fontSize: 13.5 } }, '宠物形象与动画（序列帧）'),
+            React.createElement('small', { style: hintStyle },
+              `当前生效：${activeSkin?.name || activeId}（${activeSkin?.renderMode === 'pixel' ? '像素风' : '平滑'}）· 自定义形象目录：${skinsDir || '$DSH_HOME/dsh-assistant/skins'}`),
+          ),
+          React.createElement('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap' } },
+            React.createElement('button', {
+              type: 'button',
+              disabled: sectionBusy,
+              style: btnStyle,
+              onClick: () => {
+                setPanelMode(panelMode === 'clone' ? '' : 'clone')
+                setFormDraft({ id: `my-pet-${skins.length}`, name: '我的自定义形象', sourceId: activeId === '__external__' || activeId === '__env__' ? 'builtin' : activeId, sourcePath: '', extends: 'builtin', renderMode: 'smooth' })
+              },
+            }, '克隆形象'),
+            React.createElement('button', {
+              type: 'button',
+              disabled: sectionBusy,
+              style: btnStyle,
+              onClick: () => {
+                setPanelMode(panelMode === 'create' ? '' : 'create')
+                setFormDraft({ id: `custom-${skins.length}`, name: '新建形象', sourceId: 'builtin', sourcePath: '', extends: 'builtin', renderMode: 'smooth' })
+              },
+            }, '新建形象'),
+            React.createElement('button', {
+              type: 'button',
+              disabled: sectionBusy,
+              style: btnStyle,
+              onClick: () => {
+                setPanelMode(panelMode === 'import' ? '' : 'import')
+                setFormDraft({ id: '', name: '', sourceId: 'builtin', sourcePath: '', extends: '', renderMode: 'smooth' })
+              },
+            }, '目录导入'),
+          ),
+        ),
+
+        envOverride
+          ? React.createElement('div', {
+            style: { padding: '6px 10px', borderRadius: 8, background: palette.warnBg, color: palette.warnFg, fontSize: 12 },
+          }, '当前进程设置了环境变量 DSH_ASSISTANT_ASSET_ROOT（最高优先级），将覆盖下方形象选择。')
+          : null,
+
+        activeSkin?.fellBack
+          ? React.createElement('div', {
+            style: { padding: '6px 10px', borderRadius: 8, background: palette.warnBg, color: palette.warnFg, fontSize: 12 },
+          }, `形象回退提示：${(activeSkin.diagnostics ?? []).join('；') || '已自动回退到内置形象'}`)
+          : null,
+
+        // 外部目录快捷指定（对应 settings.skinPath）
+        React.createElement('div', { style: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' } },
+          React.createElement('span', { style: { fontSize: 12, opacity: 0.78 } }, '外部目录 (skinPath)：'),
+          React.createElement('input', {
+            type: 'text',
+            value: skinPathInput,
+            placeholder: '可选：本机序列帧形象包目录绝对路径',
+            disabled: !writable || sectionBusy,
+            style: { ...inputStyle, flex: '1 1 220px' },
+            onChange: (event) => setSkinPathInput(event.target.value),
+          }),
+          React.createElement('button', {
+            type: 'button',
+            disabled: !writable || sectionBusy,
+            style: btnStyle,
+            onClick: () => void applySkinPath(skinPathInput.trim()),
+          }, '应用目录'),
+          value.skinPath
+            ? React.createElement('button', {
+              type: 'button',
+              disabled: !writable || sectionBusy,
+              style: btnStyle,
+              onClick: () => void applySkinPath(''),
+            }, '清除')
+            : null,
+        ),
+
+        // 新建 / 克隆 / 目录导入内联表单
+        panelMode
+          ? React.createElement('div', {
+            style: {
+              padding: 10,
+              borderRadius: 9,
+              border: '1px solid var(--dsw-alias-border-l2, rgba(128,128,128,0.28))',
+              background: palette.subtleBg,
+              display: 'grid',
+              gap: 8,
+            },
+          },
+            React.createElement('strong', { style: { fontSize: 12.5 } },
+              panelMode === 'create' ? '新建自定义形象包' : panelMode === 'clone' ? '克隆形象包' : '从本地序列帧目录导入'),
+            panelMode === 'clone'
+              ? React.createElement('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
+                React.createElement('span', { style: { fontSize: 12 } }, '源形象：'),
+                React.createElement('select', {
+                  value: formDraft.sourceId,
+                  style: inputStyle,
+                  onChange: (e) => setFormDraft((p) => ({ ...p, sourceId: e.target.value })),
+                }, ...skins.map((s) => React.createElement('option', { key: s.id, value: s.id }, `${s.name} (${s.id})`))),
+              )
+              : null,
+            panelMode === 'import'
+              ? React.createElement('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
+                React.createElement('span', { style: { fontSize: 12 } }, '源目录路径：'),
+                React.createElement('input', {
+                  type: 'text',
+                  value: formDraft.sourcePath,
+                  placeholder: '例如 /Users/you/my-pet-frames（支持含 pet-skin.json 或按状态子目录自动扫描）',
+                  style: { ...inputStyle, flex: '1 1 260px' },
+                  onChange: (e) => setFormDraft((p) => ({ ...p, sourcePath: e.target.value })),
+                }),
+              )
+              : null,
+            React.createElement('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
+              React.createElement('input', {
+                type: 'text',
+                value: formDraft.id,
+                placeholder: panelMode === 'import' ? '目标 ID（留空按目录名生成）' : '形象 ID（英文/数字/-/_）',
+                style: { ...inputStyle, width: 170 },
+                onChange: (e) => setFormDraft((p) => ({ ...p, id: e.target.value })),
+              }),
+              React.createElement('input', {
+                type: 'text',
+                value: formDraft.name,
+                placeholder: '显示名称（例如 像素小猫）',
+                style: { ...inputStyle, width: 170 },
+                onChange: (e) => setFormDraft((p) => ({ ...p, name: e.target.value })),
+              }),
+              panelMode === 'create'
+                ? React.createElement('select', {
+                  value: formDraft.extends,
+                  style: inputStyle,
+                  onChange: (e) => setFormDraft((p) => ({ ...p, extends: e.target.value })),
+                },
+                  React.createElement('option', { value: 'builtin' }, '继承内置形象兜底（推荐）'),
+                  React.createElement('option', { value: '' }, '纯空白形象（不继承）'),
+                )
+                : null,
+              panelMode === 'create'
+                ? React.createElement('select', {
+                  value: formDraft.renderMode,
+                  style: inputStyle,
+                  onChange: (e) => setFormDraft((p) => ({ ...p, renderMode: e.target.value })),
+                }, ...RENDER_MODE_LABELS.map(([k, l]) => React.createElement('option', { key: k, value: k }, `渲染：${l}`)))
+                : null,
+            ),
+            React.createElement('div', { style: { display: 'flex', gap: 8 } },
+              React.createElement('button', {
+                type: 'button',
+                disabled: sectionBusy,
+                style: primaryBtnStyle,
+                onClick: () => void submitManageForm(),
+              }, sectionBusy ? '处理中…' : '确认'),
+              React.createElement('button', {
+                type: 'button',
+                style: btnStyle,
+                onClick: () => setPanelMode(''),
+              }, '取消'),
+            ),
+          )
+          : null,
+
+        // 形象包卡片列表
+        React.createElement('div', {
+          style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(220px, 1fr))', gap: 8 },
+        },
+          ...skins.map((skin) => {
+            const isActive = activeId === skin.id && !value.skinPath
+            const isEditing = editingId === skin.id
+            const thumb = skin.previewClip
+              ? skinAssetUrl(skin.id, skin.previewClip.file, skin.previewClip.source)
+              : ''
+            return React.createElement('div', {
+              key: skin.id,
+              style: {
+                border: `1px solid ${isActive ? palette.brandBorder : 'var(--dsw-alias-border-l2, rgba(128,128,128,0.26))'}`,
+                borderRadius: 10,
+                padding: 10,
+                background: isActive ? palette.brandBg : 'var(--dsw-alias-bg-layer-1, transparent)',
+                display: 'grid',
+                gap: 6,
+              },
+            },
+              React.createElement('div', { style: { display: 'flex', gap: 8, alignItems: 'center' } },
+                thumb
+                  ? React.createElement('img', {
+                    src: thumb,
+                    alt: skin.name,
+                    style: {
+                      width: 44,
+                      height: 44,
+                      objectFit: 'contain',
+                      borderRadius: 6,
+                      background: palette.subtleBg,
+                      imageRendering: skin.renderMode === 'pixel' ? 'pixelated' : 'auto',
+                      flex: '0 0 auto',
+                    },
+                  })
+                  : React.createElement('div', {
+                    style: {
+                      width: 44, height: 44, borderRadius: 6, background: palette.subtleBg,
+                      display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 11, opacity: 0.65,
+                    },
+                  }, '无图'),
+                React.createElement('div', { style: { minWidth: 0, flex: 1 } },
+                  React.createElement('div', { style: { fontWeight: 600, fontSize: 12.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, skin.name),
+                  React.createElement('div', { style: { fontSize: 11, opacity: 0.72 } },
+                    `${skin.id} · ${skin.clipCount} 段 · ${skin.renderMode === 'pixel' ? '像素风' : '平滑'}${skin.builtin ? ' · 内置' : ''}`),
+                ),
+              ),
+              React.createElement('div', { style: { display: 'flex', gap: 5, flexWrap: 'wrap' } },
+                React.createElement('button', {
+                  type: 'button',
+                  disabled: !writable || sectionBusy || isActive || !skin.valid,
+                  style: isActive ? { ...btnStyle, opacity: 0.7, cursor: 'default' } : primaryBtnStyle,
+                  onClick: () => void activateSkin(skin.id),
+                }, isActive ? '已启用' : '启用'),
+                React.createElement('button', {
+                  type: 'button',
+                  disabled: sectionBusy,
+                  style: isEditing ? { ...btnStyle, borderColor: palette.brandBorder } : btnStyle,
+                  onClick: () => {
+                    if (isEditing) { setEditingId(''); setDetail(null); setMetaDraft(null) }
+                    else void loadDetail(skin.id)
+                  },
+                }, isEditing ? '收起配置' : '配置动画'),
+                !skin.builtin
+                  ? (confirmDeleteId === skin.id
+                    ? React.createElement('button', {
+                      type: 'button',
+                      disabled: sectionBusy,
+                      style: { ...btnStyle, color: palette.dangerFg, borderColor: palette.dangerFg },
+                      onClick: () => void deleteSkinItem(skin.id),
+                    }, '确认删除')
+                    : React.createElement('button', {
+                      type: 'button',
+                      disabled: sectionBusy,
+                      style: { ...btnStyle, color: palette.dangerFg },
+                      onClick: () => setConfirmDeleteId(skin.id),
+                    }, '删除'))
+                  : null,
+              ),
+            )
+          }),
+        ),
+
+        // 选中形象的详细配置与动画编辑器
+        detailLoading
+          ? React.createElement('div', { style: hintStyle }, '正在读取形象配置…')
+          : null,
+
+        detail && metaDraft
+          ? React.createElement('div', {
+            style: {
+              border: '1px solid var(--dsw-alias-border-l2, rgba(128,128,128,0.28))',
+              borderRadius: 10,
+              padding: 12,
+              display: 'grid',
+              gap: 12,
+            },
+          },
+            React.createElement('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
+              React.createElement('strong', { style: { fontSize: 13 } },
+                `形象编辑器：${detail.name} (${detail.id})${detail.builtin ? ' · 内置只读' : ''}`),
+              detail.builtin
+                ? React.createElement('button', {
+                  type: 'button',
+                  style: primaryBtnStyle,
+                  onClick: () => {
+                    setPanelMode('clone')
+                    setFormDraft({ id: `custom-${skins.length}`, name: '基于内置自定义', sourceId: 'builtin', sourcePath: '', extends: 'builtin', renderMode: 'smooth' })
+                  },
+                }, '克隆后自定义')
+                : React.createElement('button', {
+                  type: 'button',
+                  disabled: sectionBusy,
+                  style: primaryBtnStyle,
+                  onClick: () => void saveMeta(),
+                }, sectionBusy ? '保存中…' : '保存形象设置'),
+            ),
+
+            // 元信息、渲染风格、称呼与互动台词
+            detail.editable
+              ? React.createElement('div', { style: { display: 'grid', gap: 8 } },
+                React.createElement('div', { style: { display: 'flex', gap: 8, flexWrap: 'wrap' } },
+                  React.createElement('label', { style: { display: 'grid', gap: 3, fontSize: 11.5 } },
+                    '显示名称',
+                    React.createElement('input', {
+                      type: 'text',
+                      value: metaDraft.name,
+                      style: { ...inputStyle, width: 140 },
+                      onChange: (e) => setMetaDraft((p) => ({ ...p, name: e.target.value })),
+                    }),
+                  ),
+                  React.createElement('label', { style: { display: 'grid', gap: 3, fontSize: 11.5 } },
+                    '宠物称呼 (selfName)',
+                    React.createElement('input', {
+                      type: 'text',
+                      value: metaDraft.selfName,
+                      placeholder: '默认使用宿主称呼',
+                      style: { ...inputStyle, width: 130 },
+                      onChange: (e) => setMetaDraft((p) => ({ ...p, selfName: e.target.value })),
+                    }),
+                  ),
+                  React.createElement('label', { style: { display: 'grid', gap: 3, fontSize: 11.5 } },
+                    '渲染风格',
+                    React.createElement('select', {
+                      value: metaDraft.renderMode,
+                      style: inputStyle,
+                      onChange: (e) => setMetaDraft((p) => ({ ...p, renderMode: e.target.value })),
+                    }, ...RENDER_MODE_LABELS.map(([k, l]) => React.createElement('option', { key: k, value: k }, l))),
+                  ),
+                  React.createElement('label', { style: { display: 'grid', gap: 3, fontSize: 11.5 } },
+                    '兜底继承',
+                    React.createElement('select', {
+                      value: metaDraft.extends,
+                      style: inputStyle,
+                      onChange: (e) => setMetaDraft((p) => ({ ...p, extends: e.target.value })),
+                    },
+                      React.createElement('option', { value: 'builtin' }, '继承内置 (builtin)'),
+                      React.createElement('option', { value: '' }, '不继承（纯独立）'),
+                    ),
+                  ),
+                  React.createElement('label', { style: { display: 'grid', gap: 3, fontSize: 11.5 } },
+                    '推荐缩放',
+                    React.createElement('input', {
+                      type: 'number',
+                      step: 0.05,
+                      min: 0.15,
+                      max: 2,
+                      value: metaDraft.defaultScale,
+                      placeholder: '自动',
+                      style: { ...inputStyle, width: 76 },
+                      onChange: (e) => setMetaDraft((p) => ({ ...p, defaultScale: e.target.value })),
+                    }),
+                  ),
+                  React.createElement('label', { style: { display: 'grid', gap: 3, fontSize: 11.5 } },
+                    '气泡带高度',
+                    React.createElement('input', {
+                      type: 'number',
+                      min: 34,
+                      max: 200,
+                      value: metaDraft.bubbleBand,
+                      style: { ...inputStyle, width: 76 },
+                      onChange: (e) => setMetaDraft((p) => ({ ...p, bubbleBand: e.target.value })),
+                    }),
+                  ),
+                ),
+                React.createElement('details', { style: { fontSize: 12 } },
+                  React.createElement('summary', { style: { cursor: 'pointer', opacity: 0.85 } }, '自定义互动台词与点击分区（可选）'),
+                  React.createElement('div', { style: { display: 'grid', gap: 8, marginTop: 8 } },
+                    React.createElement('div', { style: { display: 'flex', gap: 8, flexWrap: 'wrap' } },
+                      React.createElement('label', { style: { display: 'grid', gap: 3, fontSize: 11.5 } },
+                        '头部占比 (0.05-0.95)',
+                        React.createElement('input', {
+                          type: 'number', step: 0.05, min: 0.05, max: 0.95,
+                          value: metaDraft.headRatio,
+                          style: { ...inputStyle, width: 100 },
+                          onChange: (e) => setMetaDraft((p) => ({ ...p, headRatio: e.target.value })),
+                        }),
+                      ),
+                      React.createElement('label', { style: { display: 'grid', gap: 3, fontSize: 11.5 } },
+                        '尾巴起点占比 (0.05-0.95)',
+                        React.createElement('input', {
+                          type: 'number', step: 0.05, min: 0.05, max: 0.95,
+                          value: metaDraft.tailRatio,
+                          style: { ...inputStyle, width: 110 },
+                          onChange: (e) => setMetaDraft((p) => ({ ...p, tailRatio: e.target.value })),
+                        }),
+                      ),
+                    ),
+                    React.createElement('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(180px, 1fr))', gap: 6 } },
+                      ...[
+                        ['linesPat', '摸头台词（每行一句）'],
+                        ['linesPoke', '戳一下台词（每行一句）'],
+                        ['linesFeed', '投喂台词（每行一句）'],
+                        ['linesPraise', '夸夸台词（每行一句）'],
+                      ].map(([fieldKey, labelText]) => React.createElement('label', { key: fieldKey, style: { display: 'grid', gap: 3, fontSize: 11 } },
+                        labelText,
+                        React.createElement('textarea', {
+                          rows: 2,
+                          value: metaDraft[fieldKey],
+                          placeholder: '留空使用默认台词',
+                          style: { ...inputStyle, resize: 'vertical', fontFamily: 'inherit' },
+                          onChange: (e) => setMetaDraft((p) => ({ ...p, [fieldKey]: e.target.value })),
+                        }),
+                      )),
+                    ),
+                  ),
+                ),
+              )
+              : null,
+
+            // 6 状态 + 4 互动选择器
+            React.createElement('div', { style: { display: 'grid', gap: 6 } },
+              React.createElement('div', { style: { display: 'flex', gap: 4, flexWrap: 'wrap', alignItems: 'center' } },
+                React.createElement('span', { style: { fontSize: 11.5, opacity: 0.72, marginRight: 2 } }, '6 状态：'),
+                ...SKIN_STATE_LABELS.map(([key, label]) => {
+                  const selected = slotTab.type === 'state' && slotTab.key === key
+                  const count = detail.states?.[key]?.length ?? 0
+                  const inherited = Boolean(detail.inheritedStates?.[key])
+                  return React.createElement('button', {
+                    key: `st-${key}`,
+                    type: 'button',
+                    style: selected ? primaryBtnStyle : btnStyle,
+                    onClick: () => setSlotTab({ type: 'state', key }),
+                  }, `${label} (${count}${inherited ? '·继承' : ''})`)
+                }),
+              ),
+              React.createElement('div', { style: { display: 'flex', gap: 4, flexWrap: 'wrap', alignItems: 'center' } },
+                React.createElement('span', { style: { fontSize: 11.5, opacity: 0.72, marginRight: 2 } }, '4 互动：'),
+                ...SKIN_ACTION_LABELS.map(([key, label]) => {
+                  const selected = slotTab.type === 'action' && slotTab.key === key
+                  const count = detail.actions?.[key]?.length ?? 0
+                  const inherited = Boolean(detail.inheritedActions?.[key])
+                  return React.createElement('button', {
+                    key: `act-${key}`,
+                    type: 'button',
+                    style: selected ? primaryBtnStyle : btnStyle,
+                    onClick: () => setSlotTab({ type: 'action', key }),
+                  }, `${label} (${count}${inherited ? '·继承' : ''})`)
+                }),
+              ),
+            ),
+
+            // 当前槽位说明 & 恢复继承按钮
+            React.createElement('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
+              React.createElement('span', { style: { fontSize: 12, opacity: 0.8 } },
+                `当前槽位：${slotTab.key}（已绑定 ${currentSlotClips.length} 段${currentSlotInherited ? '，当前继承自内置' : ''}）`),
+              detail.editable && detail.extends && !currentSlotInherited
+                ? React.createElement('button', {
+                  type: 'button',
+                  disabled: sectionBusy,
+                  style: btnStyle,
+                  onClick: () => void updateSlotBinding(null),
+                }, '恢复继承内置')
+                : null,
+            ),
+
+            // 已绑定动画卡片列表
+            currentSlotClips.length === 0
+              ? React.createElement('div', { style: hintStyle }, '当前槽位未绑定动画（运行时将自动回落到 IDLE 或内置形象）。请在下方上传序列帧或绑定已有动画。')
+              : React.createElement('div', { style: { display: 'grid', gap: 6, maxHeight: 320, overflowY: 'auto' } },
+                ...currentSlotClips.map((cid) => {
+                  const clip = detail.clips?.[cid]
+                  if (!clip) return null
+                  const draft = clipDrafts[cid]
+                  const thumb = skinAssetUrl(detail.id, clip.file, clip.source)
+                  return React.createElement('div', {
+                    key: cid,
+                    style: {
+                      border: '1px solid var(--dsw-alias-border-l1, rgba(128,128,128,0.2))',
+                      borderRadius: 8,
+                      padding: 8,
+                      display: 'grid',
+                      gap: 6,
+                    },
+                  },
+                    React.createElement('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
+                      React.createElement('img', {
+                        src: thumb,
+                        alt: cid,
+                        style: {
+                          width: 38, height: 38, objectFit: 'contain', borderRadius: 5,
+                          background: palette.subtleBg,
+                          imageRendering: detail.renderMode === 'pixel' ? 'pixelated' : 'auto',
+                        },
+                      }),
+                      React.createElement('div', { style: { flex: '1 1 140px', minWidth: 0 } },
+                        React.createElement('div', { style: { fontWeight: 600, fontSize: 12 } },
+                          `${cid}${clip.inherited ? '（继承）' : ''}`),
+                        React.createElement('div', { style: { fontSize: 11, opacity: 0.7 } },
+                          `${clip.frameCount > 1 ? `序列帧 ${clip.frameCount} 帧` : '静图'} · ${clip.width}×${clip.height}`),
+                      ),
+                      React.createElement('button', {
+                        type: 'button',
+                        disabled: !running,
+                        style: { ...btnStyle, opacity: running ? 1 : 0.45 },
+                        onClick: () => void previewOnPet({ skinId: detail.id, clip: cid, label: cid }),
+                      }, '在宠物上试播'),
+                      detail.editable && !currentSlotInherited
+                        ? React.createElement('button', {
+                          type: 'button',
+                          disabled: sectionBusy,
+                          style: btnStyle,
+                          onClick: () => void updateSlotBinding(currentSlotClips.filter((x) => x !== cid)),
+                        }, '解绑')
+                        : null,
+                      detail.editable && !clip.inherited
+                        ? React.createElement('button', {
+                          type: 'button',
+                          disabled: sectionBusy,
+                          style: { ...btnStyle, color: palette.dangerFg },
+                          onClick: () => void removeClip(cid),
+                        }, '删除')
+                        : null,
+                    ),
+
+                    detail.editable && !clip.inherited && draft
+                      ? React.createElement('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', fontSize: 11.5 } },
+                        React.createElement('label', null, 'FPS ',
+                          React.createElement('input', {
+                            type: 'number', min: 1, max: 60, step: 1,
+                            value: draft.fps,
+                            style: { ...inputStyle, width: 56 },
+                            onChange: (e) => setClipDrafts((p) => ({ ...p, [cid]: { ...p[cid], fps: e.target.value } })),
+                          }),
+                        ),
+                        React.createElement('label', null, '循环 ',
+                          React.createElement('select', {
+                            value: draft.loopMode,
+                            style: inputStyle,
+                            onChange: (e) => setClipDrafts((p) => ({ ...p, [cid]: { ...p[cid], loopMode: e.target.value } })),
+                          }, ...LOOP_MODE_LABELS.map(([k, l]) => React.createElement('option', { key: k, value: k }, l))),
+                        ),
+                        React.createElement('label', null, '权重 ',
+                          React.createElement('input', {
+                            type: 'number', min: 0.1, max: 100, step: 0.5,
+                            value: draft.weight,
+                            style: { ...inputStyle, width: 56 },
+                            onChange: (e) => setClipDrafts((p) => ({ ...p, [cid]: { ...p[cid], weight: e.target.value } })),
+                          }),
+                        ),
+                        React.createElement('label', null, '缩放 ',
+                          React.createElement('input', {
+                            type: 'number', min: 0.1, max: 8, step: 0.1,
+                            value: draft.scale,
+                            style: { ...inputStyle, width: 56 },
+                            onChange: (e) => setClipDrafts((p) => ({ ...p, [cid]: { ...p[cid], scale: e.target.value } })),
+                          }),
+                        ),
+                        React.createElement('label', { style: { display: 'inline-flex', alignItems: 'center', gap: 4 } },
+                          React.createElement('input', {
+                            type: 'checkbox',
+                            checked: draft.enabled !== false,
+                            onChange: (e) => setClipDrafts((p) => ({ ...p, [cid]: { ...p[cid], enabled: e.target.checked } })),
+                          }),
+                          '启用',
+                        ),
+                        React.createElement('button', {
+                          type: 'button',
+                          disabled: sectionBusy,
+                          style: primaryBtnStyle,
+                          onClick: () => void saveClipConfig(cid),
+                        }, '保存'),
+                      )
+                      : null,
+                  )
+                }),
+              ),
+
+            // 自定义形象上传序列帧 & 绑定已有动画
+            detail.editable
+              ? React.createElement('div', {
+                style: {
+                  borderTop: '1px solid var(--dsw-alias-border-l1, rgba(128,128,128,0.2))',
+                  paddingTop: 10,
+                  display: 'grid',
+                  gap: 8,
+                },
+              },
+                React.createElement('div', { style: { fontSize: 12, fontWeight: 600 } },
+                  `上传序列帧或静图到「${slotTab.key}」（支持多选 .webp / .png / .jpg，单次 ≤ 25MB）`),
+                React.createElement('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', fontSize: 11.5 } },
+                  React.createElement('input', {
+                    type: 'text',
+                    value: uploadDraft.clipId,
+                    placeholder: '动画 ID（留空自动生成）',
+                    style: { ...inputStyle, width: 150 },
+                    onChange: (e) => setUploadDraft((p) => ({ ...p, clipId: e.target.value })),
+                  }),
+                  React.createElement('label', null, 'FPS ',
+                    React.createElement('input', {
+                      type: 'number', min: 1, max: 60, step: 1,
+                      value: uploadDraft.fps,
+                      style: { ...inputStyle, width: 54 },
+                      onChange: (e) => setUploadDraft((p) => ({ ...p, fps: e.target.value })),
+                    }),
+                  ),
+                  React.createElement('select', {
+                    value: uploadDraft.loopMode,
+                    style: inputStyle,
+                    onChange: (e) => setUploadDraft((p) => ({ ...p, loopMode: e.target.value })),
+                  }, ...LOOP_MODE_LABELS.map(([k, l]) => React.createElement('option', { key: k, value: k }, l))),
+                  React.createElement('label', null, '权重 ',
+                    React.createElement('input', {
+                      type: 'number', min: 0.1, max: 100, step: 0.5,
+                      value: uploadDraft.weight,
+                      style: { ...inputStyle, width: 54 },
+                      onChange: (e) => setUploadDraft((p) => ({ ...p, weight: e.target.value })),
+                    }),
+                  ),
+                  React.createElement('input', {
+                    ref: fileInputRef,
+                    type: 'file',
+                    multiple: true,
+                    accept: '.webp,.png,.jpg,.jpeg,image/webp,image/png,image/jpeg',
+                    disabled: sectionBusy,
+                    style: { fontSize: 11.5 },
+                    onChange: (e) => void handleUploadFiles(e.target.files),
+                  }),
+                ),
+                unbindableCandidates.length > 0
+                  ? React.createElement('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', fontSize: 11.5 } },
+                    React.createElement('span', { style: { opacity: 0.75 } }, '或绑定已有动画：'),
+                    React.createElement('select', {
+                      value: bindClipId,
+                      style: inputStyle,
+                      onChange: (e) => setBindClipId(e.target.value),
+                    },
+                      React.createElement('option', { value: '' }, '选择动画…'),
+                      ...unbindableCandidates.map((cid) => React.createElement('option', { key: cid, value: cid }, cid)),
+                    ),
+                    React.createElement('button', {
+                      type: 'button',
+                      disabled: sectionBusy || !bindClipId,
+                      style: btnStyle,
+                      onClick: () => {
+                        const base = currentSlotInherited ? [] : currentSlotClips
+                        void updateSlotBinding([...base, bindClipId])
+                        setBindClipId('')
+                      },
+                    }, '添加到当前槽位'),
+                  )
+                  : null,
+              )
+              : null,
+          )
+          : null,
+
+        notice
+          ? React.createElement('div', { style: { color: palette.okFg, fontSize: 12 } }, notice)
+          : null,
+        errMsg
+          ? React.createElement('div', { style: { color: `var(--dsw-alias-state-error-primary, ${palette.dangerFg})`, fontSize: 12 } }, `形象操作失败：${errMsg}`)
+          : null,
+      )
+    }
+
     function PetCard() {
       const palette = hostAccentPalette(useHostDarkTheme())
       const [status, setStatus] = useState('loading')
@@ -1085,7 +3106,7 @@ window.__ModuleLoader__.load({
         }
       }, [])
 
-      const write = async (field, next) => {
+      const writePatch = async (patch) => {
         const ticket = ++seq.current
         setBusy(true)
         setError('')
@@ -1093,7 +3114,7 @@ window.__ModuleLoader__.load({
           const response = await fetch(CONFIG_ENDPOINT, {
             method: 'PATCH',
             headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ [field]: next }),
+            body: JSON.stringify(patch),
           })
           if (!response.ok) throw new Error(`HTTP ${response.status}`)
           const saved = await response.json()
@@ -1104,6 +3125,8 @@ window.__ModuleLoader__.load({
           if (ticket === seq.current) setBusy(false)
         }
       }
+
+      const write = (field, next) => writePatch({ [field]: next })
 
       /** 滑块：本地即时反馈，停手 220ms 再落盘，避免把设置服务刷爆。 */
       const writeDebounced = (field, next) => {
@@ -1148,7 +3171,7 @@ window.__ModuleLoader__.load({
         React.createElement('li', { style: { fontWeight: 700 } }, 'DSH小助手 · 原生悬浮窗'),
         React.createElement('li', { style: hintStyle },
           running
-            ? '原生进程运行中：切到别的应用也一直待在桌面上。拖动可移动，单击互动，右键有菜单。'
+            ? '原生进程运行中：切到别的应用也一直待在桌面上。拖动可移动，单击戳一下并打开小助理最近会话，双击触发自动回复并跳转，右键可新建会话与调整设置。'
             : '原生进程未运行。若在 macOS 上首次安装，请在插件目录执行 npm run build:helper 后重启 DSH。'),
 
         // 配置存在哪儿由端点说了算（0.2 写 profile 补丁 / 0.1 写 settings.yaml / 内存兜底）。
@@ -1305,6 +3328,14 @@ window.__ModuleLoader__.load({
           ),
         ),
 
+        React.createElement(PetSkinSection, {
+          value,
+          palette,
+          running,
+          writable,
+          writePatch,
+        }),
+
         error
           ? React.createElement('li', { style: { color: `var(--dsw-alias-state-error-primary, ${palette.dangerFg})`, fontSize: 12 } }, `操作失败：${error}`)
           : null,
@@ -1388,6 +3419,28 @@ window.__ModuleLoader__.load({
               }
               if (command?.kind !== 'open-session' || typeof command.sessionId !== 'string' || typeof openSession !== 'function') continue
               try {
+                if (command.assistantSession === true) {
+                  void refreshAssistantSessions()
+                }
+                if (command.assistantSession === true && command.forceOpenTab !== true) {
+                  const listSnap = readClientService(ctx, 'sessions')?.list?.getSnapshot?.()
+                  const summary = listSnap?.byId?.[command.sessionId]
+                  const isBlank = summary ? summary.blank === true : command.blank === true
+                  const layout = readClientService(ctx, 'layout')
+                  if (isBlank && typeof layout?.selectPanel === 'function') {
+                    workbenchBridge.setSessionId(command.sessionId)
+                    workbenchBridge.setRailOpen(true)
+                    layout.selectPanel('dsh-assistant')
+                    void fetch(`${WORKBENCH_API}/assistant-session/select`, {
+                      method: 'POST',
+                      headers: { 'content-type': 'application/json' },
+                      body: JSON.stringify({ sessionId: command.sessionId }),
+                      cache: 'no-store',
+                    }).catch(() => {})
+                    window.focus?.()
+                    continue
+                  }
+                }
                 openSession(command.sessionId)
                 // 顺手把窗口带到前台：用户点宠物的意图就是"我要看它"
                 window.focus?.()
@@ -1543,6 +3596,9 @@ window.__ModuleLoader__.load({
       })
       const [dedicatedId, setDedicatedId] = useState(() => workbenchBridge.getSessionId())
       const [dedicatedCwd, setDedicatedCwd] = useState(() => workbenchBridge.getSessionCwd())
+      const [assistantSessions, setAssistantSessions] = useState(() => workbenchBridge.getAssistantSessions())
+      const [sessionListTick, setSessionListTick] = useState(0)
+      const [sessionBusyAction, setSessionBusyAction] = useState(false)
       const [dedicatedBlank, setDedicatedBlank] = useState(false)
       const [dedicatedArchived, setDedicatedArchived] = useState(false)
       const [recoveringArchived, setRecoveringArchived] = useState(false)
@@ -1552,8 +3608,12 @@ window.__ModuleLoader__.load({
       const autoHealedArchivedRef = useRef('')
 
       const applyEnsureResult = (data) => {
-        const sid = data?.binding?.sessionId ?? null
+        const sid = data?.binding?.sessionId ?? data?.activeSessionId ?? null
         const cwd = data?.binding?.cwd ?? null
+        if (Array.isArray(data?.sessions)) {
+          setAssistantSessions(data.sessions)
+          workbenchBridge.setAssistantSessions(data.sessions)
+        }
         if (cwd) {
           setDedicatedCwd(cwd)
           workbenchBridge.setSessionCwd(cwd)
@@ -1572,6 +3632,62 @@ window.__ModuleLoader__.load({
         const res = await fetch(`${WORKBENCH_API}/assistant-session/ensure`, { method: 'POST', cache: 'no-store' })
         const data = await res.json().catch(() => ({}))
         return applyEnsureResult(data)
+      }
+
+      const createAssistantConversation = async () => {
+        if (sessionBusyAction) return
+        setSessionBusyAction(true)
+        setRailError('')
+        try {
+          const data = await createAssistantSessionApi({ select: true })
+          applyEnsureResult(data)
+        } catch (err) {
+          setRailError(err instanceof Error ? err.message : String(err))
+        } finally {
+          setSessionBusyAction(false)
+        }
+      }
+
+      const selectAssistantConversation = async (targetSessionId) => {
+        if (!targetSessionId || targetSessionId === dedicatedId || sessionBusyAction) return
+        setSessionBusyAction(true)
+        setRailError('')
+        try {
+          const data = await selectAssistantSessionApi(targetSessionId)
+          applyEnsureResult(data)
+        } catch (err) {
+          setRailError(err instanceof Error ? err.message : String(err))
+        } finally {
+          setSessionBusyAction(false)
+        }
+      }
+
+      const renameAssistantConversation = async (targetSessionId, title) => {
+        if (!targetSessionId || !title || sessionBusyAction) return
+        setSessionBusyAction(true)
+        setRailError('')
+        try {
+          const data = await renameAssistantSessionApi(targetSessionId, title)
+          applyEnsureResult(data)
+        } catch (err) {
+          setRailError(err instanceof Error ? err.message : String(err))
+        } finally {
+          setSessionBusyAction(false)
+        }
+      }
+
+      const removeAssistantConversation = async (targetSessionId) => {
+        if (!targetSessionId || sessionBusyAction) return
+        setSessionBusyAction(true)
+        setRailError('')
+        try {
+          const data = await removeAssistantSessionApi(targetSessionId)
+          applyEnsureResult(data)
+        } catch (err) {
+          setRailError(err instanceof Error ? err.message : String(err))
+        } finally {
+          setSessionBusyAction(false)
+        }
       }
 
       // 1) 自动确保专属持久化单会话「小助理」存在（永不重复新建；若已归档/回退则自动自愈切换）
@@ -1606,9 +3722,10 @@ window.__ModuleLoader__.load({
         const syncSummary = () => {
           const summary = list?.getSnapshot?.()?.byId?.[dedicatedId]
           setDedicatedBlank(summary ? summary.blank === true : false)
+          setSessionListTick((v) => v + 1)
           if (summary?.cwd) {
-            setDedicatedCwd((prev) => prev || summary.cwd)
-            if (!workbenchBridge.getSessionCwd()) workbenchBridge.setSessionCwd(summary.cwd)
+            setDedicatedCwd(summary.cwd)
+            workbenchBridge.setSessionCwd(summary.cwd)
           }
         }
         syncSummary()
@@ -1679,7 +3796,8 @@ window.__ModuleLoader__.load({
         const u2 = workbenchBridge.subscribe('session', (next) => { if (next) setDedicatedId(next) })
         const u3 = workbenchBridge.subscribe('refs', (next) => setRefs([...next]))
         const u4 = workbenchBridge.subscribe('sessionCwd', (next) => { if (next) setDedicatedCwd(next) })
-        return () => { u1(); u2(); u3(); u4() }
+        const u5 = workbenchBridge.subscribe('assistantSessions', (next) => setAssistantSessions(Array.isArray(next) ? [...next] : []))
+        return () => { u1(); u2(); u3(); u4(); u5() }
       }, [])
 
       // 3) 挂载左侧工作台（ShadowDOM）并接通桥接通道
@@ -1687,15 +3805,14 @@ window.__ModuleLoader__.load({
         let disposed = false
         let stop
         setError('')
-        import('/plugins/dsh-assistant/workbench-assets/workbench-view.js?v=0.5.1-dsh030&attempt=' + attempt)
-          .then(async (view) => {
+        Promise.all([
+          import('/plugins/dsh-assistant/workbench-assets/workbench-view.js?v=0.5.1-dsh030-ui5&attempt=' + attempt),
+          import('/plugins/dsh-assistant/workbench-assets/workbench-model-picker.js?v=0.5.1-dsh030'),
+          import('/plugins/dsh-assistant/workbench-assets/workbench-workspace-picker.js?v=0.5.1-dsh030'),
+        ])
+          .then(async ([view, picker, wsPicker]) => {
             if (disposed || !element.current) return
             const { createRoot } = require('react-dom/client')
-            const [picker, wsPicker] = await Promise.all([
-              import('/plugins/dsh-assistant/workbench-assets/workbench-model-picker.js?v=0.5.1-dsh030'),
-              import('/plugins/dsh-assistant/workbench-assets/workbench-workspace-picker.js?v=0.5.1-dsh030'),
-            ])
-            if (disposed || !element.current) return
             const slots = readClientService(ctx, 'slots')
             const locale = readClientService(ctx, 'locale')
             const mountPortal = typeof createPortal === 'function'
@@ -1814,6 +3931,9 @@ window.__ModuleLoader__.load({
 
       const openDedicated = resolveSessionOpener(ctx)
       const canEmbedNativeChat = Boolean(SessionProvider && renderSlot && retainedRef)
+      const liveById = readClientService(ctx, 'sessions')?.list?.getSnapshot?.()?.byId ?? null
+      void sessionListTick
+      const displayAssistantSessions = mergeLiveAssistantSessions(assistantSessions, liveById, dedicatedId, dedicatedBlank)
 
       return React.createElement('div', {
         style: {
@@ -1874,7 +3994,7 @@ window.__ModuleLoader__.load({
               React.createElement('span', { style: { fontSize: 11, color: 'var(--dsw-alias-label-tertiary, inherit)', flex: 'none' } }, '私人总助'),
               React.createElement('span', {
                 'data-wb-rail-space': 'true',
-                title: dedicatedCwd ? `默认专属空间：${dedicatedCwd}` : '默认专属隐藏目录（.assistant-workspace）',
+                title: dedicatedCwd ? `小助理会话目录：${dedicatedCwd}` : '默认专属隐藏目录（.assistant-workspace）',
                 style: {
                   fontSize: 10.5,
                   padding: '1px 6px',
@@ -1889,6 +4009,21 @@ window.__ModuleLoader__.load({
               }, formatAssistantSpaceLabel(dedicatedCwd)),
             ),
             React.createElement('div', { style: { display: 'flex', alignItems: 'center', gap: 6, flex: 'none' } },
+              React.createElement('button', {
+                type: 'button',
+                'data-wb-assistant-new': 'true',
+                disabled: sessionBusyAction,
+                title: '新建小助理并行对话（其他对话忙碌时可同时沟通）',
+                onClick: () => void createAssistantConversation(),
+                style: {
+                  padding: '2px 7px', borderRadius: 6, fontSize: 11.5,
+                  border: '1px solid var(--dsw-alias-border-l2, rgba(128,128,128,0.3))',
+                  background: 'transparent',
+                  cursor: sessionBusyAction ? 'not-allowed' : 'pointer',
+                  opacity: sessionBusyAction ? 0.5 : 1,
+                  color: 'var(--dsw-alias-label-primary, inherit)',
+                },
+              }, '+ 新对话'),
               dedicatedId && openDedicated ? React.createElement('button', {
                 type: 'button',
                 disabled: dedicatedBlank,
@@ -1915,6 +4050,15 @@ window.__ModuleLoader__.load({
               }, '✕'),
             ),
           ),
+          React.createElement(AssistantSessionTabs, {
+            sessions: displayAssistantSessions,
+            activeId: dedicatedId,
+            palette,
+            busyAction: sessionBusyAction,
+            onSelect: (sid) => void selectAssistantConversation(sid),
+            onRemove: (sid) => void removeAssistantConversation(sid),
+            onRename: (sid, title) => void renameAssistantConversation(sid, title),
+          }),
           React.createElement(RailTicketBanner, { palette }),
           dedicatedArchived ? React.createElement(RailArchivedBanner, {
             palette,
@@ -1923,7 +4067,7 @@ window.__ModuleLoader__.load({
           }) : null,
           React.createElement('div', { style: { flex: '1 1 auto', minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden', background: 'var(--dsw-alias-bg-base, transparent)' } },
             canEmbedNativeChat
-              ? React.createElement(SessionProvider, { session: retainedRef }, renderSlot('dsh-assistant.chat', {}))
+              ? React.createElement(SessionProvider, { key: dedicatedId || 'assistant', session: retainedRef }, renderSlot('dsh-assistant.chat', {}))
               : React.createElement('div', { style: { padding: 14, display: 'flex', flexDirection: 'column', gap: 10, fontSize: 12.5, color: 'var(--dsw-alias-label-primary, inherit)' } },
                 React.createElement('p', { style: { margin: 0, color: 'var(--dsw-alias-label-secondary, inherit)' } },
                   railError || (dedicatedId ? `已绑定专属会话（${dedicatedId.slice(0, 12)}）` : '正在连接专属小助理对话…')),
@@ -1967,6 +4111,8 @@ window.__ModuleLoader__.load({
       // 注册工作台主视图（含嵌入式专属对话子槽位 dsh-assistant.chat）
       const slotRegistrations = [
         ['sidebar.panellist', { id: 'dsh-assistant', order: 25, label: () => '小助理', inject: () => ({}) }, WorkbenchIcon],
+        ['sidebar.footer.action', { id: 'dsh-assistant-sessions', order: 10, label: () => '小助理会话', inject: () => ({}) }, (slotProps) => React.createElement(AssistantSidebarSessionsTrigger, { ...slotProps, ctx })],
+        ['conversation.session.header.actions', { id: 'dsh-assistant-sessions', order: 5, label: () => '小助理会话', inject: () => ({}) }, (slotProps) => React.createElement(AssistantConversationHeaderSwitcher, { ...slotProps, ctx })],
         ['main', {
           key: 'dsh-assistant',
           children: { 'dsh-assistant.chat': { kind: 'single', scope: 'session' } },
@@ -2041,6 +4187,11 @@ window.__ModuleLoader__.load({
         formatAssistantSpaceLabel,
         FixedChatConversationView,
         EmbeddedAssistantChat,
+        AssistantSessionTabs,
+        AssistantSessionsPopover,
+        AssistantConversationHeaderSwitcher,
+        AssistantSidebarSessionsTrigger,
+        mergeLiveAssistantSessions,
       },
     }
     return module.exports

@@ -729,7 +729,10 @@ function combineSignals(timeoutMs, externalSignal) {
 /**
  * 从 store.settings() 统一解析远端 H20 配置（兼容 audioSources.remoteAsr 与顶层别名）。
  */
-export function resolveRemoteAsrConfig(settings = {}, { secretPath = '', ignoreEnv = false } = {}) {
+export function resolveRemoteAsrConfig(settings = {}, { secretPath = '', ignoreEnv = false, routeScope = 'auto', hostToolsAvailable = false } = {}) {
+  const scope = ['direct', 'dstn', 'auto'].includes(String(routeScope ?? 'auto').trim().toLowerCase())
+    ? String(routeScope ?? 'auto').trim().toLowerCase()
+    : 'auto'
   const nested = settings?.audioSources?.remoteAsr ?? {}
   const rawMode = String(
     nested.mode
@@ -775,13 +778,44 @@ export function resolveRemoteAsrConfig(settings = {}, { secretPath = '', ignoreE
 
   const rawTransport = String(nested.transport ?? settings?.remoteAsrTransport ?? 'auto').trim().toLowerCase()
   const transport = ['auto', 'dsh_host_mcp', 'direct_http', 'mcp_http', 'dstn_mcp'].includes(rawTransport) ? rawTransport : 'auto'
+  const rawDirectTransport = String(nested.directTransport ?? 'auto').trim().toLowerCase()
+  const directTransport = ['auto', 'direct_http', 'mcp_http'].includes(rawDirectTransport) ? rawDirectTransport : 'auto'
+  const rawDstnTransport = String(nested.dstnTransport ?? 'auto').trim().toLowerCase()
+  const dstnTransport = ['auto', 'dsh_host_mcp', 'dstn_mcp'].includes(rawDstnTransport) ? rawDstnTransport : 'auto'
   const secrets = readRemoteAsrSecrets(secretPath || nested.secretPath || '', { ignoreEnv })
 
-  const resolvedTransport = transport !== 'auto'
-    ? transport
-    : ((dstnSupplyId && secrets.dstnToken) || secrets.dstnToken
-      ? 'dstn_mcp'
-      : ((mcpUrl || /\/mcp(?:\/)?$/i.test(baseUrl)) ? 'mcp_http' : 'direct_http'))
+  const hasNonDefaultDirectUrl = Boolean(configuredUrl && normalizeBaseUrl(configuredUrl) !== DEFAULT_REMOTE_ASR_BASE_URL)
+  const hasDirectHint = Boolean(
+    secrets.apiToken
+    || hasNonDefaultDirectUrl
+    || configuredMcpUrl
+    || envUrl
+    || envMcpUrl,
+  )
+  const hasDstnHint = Boolean(
+    dstnIntegrationId
+    || dstnSupplyId
+    || secrets.dstnToken,
+  )
+
+  let resolvedTransport
+  if (scope === 'direct') {
+    resolvedTransport = directTransport !== 'auto'
+      ? directTransport
+      : (transport === 'mcp_http' || mcpUrl || /\/mcp(?:\/)?$/i.test(baseUrl) ? 'mcp_http' : 'direct_http')
+  } else if (scope === 'dstn') {
+    resolvedTransport = dstnTransport !== 'auto'
+      ? dstnTransport
+      : (transport === 'dstn_mcp' || transport === 'dsh_host_mcp'
+        ? transport
+        : ((dstnSupplyId && secrets.dstnToken) || secrets.dstnToken ? 'dstn_mcp' : 'dsh_host_mcp'))
+  } else {
+    resolvedTransport = transport !== 'auto'
+      ? transport
+      : ((dstnSupplyId && secrets.dstnToken) || secrets.dstnToken
+        ? 'dstn_mcp'
+        : ((mcpUrl || /\/mcp(?:\/)?$/i.test(baseUrl)) ? 'mcp_http' : 'direct_http'))
+  }
 
   const effectiveMcpUrl = mcpUrl || baseUrl
   const hasEndpoint = resolvedTransport === 'dsh_host_mcp'
@@ -793,14 +827,61 @@ export function resolveRemoteAsrConfig(settings = {}, { secretPath = '', ignoreE
   const explicitEnabled = typeof nested.enabled === 'boolean'
     ? nested.enabled
     : (typeof settings?.remoteAsrEnabled === 'boolean' ? settings.remoteAsrEnabled : undefined)
+  const explicitDirectEnabled = typeof nested.directEnabled === 'boolean' ? nested.directEnabled : null
+  const explicitDstnEnabled = typeof nested.dstnEnabled === 'boolean' ? nested.dstnEnabled : null
 
-  // 安全默认：
+  // 安全默认（100% 兼容旧版单选 transport，同时支持 directEnabled / dstnEnabled 独立并存）：
   // - mode === 'local_mlx' 时彻底禁用远端；
-  // - mode === 'remote_h20' 时强制启用；
-  // - mode === 'auto' 时：只要显式 enabled===true、或本机 0600 密钥文件/环境变量已配 token、或用户显式配置了地址/DSTN，即自动启用远端优先+1.5s熔断兜底。
-  const enabled = mode === 'local_mlx'
-    ? false
-    : (mode === 'remote_h20'
+  // - routeScope === 'direct' 时优先读取 directEnabled，未显式设置时按旧 transport/地址/密钥推导；
+  // - routeScope === 'dstn' 时优先读取 dstnEnabled，未显式设置时按旧 transport/DSTN 凭据推导；
+  // - routeScope === 'auto' 保持既有单客户端全兼容语义。
+  let enabled
+  if (mode === 'local_mlx') {
+    enabled = false
+  } else if (scope === 'direct') {
+    if (explicitDirectEnabled !== null) {
+      enabled = Boolean(explicitDirectEnabled && hasEndpoint)
+    } else if (transport === 'dsh_host_mcp' || transport === 'dstn_mcp') {
+      enabled = false
+    } else if (transport === 'direct_http' || transport === 'mcp_http') {
+      enabled = mode === 'remote_h20'
+        ? hasEndpoint
+        : Boolean(hasEndpoint && (explicitEnabled === true || (explicitEnabled !== false && hasDirectHint)))
+    } else {
+      // transport === 'auto'
+      if (explicitEnabled === false) {
+        enabled = false
+      } else if (hasDirectHint) {
+        enabled = hasEndpoint
+      } else if (mode === 'remote_h20' || explicitEnabled === true) {
+        enabled = Boolean(hasEndpoint && !hasDstnHint && !hostToolsAvailable)
+      } else {
+        enabled = false
+      }
+    }
+  } else if (scope === 'dstn') {
+    if (explicitDstnEnabled !== null) {
+      enabled = Boolean(explicitDstnEnabled && hasEndpoint)
+    } else if (transport === 'direct_http' || transport === 'mcp_http') {
+      enabled = false
+    } else if (transport === 'dsh_host_mcp' || transport === 'dstn_mcp') {
+      enabled = mode === 'remote_h20'
+        ? hasEndpoint
+        : Boolean(hasEndpoint && (explicitEnabled === true || (explicitEnabled !== false && (hasDstnHint || transport === 'dsh_host_mcp'))))
+    } else {
+      // transport === 'auto'
+      if (explicitEnabled === false) {
+        enabled = false
+      } else if (hasDstnHint) {
+        enabled = hasEndpoint
+      } else if ((mode === 'remote_h20' || explicitEnabled === true) && !hasDirectHint && hostToolsAvailable) {
+        enabled = hasEndpoint
+      } else {
+        enabled = false
+      }
+    }
+  } else {
+    enabled = mode === 'remote_h20'
       ? hasEndpoint
       : Boolean(hasEndpoint && (explicitEnabled === true || (explicitEnabled !== false && (
         Boolean(secrets.apiToken)
@@ -811,7 +892,8 @@ export function resolveRemoteAsrConfig(settings = {}, { secretPath = '', ignoreE
         || Boolean(dstnSupplyId)
         || Boolean(envUrl)
         || Boolean(envMcpUrl)
-      )))))
+      ))))
+  }
 
   const fastTimeoutMs = Math.max(
     200,
@@ -835,9 +917,14 @@ export function resolveRemoteAsrConfig(settings = {}, { secretPath = '', ignoreE
     : 'firered'
 
   return {
+    routeScope: scope,
     mode,
     displayName,
     enabled,
+    directEnabled: explicitDirectEnabled,
+    directTransport,
+    dstnEnabled: explicitDstnEnabled,
+    dstnTransport,
     transport,
     resolvedTransport,
     baseUrl,
@@ -878,6 +965,7 @@ export function createRemoteAsrClient({
   store = null,
   secretPath = '',
   ignoreEnv = false,
+  routeScope = 'auto',
   fetchImpl = globalThis.fetch,
   webSocketImpl = globalThis.WebSocket,
   execFileImpl = runExecFileAsync,
@@ -888,6 +976,9 @@ export function createRemoteAsrClient({
   logger = console,
   now = () => Date.now(),
 } = {}) {
+  const normalizedScope = ['direct', 'dstn', 'auto'].includes(String(routeScope ?? 'auto').trim().toLowerCase())
+    ? String(routeScope ?? 'auto').trim().toLowerCase()
+    : 'auto'
   let probeTimer = null
   let stopped = false
 
@@ -907,9 +998,28 @@ export function createRemoteAsrClient({
     activeRemoteStreams: 0,
   }
 
+  let dshHostMcpTransport = null
+
+  function rawConfig() {
+    const cfg = store?.settings?.() ?? {}
+    return resolveRemoteAsrConfig(cfg, {
+      secretPath,
+      ignoreEnv,
+      routeScope: normalizedScope,
+    })
+  }
+
   function currentConfig() {
     const cfg = store?.settings?.() ?? {}
-    return resolveRemoteAsrConfig(cfg, { secretPath, ignoreEnv })
+    const hostToolsAvailable = normalizedScope === 'auto'
+      ? false
+      : Boolean(dshHostMcpTransport?.hasHostToolsSync?.())
+    return resolveRemoteAsrConfig(cfg, {
+      secretPath,
+      ignoreEnv,
+      routeScope: normalizedScope,
+      hostToolsAvailable,
+    })
   }
 
   const mcpHttpTransport = createMcpStreamableHttpTransport({
@@ -934,14 +1044,24 @@ export function createRemoteAsrClient({
     logger,
   })
 
-  const dshHostMcpTransport = createDshHostMcpTransport({
+  dshHostMcpTransport = createDshHostMcpTransport({
     ctx,
     store,
-    getConfig: () => currentConfig(),
+    getConfig: () => rawConfig(),
     logger,
   })
 
   function activeMcpTransport(cfg = currentConfig()) {
+    if (normalizedScope === 'direct') {
+      return cfg.resolvedTransport === 'mcp_http' ? mcpHttpTransport : null
+    }
+    if (normalizedScope === 'dstn') {
+      if (cfg.resolvedTransport === 'dstn_mcp') {
+        if (!cfg.secrets?.dstnToken && dshHostMcpTransport.hasHostToolsSync()) return dshHostMcpTransport
+        return dstnMcpTransport
+      }
+      return dshHostMcpTransport
+    }
     if (cfg.resolvedTransport === 'dsh_host_mcp') return dshHostMcpTransport
     if (cfg.resolvedTransport === 'dstn_mcp') {
       // 若尚未配独立 DSTN 令牌但 DSH 宿主已就绪（deepshareMcp 直调通道或已挂载工具），自动复用 DSH 已登录会话免重登
@@ -1309,6 +1429,12 @@ export function createRemoteAsrClient({
     hotwords = [],
     context = '',
     timeoutMs = null,
+    mcpBatchWindowMs = null,
+    mcpMaxBatchBytes = null,
+    maxBacklogMs = null,
+    maxUtteranceSec = null,
+    minSilenceMs = null,
+    partialIntervalMs = null,
     onPartial = null,
     onFinal = null,
     onError = null,
@@ -1317,6 +1443,41 @@ export function createRemoteAsrClient({
     const mcpTr = activeMcpTransport(cfg)
     const sid = String(streamId || `stream-${now()}`).trim()
     const connectTimeout = Math.max(200, Number(timeoutMs ?? cfg.fastTimeoutMs) || DEFAULT_REMOTE_ASR_FAST_TIMEOUT_MS)
+    const rawWatermark = maxBacklogMs !== null && maxBacklogMs !== undefined
+      ? Number(maxBacklogMs)
+      : Number(store?.settings?.()?.audioSources?.fastTrack?.maxBacklogMs ?? 20_000)
+    const effectiveMaxBacklogMs = Number.isFinite(rawWatermark) && rawWatermark > 0
+      ? Math.max(2_000, Math.round(rawWatermark))
+      : (rawWatermark === 0 ? 0 : 20_000)
+
+    const normalizeFinalDedupeKey = (item) => {
+      const normText = String(item?.text ?? '').toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, '')
+      if (!normText) return ''
+      const sMs = item?.startMs != null && Number.isFinite(Number(item.startMs)) ? Math.round(Number(item.startMs)) : null
+      const eMs = item?.endMs != null && Number.isFinite(Number(item.endMs)) ? Math.round(Number(item.endMs)) : null
+      if (sMs !== null && eMs !== null) {
+        return `ts:${sMs}:${eMs}:${normText}`
+      }
+      return `idx:${Number(item?.segIndex ?? -1)}:${normText}`
+    }
+    const emittedFinalKeys = new Set()
+    const emittedFinalOrder = []
+    let duplicateFinalsDropped = 0
+    const isDuplicateFinal = (item) => {
+      const key = normalizeFinalDedupeKey(item)
+      if (!key) return false
+      if (emittedFinalKeys.has(key)) {
+        duplicateFinalsDropped += 1
+        return true
+      }
+      emittedFinalKeys.add(key)
+      emittedFinalOrder.push(key)
+      if (emittedFinalOrder.length > 512) {
+        const old = emittedFinalOrder.shift()
+        if (old) emittedFinalKeys.delete(old)
+      }
+      return false
+    }
 
     if (mcpTr) {
       if (!cfg.enabled) {
@@ -1340,6 +1501,9 @@ export function createRemoteAsrClient({
           sampleRate: Number(sampleRate) || 16000,
           hotwords: Array.isArray(hotwords) ? hotwords.slice(0, 128) : [],
           context: String(context || '').slice(0, 1000),
+          ...(Number.isFinite(Number(maxUtteranceSec)) && Number(maxUtteranceSec) > 0 ? { maxUtteranceSec: Number(maxUtteranceSec) } : {}),
+          ...(Number.isFinite(Number(minSilenceMs)) && Number(minSilenceMs) > 0 ? { minSilenceMs: Math.round(Number(minSilenceMs)) } : {}),
+          ...(Number.isFinite(Number(partialIntervalMs)) && Number(partialIntervalMs) > 0 ? { partialIntervalMs: Math.round(Number(partialIntervalMs)) } : {}),
         }, { timeoutMs: mcpOpenTimeout })
       } catch (err) {
         const msg = tripCircuit(err, cfg.secrets)
@@ -1361,6 +1525,148 @@ export function createRemoteAsrClient({
       const partialsQueue = []
       let latestPartial = null
       let closed = false
+
+      // MCP 推流自适应 PCM 合并攒包（防高 RTT 下 200ms 帧滚雪球积压）：
+      // - 保持同一流至多 1 个在途 ear_stream_push RPC（保证服务端音频帧严格有序）；
+      // - 新到达 PCM 非阻塞入队，在途 RPC 返回后一次性合并待发队列（单次上限受 maxBatchBytes 约束，超限时按 2 字节采样边界切片）；
+      // - 低延迟（<120ms）保持零人为等待，高 RTT（如香港 DSTN 550-1000ms）自动扩窗至 max(1000ms, RTT*1.6) 确保 RTF < 1 零积压；
+      // - flush() / close() 必先冲刷全部剩余 pendingPcmChunks 再下发 flush/close，零丢帧。
+      const effectiveSampleRate = Math.max(8000, Number(sampleRate) || 16000)
+      const bytesPerMs = (effectiveSampleRate * 2) / 1000
+      const maxBatchBytes = Math.max(
+        32 * 1024,
+        Math.min(256 * 1024, Math.floor((Number(mcpMaxBatchBytes) || (192 * 1024)) / 2) * 2),
+      )
+      const explicitBatchMs = Number.isFinite(Number(mcpBatchWindowMs)) && Number(mcpBatchWindowMs) > 0
+        ? Math.min(4000, Math.round(Number(mcpBatchWindowMs)))
+        : 0
+      const highRttThresholdMs = 120
+      const minHighRttBatchMs = explicitBatchMs || (isRemoteRelayMcp ? 1000 : 600)
+      const maxBatchMs = 4000
+      const syncRaceMs = 25
+
+      const pendingPcmChunks = []
+      let pendingBytes = 0
+      let inFlightPush = null
+      let inFlightBytes = 0
+      let fatalError = null
+      let ewmaRttMs = 0
+      let lastRttMs = 0
+      let rpcCount = 0
+      let coalescedChunks = 0
+      let slidingRtf = 0
+      let consecutiveSlowPushes = 0
+      let skippedChunks = 0
+      let skippedAudioMs = 0
+      let skipEvents = 0
+      let idleFlushTimer = null
+
+      const clearIdleFlush = () => {
+        if (idleFlushTimer) {
+          clearTimeout(idleFlushTimer)
+          idleFlushTimer = null
+        }
+      }
+
+      const trimPendingForWatermark = () => {
+        if (effectiveMaxBacklogMs <= 0) return 0
+        const maxPendingBytes = Math.floor(effectiveMaxBacklogMs * bytesPerMs)
+        if (pendingBytes <= maxPendingBytes) return 0
+        const keepMs = Math.min(Math.max(2000, Math.round(effectiveMaxBacklogMs * 0.2)), 4000)
+        const targetBytes = Math.max(2, Math.floor((keepMs * bytesPerMs) / 2) * 2)
+        let droppedBytes = 0
+        let droppedCount = 0
+        while (pendingPcmChunks.length > 1 && pendingBytes > targetBytes) {
+          const head = pendingPcmChunks[0]
+          const excess = pendingBytes - targetBytes
+          if (head.length <= excess) {
+            pendingPcmChunks.shift()
+            pendingBytes -= head.length
+            droppedBytes += head.length
+            droppedCount += 1
+          } else {
+            const cut = Math.max(2, Math.floor(excess / 2) * 2)
+            pendingPcmChunks[0] = head.subarray(cut)
+            pendingBytes -= cut
+            droppedBytes += cut
+            droppedCount += 1
+            break
+          }
+        }
+        if (droppedBytes > 0) {
+          const droppedMs = Math.round(droppedBytes / bytesPerMs)
+          skippedChunks += droppedCount
+          skippedAudioMs += droppedMs
+          skipEvents += 1
+          return droppedMs
+        }
+        return 0
+      }
+
+      const computeTargetBatchMs = () => {
+        if (explicitBatchMs > 0) {
+          if (rpcCount === 0) return Math.min(explicitBatchMs, 600)
+          return Math.min(maxBatchMs, Math.max(explicitBatchMs, ewmaRttMs >= highRttThresholdMs ? Math.ceil(ewmaRttMs * 1.6) : 0))
+        }
+        // 首包尽早发出兼顾首字速度；后续若 RTT < 120ms 则零人为等待（但仍在途合并）
+        if (rpcCount === 0) return 0
+        if (ewmaRttMs < highRttThresholdMs) return 0
+        return Math.min(maxBatchMs, Math.max(minHighRttBatchMs, Math.ceil(ewmaRttMs * 1.6)))
+      }
+
+      const getMetrics = () => ({
+        transport: mcpTr.kind || cfg.resolvedTransport,
+        ewmaRttMs: Math.round(ewmaRttMs),
+        lastRttMs: Math.round(lastRttMs),
+        targetBatchMs: computeTargetBatchMs(),
+        pendingAudioMs: Math.round(pendingBytes / bytesPerMs),
+        inFlightAudioMs: Math.round(inFlightBytes / bytesPerMs),
+        backlogAudioMs: Math.round((pendingBytes + inFlightBytes) / bytesPerMs),
+        slidingRtf: Number(slidingRtf.toFixed(3)),
+        consecutiveSlowPushes,
+        rpcCount,
+        coalescedChunks,
+        skippedChunks,
+        skippedAudioMs,
+        skipEvents,
+        duplicateFinalsDropped,
+      })
+
+      const takePendingBatch = () => {
+        if (pendingBytes <= 0 || !pendingPcmChunks.length) return null
+        if (pendingBytes <= maxBatchBytes) {
+          const batch = pendingPcmChunks.length === 1
+            ? pendingPcmChunks.pop()
+            : Buffer.concat(pendingPcmChunks, pendingBytes)
+          coalescedChunks += Math.max(0, pendingPcmChunks.length > 0 ? pendingPcmChunks.length : 1)
+          pendingPcmChunks.length = 0
+          pendingBytes = 0
+          return batch
+        }
+        const parts = []
+        let collected = 0
+        let count = 0
+        while (pendingPcmChunks.length && collected < maxBatchBytes) {
+          const head = pendingPcmChunks[0]
+          const remain = maxBatchBytes - collected
+          if (head.length <= remain) {
+            parts.push(pendingPcmChunks.shift())
+            collected += head.length
+            count += 1
+          } else {
+            // 按 2 字节（s16le 单采样）边界切片，绝不撕裂 PCM 采样点
+            const sliceLen = Math.max(2, Math.floor(remain / 2) * 2)
+            parts.push(head.subarray(0, sliceLen))
+            pendingPcmChunks[0] = head.subarray(sliceLen)
+            collected += sliceLen
+            count += 1
+            break
+          }
+        }
+        pendingBytes = Math.max(0, pendingBytes - collected)
+        coalescedChunks += count
+        return parts.length === 1 ? parts[0] : Buffer.concat(parts, collected)
+      }
 
       const emitMcpBatch = (res) => {
         if (res?.partial && typeof res.partial === 'object') {
@@ -1395,6 +1701,7 @@ export function createRemoteAsrClient({
               backend: `h20-fast-${mcpTr.kind || cfg.resolvedTransport}`,
               engine: 'qwen3-asr-1.7b',
             }
+            if (isDuplicateFinal(item)) continue
             if (typeof onFinal === 'function') {
               try {
                 onFinal(item)
@@ -1415,15 +1722,149 @@ export function createRemoteAsrClient({
       }
 
       const markClosed = () => {
+        clearIdleFlush()
         if (closed) return
         closed = true
         state.activeRemoteStreams = Math.max(0, state.activeRemoteStreams - 1)
       }
 
+      const scheduleIdleFlush = (delayMs) => {
+        if (closed || fatalError || idleFlushTimer || pendingBytes <= 0) return
+        const wait = Math.max(80, Math.min(maxBatchMs, Math.round(delayMs)))
+        idleFlushTimer = setTimeout(() => {
+          idleFlushTimer = null
+          if (!closed && !fatalError && pendingBytes > 0) {
+            void startPump({ force: true })
+          }
+        }, wait)
+        idleFlushTimer.unref?.()
+      }
+
+      let pumpForceRequested = false
+
+      const startPump = ({ force = false } = {}) => {
+        if (force) pumpForceRequested = true
+        if (inFlightPush) return inFlightPush
+        const run = (async () => {
+          try {
+            while (!closed && !fatalError && pendingBytes > 0) {
+              const forceNow = pumpForceRequested
+              const targetMs = forceNow ? 0 : computeTargetBatchMs()
+              const targetBytes = Math.floor(targetMs * bytesPerMs)
+              if (!forceNow && targetBytes > 0 && pendingBytes < targetBytes) {
+                const remainMs = Math.max(80, targetMs - Math.floor(pendingBytes / bytesPerMs))
+                scheduleIdleFlush(remainMs)
+                break
+              }
+              clearIdleFlush()
+              const batch = takePendingBatch()
+              if (!batch || !batch.length) break
+              inFlightBytes = batch.length
+              const t0 = now()
+              const wallT0 = Date.now()
+              try {
+                const res = await mcpTr.callTool('ear_stream_push', {
+                  sessionId: mcpSessionId,
+                  pcmBase64: batch.toString('base64'),
+                  waitMs: 15,
+                }, { timeoutMs: mcpPushTimeout })
+                const rttMs = Math.max(1, now() - t0, Date.now() - wallT0)
+                lastRttMs = rttMs
+                rpcCount += 1
+                ewmaRttMs = rpcCount === 1 ? rttMs : (ewmaRttMs * 0.6 + rttMs * 0.4)
+                const batchAudioMs = batch.length / bytesPerMs
+                const steadyTargetMs = computeTargetBatchMs()
+                // flush/close 或静音兜底特意强制吐出的极小尾包不应污染稳态 RTF 评估，避免健康路由在收尾时误触发劣化降级
+                const isForcedSmallTail = forceNow && steadyTargetMs > 0 && batchAudioMs < steadyTargetMs
+                if (batchAudioMs > 0 && !isForcedSmallTail && (rpcCount > 1 || batchAudioMs >= 400)) {
+                  const sampleRtf = rttMs / batchAudioMs
+                  slidingRtf = slidingRtf === 0 ? sampleRtf : (slidingRtf * 0.6 + sampleRtf * 0.4)
+                  if (sampleRtf > 1.05) consecutiveSlowPushes += 1
+                  else consecutiveSlowPushes = 0
+                }
+                inFlightBytes = 0
+                emitMcpBatch(res)
+                if (res?.closed) {
+                  markClosed()
+                  if (res?.error) {
+                    const err = new Error(redactRemoteAsrText(res.error, cfg.secrets))
+                    err.code = 'REMOTE_ASR_SEND_FAILED'
+                    fatalError = err
+                    tripCircuit(err, cfg.secrets)
+                    try {
+                      onError?.(err)
+                    } catch (cbErr) {
+                      logger?.debug?.(`dsh-assistant: H20 MCP stream error 回调异常: ${cbErr?.message ?? cbErr}`)
+                    }
+                    break
+                  }
+                }
+                recordSuccess()
+              } catch (err) {
+                inFlightBytes = 0
+                const msg = tripCircuit(err, cfg.secrets)
+                markClosed()
+                const wrapped = new Error(msg)
+                wrapped.code = err?.code || 'REMOTE_ASR_SEND_FAILED'
+                fatalError = wrapped
+                try {
+                  onError?.(wrapped)
+                } catch (cbErr) {
+                  logger?.debug?.(`dsh-assistant: H20 MCP stream error 回调异常: ${cbErr?.message ?? cbErr}`)
+                }
+                break
+              }
+            }
+          } finally {
+            pumpForceRequested = false
+            inFlightPush = null
+            if (!closed && !fatalError && pendingBytes > 0) {
+              const nextTargetMs = computeTargetBatchMs()
+              const nextTargetBytes = Math.floor(nextTargetMs * bytesPerMs)
+              if (nextTargetBytes <= 0 || pendingBytes >= nextTargetBytes) {
+                void startPump({ force: false })
+              } else {
+                scheduleIdleFlush(Math.max(80, nextTargetMs - Math.floor(pendingBytes / bytesPerMs)))
+              }
+            }
+          }
+        })()
+        inFlightPush = run
+        return run
+      }
+
+      const waitDrainPending = async (maxWaitMs = 5000) => {
+        clearIdleFlush()
+        const deadline = Date.now() + Math.max(200, maxWaitMs)
+        while (!closed && !fatalError && (inFlightPush || pendingBytes > 0)) {
+          const remain = deadline - Date.now()
+          if (remain <= 0) break
+          const p = inFlightPush ?? startPump({ force: true })
+          let timer = null
+          try {
+            await Promise.race([
+              p,
+              new Promise((resolve) => {
+                timer = setTimeout(resolve, remain)
+                timer.unref?.()
+              }),
+            ])
+          } finally {
+            if (timer) clearTimeout(timer)
+          }
+          if (pendingBytes > 0 && !inFlightPush && !closed && !fatalError) {
+            startPump({ force: true })
+          }
+        }
+      }
+
       return {
         streamId: sid,
-        isOpen: () => !closed,
+        transport: mcpTr.kind || cfg.resolvedTransport,
+        isOpen: () => !closed && !fatalError,
+        getMetrics,
         async sendPcm(pcmInput) {
+          if (fatalError) throw fatalError
           if (closed) {
             const err = new Error('H20 MCP 快轨流已关闭')
             err.code = 'REMOTE_ASR_WS_CLOSED'
@@ -1432,41 +1873,51 @@ export function createRemoteAsrClient({
           const buf = Buffer.isBuffer(pcmInput)
             ? pcmInput
             : Buffer.from(String(pcmInput ?? ''), 'base64')
-          if (!buf.length) return { ok: true, ...drainEvents() }
-          try {
-            const res = await mcpTr.callTool('ear_stream_push', {
-              sessionId: mcpSessionId,
-              pcmBase64: buf.toString('base64'),
-              waitMs: 15,
-            }, { timeoutMs: mcpPushTimeout })
-            emitMcpBatch(res)
-            if (res?.closed) {
-              markClosed()
-              if (res?.error) {
-                const err = new Error(redactRemoteAsrText(res.error, cfg.secrets))
-                err.code = 'REMOTE_ASR_SEND_FAILED'
-                tripCircuit(err, cfg.secrets)
-                onError?.(err)
-                throw err
+          if (!buf.length) return { ok: true, metrics: getMetrics(), ...drainEvents() }
+
+          pendingPcmChunks.push(buf)
+          pendingBytes += buf.length
+          const watermarkDroppedMs = trimPendingForWatermark()
+
+          const wasIdle = !inFlightPush
+          const targetMs = computeTargetBatchMs()
+          const targetBytes = Math.floor(targetMs * bytesPerMs)
+
+          if (wasIdle && (targetBytes <= 0 || pendingBytes >= targetBytes)) {
+            const p = startPump({ force: false })
+            // 仅在低 RTT 初始态短暂等待（≤25ms），使本机/LAN/单测可同步拿到结果或错误；
+            // 高 RTT 公网中继直接非阻塞返回，绝不阻塞上层 200ms 推帧队列。
+            if (ewmaRttMs < highRttThresholdMs && explicitBatchMs === 0) {
+              let timer = null
+              try {
+                await Promise.race([
+                  p,
+                  new Promise((resolve) => {
+                    timer = setTimeout(resolve, syncRaceMs)
+                    timer.unref?.()
+                  }),
+                ])
+              } finally {
+                if (timer) clearTimeout(timer)
               }
             }
-            recordSuccess()
-            return { ok: true, ...drainEvents() }
-          } catch (err) {
-            const msg = tripCircuit(err, cfg.secrets)
-            markClosed()
-            const wrapped = new Error(msg)
-            wrapped.code = err?.code || 'REMOTE_ASR_SEND_FAILED'
-            try {
-              onError?.(wrapped)
-            } catch (cbErr) {
-              logger?.debug?.(`dsh-assistant: H20 MCP stream error 回调异常: ${cbErr?.message ?? cbErr}`)
-            }
-            throw wrapped
+          } else if (wasIdle && pendingBytes > 0 && targetBytes > 0) {
+            scheduleIdleFlush(Math.max(80, targetMs - Math.floor(pendingBytes / bytesPerMs)))
+          }
+
+          if (fatalError) throw fatalError
+          return {
+            ok: true,
+            queued: pendingBytes > 0 || Boolean(inFlightPush),
+            ...(watermarkDroppedMs > 0 ? { watermarkSkippedMs: watermarkDroppedMs } : {}),
+            metrics: getMetrics(),
+            ...drainEvents(),
           }
         },
         async flush({ waitMs = 400 } = {}) {
-          if (closed) return { ok: true, ...drainEvents() }
+          if (closed) return { ok: true, metrics: getMetrics(), ...drainEvents() }
+          await waitDrainPending(Math.max(4000, waitMs + 3000))
+          if (closed || fatalError) return { ok: true, metrics: getMetrics(), ...drainEvents() }
           try {
             const res = await mcpTr.callTool('ear_stream_flush', {
               sessionId: mcpSessionId,
@@ -1476,10 +1927,13 @@ export function createRemoteAsrClient({
           } catch (err) {
             tripCircuit(err, cfg.secrets)
           }
-          return { ok: true, ...drainEvents() }
+          return { ok: true, metrics: getMetrics(), ...drainEvents() }
         },
         async close({ waitMs = 1500 } = {}) {
           if (!closed) {
+            if (!fatalError) {
+              await waitDrainPending(Math.max(2000, waitMs))
+            }
             try {
               const res = await mcpTr.callTool('ear_stream_close', { sessionId: mcpSessionId }, { timeoutMs: Math.max(2000, waitMs) })
               emitMcpBatch(res)
@@ -1488,7 +1942,7 @@ export function createRemoteAsrClient({
             }
             markClosed()
           }
-          return { ok: true, ...drainEvents() }
+          return { ok: true, metrics: getMetrics(), ...drainEvents() }
         },
         drainEvents,
       }
@@ -1581,6 +2035,9 @@ export function createRemoteAsrClient({
             sampleRate: Number(sampleRate) || 16000,
             hotwords: Array.isArray(hotwords) ? hotwords.slice(0, 128) : [],
             context: String(context || '').slice(0, 1000),
+            ...(Number.isFinite(Number(maxUtteranceSec)) && Number(maxUtteranceSec) > 0 ? { maxUtteranceSec: Number(maxUtteranceSec) } : {}),
+            ...(Number.isFinite(Number(minSilenceMs)) && Number(minSilenceMs) > 0 ? { minSilenceMs: Math.round(Number(minSilenceMs)) } : {}),
+            ...(Number.isFinite(Number(partialIntervalMs)) && Number(partialIntervalMs) > 0 ? { partialIntervalMs: Math.round(Number(partialIntervalMs)) } : {}),
           }))
         } catch (err) {
           failBeforeReady(err)
@@ -1649,7 +2106,7 @@ export function createRemoteAsrClient({
             ingestTier: 'fast_stream',
           }
           latestPartial = null
-          if (item.text) {
+          if (item.text && !isDuplicateFinal(item)) {
             if (typeof onFinal === 'function') {
               try {
                 onFinal(item)
@@ -1814,7 +2271,21 @@ export function createRemoteAsrClient({
 
     return {
       streamId: sid,
+      transport: 'direct_http',
       isOpen: () => !closed && ws.readyState === 1,
+      getMetrics: () => ({
+        transport: 'direct_http',
+        ewmaRttMs: 0,
+        lastRttMs: 0,
+        targetBatchMs: 0,
+        pendingAudioMs: 0,
+        inFlightAudioMs: 0,
+        backlogAudioMs: 0,
+        slidingRtf: 0,
+        consecutiveSlowPushes: 0,
+        rpcCount: 0,
+        coalescedChunks: 0,
+      }),
       sendPcm,
       flush,
       close,
@@ -2238,9 +2709,14 @@ export function createRemoteAsrClient({
             ? 'check_connection'
             : null
     return {
+      routeScope: normalizedScope,
       mode: cfg.mode,
       displayName: cfg.displayName,
       enabled: cfg.enabled,
+      directEnabled: cfg.directEnabled,
+      directTransport: cfg.directTransport,
+      dstnEnabled: cfg.dstnEnabled,
+      dstnTransport: cfg.dstnTransport,
       transport: cfg.transport,
       resolvedTransport: cfg.resolvedTransport,
       effectiveTransport,

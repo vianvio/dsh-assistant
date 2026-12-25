@@ -56,14 +56,128 @@ import {
   extractTurnOutputFromEvents,
 } from './workbench-session-llm.js'
 import { dayKeyInZone } from './workbench-telemetry.js'
+import { createSystemScheduleProvider } from './workbench-system-schedule.js'
+import { createFeishuSourceProvider } from './workbench-feishu-source.js'
 
 const TICK_INTERVAL_MS = 60_000
 const DEFAULT_SESSION_THROTTLE_MS = 1_200
 const DEFAULT_ROUTINE_TIMEOUT_MS = 300_000
+const DEFAULT_EVENT_REFRESH_DEBOUNCE_MS = 20_000
 const DEFAULT_FAILURE_BACKOFF_MIN = 15
 const MAX_FAILURE_BACKOFF_MIN = 60
 const MAX_TITLE_LEN = 120
 const MAX_SUMMARY_LEN = 320
+const URGENT_ALERT_COOLDOWN_MS = 4 * 3_600_000
+
+export const NEXT_STEP_PLAN_META_KEY = 'daily_todo_next_step_plan_v1'
+export const NEXT_STEP_FEEDBACK_META_KEY = 'daily_todo_feedback_v1'
+const URGENT_ALERT_LEDGER_META_KEY = 'daily_todo_urgent_alerts_v1'
+
+const STRONG_WORK_PATTERN = /工作台|插件|算力|模型|训练|评测|部署|私有化|内网|开源|接口|契约|架构|代码|仓库|重构|脚本|客户端|平台建设|科研|专利|实验室|医院整包|白屏|网关|协议|工单|编排|听觉中枢|声纹|灰度|压测|发版|流水线|token|dsh|agent-mesh|motactic|novamemory|medicine-rss|remotedesk|gsai|lora|mcp|asr/iu
+const STRONG_LIFE_PATTERN = /子女教育|家校沟通|孩子学习|孩子|辅导作业|放学|家长会|父母|家人|家庭|配偶|老婆|老公|宝宝|个人置业|买房|购房|租房|房产|露台|小高层|资产配置|家庭理财|银行卡|汇丰|香港卡|不动账户|信用卡|社保|公积金|个人体检|体检|看病|就医|运动计划|体能|健身|跑步|慢跑|减脂|休假|旅游|机票|酒店|护照|签证|驾照|车险|房贷|房租|物业费|水电煤|快递|买菜|生日|纪念日|亲友|聚餐|宠物|日常生活/u
+
+const URGENCY_RANK = Object.freeze({ now: 0, next: 1, today: 2, later: 3 })
+const VALID_CATEGORIES = new Set(['work', 'life'])
+const VALID_ACTION_KINDS = new Set(['open_session', 'ask_assistant', 'promote_ticket', 'resolve_matter', 'offline_do'])
+const VALID_SOURCE_CHANNELS = new Set([
+  'session',
+  'ticket',
+  'matter',
+  'recording',
+  'calendar',
+  'reminder',
+  'feishu_calendar',
+  'feishu_im',
+  'manual',
+  'plan',
+  'routine',
+])
+
+/**
+ * 合并本机 macOS 日历与飞书日历日程，若同一日程已同步到两边（标题相同且开始时间相差 ≤ 5 分钟）则自动去重。
+ */
+function dedupeCalendarEvents(appleEvents = [], feishuEvents = []) {
+  const merged = []
+  const pushWithSource = (ev, source) => {
+    if (!ev?.title) return
+    const key = normalizeTitleKey(ev.title)
+    const startMs = ev.startAt ? Date.parse(ev.startAt) : NaN
+    const dup = merged.find((ex) => {
+      if (normalizeTitleKey(ex.title) !== key) return false
+      const exMs = ex.startAt ? Date.parse(ex.startAt) : NaN
+      if (Number.isFinite(startMs) && Number.isFinite(exMs)) {
+        return Math.abs(startMs - exMs) <= 5 * 60_000
+      }
+      return Boolean(ex.isAllDay) === Boolean(ev.isAllDay)
+    })
+    if (dup) {
+      if (!dup.location && ev.location) dup.location = ev.location
+      if (!dup.notes && ev.notes) dup.notes = ev.notes
+      return
+    }
+    merged.push({ ...ev, source: ev.source || source })
+  }
+  for (const ev of Array.isArray(feishuEvents) ? feishuEvents : []) pushWithSource(ev, 'feishu')
+  for (const ev of Array.isArray(appleEvents) ? appleEvents : []) pushWithSource(ev, 'apple')
+  merged.sort((a, b) => String(a.startAt || '9999').localeCompare(String(b.startAt || '9999')))
+  return merged
+}
+
+export function normalizeUrgencyLevel(raw, fallback = 'today') {
+  const s = String(raw ?? '').trim().toLowerCase()
+  if (s === 'now' || s === 'urgent' || s === 'immediate' || s === 'p0') return 'now'
+  if (s === 'next' || s === 'high' || s === 'p1') return 'next'
+  if (s === 'today' || s === 'normal' || s === 'p2') return 'today'
+  if (s === 'later' || s === 'low' || s === 'p3') return 'later'
+  return fallback
+}
+
+export function urgencyFromPriority(priority, needsAttention = false) {
+  if (needsAttention || Number(priority) >= 3) return 'now'
+  if (Number(priority) === 2) return 'next'
+  if (Number(priority) <= 0) return 'later'
+  return 'today'
+}
+
+export function classifyTodoCategory({
+  explicitCategory = null,
+  domain = null,
+  matter = null,
+  title = '',
+  summary = '',
+  workspacePath = '',
+  sessionId = '',
+  ticketId = '',
+  calendarName = '',
+  listName = '',
+} = {}) {
+  const explicit = String(
+    explicitCategory
+    ?? matter?.userOverrides?.category
+    ?? domain?.userOverrides?.category
+    ?? '',
+  ).trim().toLowerCase()
+  if (VALID_CATEGORIES.has(explicit)) return explicit
+
+  const domainName = String(domain?.name ?? '').trim()
+  const domainText = `${domainName} ${domain?.definition ?? ''}`.trim()
+  const scheduleMeta = `${calendarName ?? ''} ${listName ?? ''}`.trim()
+  const contentText = `${matter?.title ?? ''} ${matter?.summary ?? ''} ${title ?? ''} ${summary ?? ''}`.trim()
+
+  if (domainName && STRONG_LIFE_PATTERN.test(domainName) && !STRONG_WORK_PATTERN.test(domainName)) return 'life'
+  if (domainName && STRONG_WORK_PATTERN.test(domainName)) return 'work'
+  if (domainText && STRONG_LIFE_PATTERN.test(domainText) && !STRONG_WORK_PATTERN.test(domainText)) return 'life'
+  if (domainText && STRONG_WORK_PATTERN.test(domainText)) return 'work'
+
+  if (scheduleMeta && /生活|家庭|个人|健康|家校/u.test(scheduleMeta)) return 'life'
+
+  if (sessionId || ticketId || workspacePath) {
+    if (STRONG_LIFE_PATTERN.test(contentText) && !STRONG_WORK_PATTERN.test(contentText)) return 'life'
+    return 'work'
+  }
+  if (STRONG_LIFE_PATTERN.test(contentText) && !STRONG_WORK_PATTERN.test(contentText)) return 'life'
+  return 'work'
+}
 
 const TOOL_ACTIVITY_LABELS = Object.freeze({
   searching: '检索代码中',
@@ -83,28 +197,49 @@ const WORKER_PHASE_LABELS = Object.freeze({
   'using-tool': '调用工具中',
 })
 
-const DAILY_TODO_SYSTEM_PROMPT = `你是个人助理工作台的「今日 Todo」每小时重排引擎。你的读者就是工作台主人本人。上游已经确定性整理好了当前需要拍板的分歧事项、其他活跃背景事项、近期会议与会话纪要、今日已有的手动/例行/动态计划/助理代办项、正在推进的工单/会话与今天已完成事项。你只输出一次严格 JSON，不调用工具。
+const DAILY_TODO_SYSTEM_PROMPT = `你是个人助理工作台的「今日下一步」全局参谋引擎。你的读者就是工作台主人本人。
+你的唯一目标：**综合主人此刻的全部工作情况（各项目活跃会话、工单、项目关键决策与阻塞、飞书日历与飞书近期重要对话）以及日常生活情况（家庭与子女教育、置业资产、个人事务、听记录音中的口头承诺、本机日历与提醒事项、个人长期计划与手动待办），结合当前时间点与紧急程度，给出清晰排序的「下一步行动建议」。** 你只输出一次严格 JSON，不调用工具。
 
-# 核心纪律（严控信噪比！）
-1. **面向本人视角**：严禁写「用户提出」「用户询问」「待用户确认」等第三人称表达；直述主人今天亲自要做的具体行动，确需指代本人用「你」。
-2. **「每日任务」只放今天需要主人亲自去做或亲自拍板的具体行动**：
-   - **严禁把正在推进中的研发/开发项目标题原封不动抄进「每日任务」充数**（例如直接照搬「xxx 小模型 LoRA 训练与评测」「xxx 模块重构」等项目名）；开发与工程推进留在「正在推进的工作」，不要放进「每日任务」。
-   - 如果某个 L2 活跃事项没有任何今天必须由主人亲自执行或亲自拍板的具体动作，**直接跳过，宁缺毋滥**（完全允许输出空数组 \`"dailyTasks": []\`！）。
-   - 如果某件事项确实存在待拍板分歧、会议承诺或今日截止项需要主人本人处理，必须转写成具体的动宾结构个人动作（例如「拍板支付灰度放量比例（10% vs 30%）」，而不是原样抄写项目标题），每条标题 \`title\` ≤ 44 字、要点 \`summary\` ≤ 100 字。
-   - **不要重复**已有手动待办、静态例行、动态计划生成的今日项、助理每日代办或正在推进的工作；若某件事项已被已有项或在途工单/会话覆盖，无需重复新建。
-3. **只引用真实白名单 ID**：\`matterId\` 与 \`evidenceIds\` 必须来自本次输入材料中真实出现的 ID，严禁编造。
-4. **可清理过时自动项**：如果已有 \`origin=auto_hourly\` 且未锁定的旧待办只是照搬研发项目名、已过时或已被新进展取代，可将其 \`todoId\` 放入 \`dropTodoIds\`。
+# 核心纪律（严控信噪比，工作 + 生活全盘兼顾！）
+1. **面向本人视角**：严禁写「用户提出」「用户询问」「待用户确认」等第三人称表达；直接告诉主人下一步做什么，确需指代本人用「你」。
+2. **以「此刻下一步最该干什么」为核心排序（urgency）**：
+   - \`now\`（立刻处理）：正在卡住的审批/提问会话、刚跑完关键阶段等你验收的会话、临近开始的本机或飞书日程（≤45分钟）、已过期或紧急截止的提醒/工作/生活事、飞书里紧急 @你 或高优待回复单聊、阻塞他人的高优拍板；
+   - \`next\`（接下来做）：今天最值得推进的 2–4 件重点工作下一步、飞书近期单聊/群聊待你回复的重要消息，或顺应当前时段的生活关键事（例如工作日工作时间内办理银行/行政事、放学傍晚跟进孩子学习复述与家校事）；
+   - \`today\`（今日内）：今天适合找空档处理的工作与生活事项；
+   - \`later\`（可稍后/委托）：低紧迫事项、或主人已反馈「不急」的事项、或适合先交小助理代办的事。
+3. **工作与生活同等重要，绝不让高频编码挤掉生活事**：
+   - 同时审视「活跃/近期项目会话」「工作领域事项」「日常生活与个人领域」「听记录音/口头待办」「本机与飞书日历/提醒事项」「飞书近期重要对话」与「主人个人生活节奏说明」；
+   - 正常在后台顺利运行、目前无需主人介入的会话/工单**不要**塞进 \`now\` 打扰主人；只有等待审批/回复、报错阻塞、或刚完成实质改动待验收/推进的会话才作为具体下一步建议提出。
+4. **每条建议必须具体、可立刻执行**：
+   - 严禁原封不动照搬宽泛项目标题（如「xxx LoRA 训练与评测」）；必须落到具体下一步动作（如「复核 agent-mesh V3.2 四项重构方案并拍板」「趁工作日下午办理汇丰香港卡网银自助激活」「放学后抽查孩子英语疑问句复述」）；
+   - 每条提供简锐的 \`whyNow\`（为什么现在做：紧迫度/截止/阻塞/时段依据，≤90字）和 \`nextStep\`（着手后第一步怎么做，≤100字），并标注 \`category\`（\`work\` 或 \`life\`）与 \`actionKind\`（\`open_session | ask_assistant | promote_ticket | resolve_matter | offline_do\`）。
+5. **尊重主人已有清单、锁定与反馈**：
+   - 如果某条建议对应已存在的手动待办、例行任务、动态计划、活跃会话或工单，务必填上其真实 \`todoId\` / \`sessionId\` / \`ticketId\`（用于排序和补充 \`whyNow\`/\`nextStep\`，绝不重复新建）；
+   - 尊重主人的近期反馈（标过「不急/跳过/暂缓」的不要再强推回 \`now\`）；
+   - 若已有未锁定的 \`origin=auto_hourly\` 旧待办已过时、重复或只是照搬项目名，可将 \`todoId\` 放入 \`dropTodoIds\`。
+6. **只引用真实白名单 ID**：\`todoId\`、\`sessionId\`、\`ticketId\`、\`matterId\`、\`evidenceIds\` 必须来自本次输入材料中真实出现的 ID，严禁编造。
 
 # 输出严格 JSON（不写前言）
 \`\`\`json
 {
-  "dailyTasks": [
+  "situationSummary": "一句话全局态势总结（工作+生活+当下节奏，≤90字）",
+  "recommendations": [
     {
-      "todoId": "可选：若更新已有 auto_hourly 待办则填原 todoId",
+      "todoId": "可选：关联已有 todoId（手动/例行/计划/会话/工单/旧自动项）",
+      "sessionId": "可选：真实项目会话 ID",
+      "ticketId": "可选：真实工单 ID",
       "matterId": "可选：真实 mat:... ID",
-      "title": "主人今日亲自要做的具体动作（≤44字）",
-      "summary": "一句当下背景或拍板要点（≤100字）",
-      "priority": 2,
+      "category": "work | life",
+      "sourceChannel": "session | ticket | matter | recording | calendar | reminder | feishu_calendar | feishu_im | manual | plan | routine",
+      "urgency": "now | next | today | later",
+      "title": "主人下一步具体要做的动作（≤44字）",
+      "whyNow": "为什么现在做：紧迫度/截止/阻塞/时段依据（≤90字）",
+      "nextStep": "着手后具体怎么推进的一句话指引（≤100字）",
+      "actionKind": "open_session | ask_assistant | promote_ticket | resolve_matter | offline_do",
+      "timeWindow": "立刻 | 上午 | 下午 | 傍晚 | 今晚 | 今日内",
+      "estimatedMinutes": 15,
+      "dueAt": "可选 ISO 截止时间",
+      "priority": 3,
       "needsAttention": true,
       "evidenceIds": ["可选：真实 ev:... ID"]
     }
@@ -112,7 +247,7 @@ const DAILY_TODO_SYSTEM_PROMPT = `你是个人助理工作台的「今日 Todo�
   "dropTodoIds": ["可选：不再需要的未锁定 auto_hourly todoId"]
 }
 \`\`\`
-priority 取值：3=紧急/分歧待拍板，2=重要重点，1=常规，0=低优。`
+priority 取值：3=紧急/立刻处理，2=重要重点，1=常规，0=低优。`
 
 const DAILY_PLAN_SYSTEM_PROMPT = `你是工作台主人的私人长期计划执行教练与每日任务拆解器。你的读者就是主人本人。
 请根据主人的长期计划目标、周期与排期规则、当前计划天数、以及最近 7 天该计划的打卡完成记录，为主人动态生成「今天具体要亲自去做的 1~N 条可执行项目」。你只输出一次严格 JSON，不调用工具。
@@ -213,6 +348,44 @@ export function hourSlotInZone(nowMs, timeZone = systemTimeZone()) {
 const WEEKDAY_SHORT_MAP = Object.freeze({
   sun: 'sun', mon: 'mon', tue: 'tue', wed: 'wed', thu: 'thu', fri: 'fri', sat: 'sat',
 })
+
+const WEEKDAY_CN_MAP = Object.freeze({
+  sun: '周日', mon: '周一', tue: '周二', wed: '周三', thu: '周四', fri: '周五', sat: '周六',
+})
+
+export function describeTimeContext(nowMs, timeZone = systemTimeZone()) {
+  const tz = timeZone || systemTimeZone()
+  const day = dayKeyInZone(nowMs, tz)
+  const mins = minuteOfDayInZone(nowMs, tz)
+  const hour = Math.floor(mins / 60) % 24
+  const minute = mins % 60
+  const clock = `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`
+  const weekdayKey = weekdayKeyInZone(nowMs, tz)
+  const weekdayLabel = WEEKDAY_CN_MAP[weekdayKey] ?? weekdayKey
+  const isWeekend = weekdayKey === 'sat' || weekdayKey === 'sun'
+  let dayPart = 'afternoon'
+  let dayPartLabel = '下午'
+  if (hour < 6) { dayPart = 'late_night'; dayPartLabel = '深夜' }
+  else if (hour < 9) { dayPart = 'early_morning'; dayPartLabel = '清晨' }
+  else if (hour < 12) { dayPart = 'morning'; dayPartLabel = '上午' }
+  else if (hour < 14) { dayPart = 'midday'; dayPartLabel = '中午' }
+  else if (hour < 17) { dayPart = 'afternoon'; dayPartLabel = '下午' }
+  else if (hour < 20) { dayPart = 'evening'; dayPartLabel = '傍晚' }
+  else { dayPart = 'night'; dayPartLabel = '晚间' }
+  return {
+    nowIso: new Date(nowMs).toISOString(),
+    day,
+    hour,
+    minute,
+    clock,
+    weekdayKey,
+    weekdayLabel,
+    isWeekend,
+    dayPart,
+    dayPartLabel,
+    timeZone: tz,
+  }
+}
 
 export function weekdayKeyInZone(nowMs, timeZone = systemTimeZone()) {
   try {
@@ -504,33 +677,42 @@ export function createDailyTodoEngine({
   telemetry = null,
   capture = null,
   orchestrator = null,
+  scheduleProvider = null,
+  enableSystemSchedule = false,
+  feishuProvider = null,
+  enableFeishuSource = false,
   resolveAssistantWorkspace = () => '',
   resolveAnalysisWorkspace = () => '',
   resolveRoutineWorkspace = () => '',
   onPetNotice = null,
+  onPetNoticeClear = null,
   onChanged = () => {},
   logger = console,
   now = () => Date.now(),
   startupCatchupDelayMs = 1_500,
   sessionFlushThrottleMs = DEFAULT_SESSION_THROTTLE_MS,
   routineTurnTimeoutMs = DEFAULT_ROUTINE_TIMEOUT_MS,
+  eventRefreshDebounceMs = DEFAULT_EVENT_REFRESH_DEBOUNCE_MS,
 } = {}) {
   if (!store) throw new Error('createDailyTodoEngine 需要 store')
 
   const service = (name) => readService(ctx, name) ?? null
   const iso = (ms = now()) => new Date(ms).toISOString()
+  const systemSchedule = scheduleProvider || (enableSystemSchedule ? createSystemScheduleProvider({ logger, now }) : null)
+  const feishuSource = feishuProvider || (enableFeishuSource ? createFeishuSourceProvider({ logger, now }) : null)
 
   let started = false
   let stopped = false
   let tickTimer = null
   let startupTimer = null
+  let eventRefreshTimer = null
   let eventDispose = null
   let runningPromise = null
   let lastSyncedDay = null
   let routineInstructionsSyncedDir = ''
 
   // 通道 2（手开活跃 DSH 会话）内存态与节流刷新
-  const sessionLive = new Map() // sid -> { title, cwd, status, phaseText, todoProgress, progressPercent, needsAttention, waitReason, lastEventMs, lastFlushMs, timer, titleFetched }
+  const sessionLive = new Map() // sid -> { title, cwd, status, phaseText, todoProgress, progressPercent, needsAttention, waitReason, lastSnippet, lastEventMs, lastFlushMs, timer, titleFetched }
   // 动态计划 & 助理每日代办并发保护与隔离会话追踪
   const activePlanPromises = new Map() // templateId -> Promise
   const activeRoutinePromises = new Map() // templateId -> Promise
@@ -547,9 +729,110 @@ export function createDailyTodoEngine({
         quietHoursEnd: null,
         carryOverManual: true,
         trackActiveSessions: true,
+        lifeContext: '',
+        includeAppleCalendar: true,
+        includeAppleReminders: true,
+        includeFeishuCalendar: true,
+        includeFeishuIm: true,
+        feishuCliPath: '',
+        alertUrgentViaPet: true,
+        autoRefreshOnEvents: true,
         ...(s?.dailyTodo ?? {}),
       },
     }
+  }
+
+  function readAlertLedger() {
+    const raw = store.getMeta?.(URGENT_ALERT_LEDGER_META_KEY, null)
+    return raw && typeof raw === 'object' && !Array.isArray(raw) ? { ...raw } : {}
+  }
+
+  function writeAlertLedger(ledger) {
+    try {
+      const entries = Object.entries(ledger)
+        .filter(([, ts]) => Number.isFinite(Number(ts)))
+        .sort((a, b) => Number(b[1]) - Number(a[1]))
+        .slice(0, 80)
+      store.setMeta?.(URGENT_ALERT_LEDGER_META_KEY, Object.fromEntries(entries))
+    } catch (err) {
+      logger?.debug?.(`dsh-assistant: 写入高紧迫提醒去重台账跳过: ${err?.message ?? err}`)
+    }
+  }
+
+  function maybePushUrgentPetNotice({ alertKey, title, body, sessionId = null }) {
+    if (typeof onPetNotice !== 'function' || !alertKey || !title) return false
+    const cfg = settingsNow()
+    if (cfg.dailyTodo?.alertUrgentViaPet === false) return false
+    const curMs = now()
+    const tz = cfg.timezone || systemTimeZone()
+    const hour = hourOfDayInZone(curMs, tz)
+    if (isInQuietHours(hour, cfg.dailyTodo?.quietHoursStart, cfg.dailyTodo?.quietHoursEnd)) return false
+
+    const ledger = readAlertLedger()
+    const prevAt = Number(ledger[alertKey] ?? 0)
+    if (prevAt > 0 && (curMs - prevAt) < URGENT_ALERT_COOLDOWN_MS) return false
+
+    try {
+      const pushed = onPetNotice({
+        id: `next-step:${alertKey}`,
+        title: clip(title, 64),
+        body: clip(body || title, 120),
+        ...(sessionId ? { sessionId } : {}),
+      })
+      if (pushed !== false) {
+        ledger[alertKey] = curMs
+        writeAlertLedger(ledger)
+        return true
+      }
+      return false
+    } catch (err) {
+      logger?.debug?.(`dsh-assistant: 推送高紧迫下一步宠物提醒跳过: ${err?.message ?? err}`)
+      return false
+    }
+  }
+
+  function scheduleEventRefresh(reason = 'signal') {
+    if (stopped || !started) return
+    const cfg = settingsNow()
+    if (cfg.dailyTodo?.enabled === false || cfg.dailyTodo?.autoRefreshOnEvents === false) return
+    if (!telemetry || !cfg.provider || !cfg.model) return
+    const curMs = now()
+    const tz = cfg.timezone || systemTimeZone()
+    if (isInQuietHours(hourOfDayInZone(curMs, tz), cfg.dailyTodo?.quietHoursStart, cfg.dailyTodo?.quietHoursEnd)) return
+    const day = currentDay(curMs)
+    const recentRuns = store.listDailyTodoRuns({ day, limit: 12 })
+    const backoff = computeFailureBackoff(recentRuns, curMs, { intervalMin: Number(cfg.dailyTodo?.intervalMinutes) || 60 })
+    if (backoff.inBackoff) return
+
+    if (eventRefreshTimer) clearTimeout(eventRefreshTimer)
+    const delay = Math.max(50, Number(eventRefreshDebounceMs) || DEFAULT_EVENT_REFRESH_DEBOUNCE_MS)
+    eventRefreshTimer = setTimeout(() => {
+      eventRefreshTimer = null
+      if (stopped || runningPromise) return
+      void runHourlySynthesis({ force: false, triggerKind: `event_${reason}`, pool: 'background' })
+        .catch((err) => logger?.debug?.(`dsh-assistant: 事件触发下一步重算跳过(${reason}): ${err?.message ?? err}`))
+    }, delay)
+    eventRefreshTimer.unref?.()
+  }
+
+  function readRecentFeedback(day = currentDay()) {
+    const raw = store.getMeta?.(NEXT_STEP_FEEDBACK_META_KEY, [])
+    if (!Array.isArray(raw)) return []
+    const cutoffMs = now() - 48 * 3_600_000
+    return raw.filter((f) => {
+      if (!f || typeof f !== 'object') return false
+      if (f.day === day) return true
+      const ts = f.at ? Date.parse(f.at) : NaN
+      return Number.isFinite(ts) && ts >= cutoffMs
+    })
+  }
+
+  function appendFeedbackRecord(record) {
+    const raw = store.getMeta?.(NEXT_STEP_FEEDBACK_META_KEY, [])
+    const list = Array.isArray(raw) ? raw.slice(-39) : []
+    list.push(record)
+    store.setMeta?.(NEXT_STEP_FEEDBACK_META_KEY, list)
+    return record
   }
 
   function currentDay(ms = now()) {
@@ -777,6 +1060,7 @@ export function createDailyTodoEngine({
 
     const bindId = store.binding?.()?.sessionId
     if (bindId && String(bindId) === sid) return { ok: false, reason: 'bound_assistant_session' }
+    if (store.assistantSessionIds?.().has(sid)) return { ok: false, reason: 'bound_assistant_session' }
     const analysisMeta = store.getMeta?.(ANALYSIS_SESSION_META_KEY, null)
     if (analysisMeta?.sessionId && String(analysisMeta.sessionId) === sid) return { ok: false, reason: 'analysis_session' }
 
@@ -885,6 +1169,7 @@ export function createDailyTodoEngine({
         metadata: {
           workspaceName: wsName || existing.metadata?.workspaceName || '',
           lastEventKind: eventKind,
+          ...(entry.lastSnippet ? { lastSnippet: entry.lastSnippet } : {}),
         },
         lastCallbackAt: at,
       }, { bumpRev: true })
@@ -911,6 +1196,22 @@ export function createDailyTodoEngine({
         })
       } catch (err) {
         logger?.debug?.(`dsh-assistant: 记录会话回调审计跳过: ${err?.message ?? err}`)
+      }
+      if (!isDone && targetNeedsAttention && ['waiting', 'blocked', 'failed'].includes(targetStatus)) {
+        maybePushUrgentPetNotice({
+          alertKey: `session:${sid}:${targetWaitReason || targetStatus}`,
+          title: `${wsName ? `${wsName} · ` : ''}${todo.title}`,
+          body: `${entry.phaseText || '需要你处理'}（点击直达会话）`,
+          sessionId: sid,
+        })
+      } else if (isDone || targetStatus === 'in_progress') {
+        try {
+          onPetNoticeClear?.(`next-step:session:${sid}:approval`, 'resolved')
+          onPetNoticeClear?.(`next-step:session:${sid}:question`, 'resolved')
+          onPetNoticeClear?.(`next-step:session:${sid}:blocked`, 'resolved')
+        } catch (err) {
+          logger?.debug?.(`dsh-assistant: 清理会话宠物提醒跳过: ${err?.message ?? err}`)
+        }
       }
       onChanged({ kind: 'session', todoId: todo.todoId, sessionId: sid })
     }
@@ -961,11 +1262,22 @@ export function createDailyTodoEngine({
       progressPercent: null,
       needsAttention: false,
       waitReason: null,
+      lastSnippet: '',
       lastEventMs: curMs,
       lastFlushMs: 0,
       lastSeq: 0,
       timer: null,
       titleFetched: Boolean(rawTitle),
+    }
+
+    // 轻量捕捉本轮最新对话/回复片段（供「下一步建议」理解各项目会话当下语义，0 LLM）
+    if (rawEvent?.type === 'assistant/message') {
+      const txt = extractAssistantTextOnly(rawEvent)
+      if (txt) entry.lastSnippet = clip(txt, 160)
+    } else if (rawEvent?.type === 'user/message') {
+      const parts = Array.isArray(rawEvent?.data?.content) ? rawEvent.data.content : []
+      const txt = parts.filter((p) => p?.type === 'text' && p.text).map((p) => p.text).join(' ')
+      if (txt) entry.lastSnippet = clip(`你：${txt}`, 160)
     }
 
     if (cwd) entry.cwd = cwd
@@ -985,6 +1297,7 @@ export function createDailyTodoEngine({
         entry.bucket = 'in_progress'
         entry.status = 'in_progress'
         entry.phaseText = '思考处理中'
+        entry.summary = entry.phaseText
         entry.needsAttention = false
         entry.waitReason = null
         immediate = true
@@ -1043,6 +1356,7 @@ export function createDailyTodoEngine({
         entry.needsAttention = false
         entry.waitReason = null
         entry.phaseText = '继续推进中'
+        entry.summary = entry.phaseText
         immediate = true
         break
       case SessionEventKind.TURN_END:
@@ -1095,6 +1409,13 @@ export function createDailyTodoEngine({
         if (!stopped) flushSessionState(sid, { eventKind: norm.kind })
       }, waitMs)
       entry.timer.unref?.()
+    }
+    if (
+      norm.kind === SessionEventKind.TURN_END
+      || norm.kind === SessionEventKind.APPROVAL_ASKED
+      || (norm.kind === SessionEventKind.TOOL_CALL && norm.asksUser)
+    ) {
+      scheduleEventRefresh(norm.kind === SessionEventKind.TURN_END ? 'session_turn_end' : 'session_waiting')
     }
   }
 
@@ -1278,6 +1599,7 @@ export function createDailyTodoEngine({
 
   function reconcileLegacyReviewableTodos({ day = currentDay(), at = iso() } = {}) {
     let migrated = 0
+    const curMs = now()
     const legacyInProgress = store.listDailyTodos({
       day,
       bucket: 'in_progress',
@@ -1285,8 +1607,23 @@ export function createDailyTodoEngine({
       limit: 400,
     })
     for (const item of legacyInProgress) {
-      if (item.status !== 'reviewable') continue
-      const doneAt = item.completedAt || item.lastCallbackAt || item.updatedAt || at
+      const lastAtStr = item.completedAt || item.lastCallbackAt || item.updatedAt || at
+      const lastAtMs = Date.parse(lastAtStr)
+      const idleMs = Number.isFinite(lastAtMs) ? Math.max(0, curMs - lastAtMs) : 0
+      const isStaleFinishedSession = item.origin === 'session'
+        && item.status === 'in_progress'
+        && !item.needsAttention
+        && item.phaseText === '本轮已完成'
+      // 超过 12h 无活动的非锁定普通会话 / 超过 24h 无活动的旧异常手动会话自动归位至其原始日期，避免几天前的僵尸会话长期霸占今日焦点
+      const isGhostSession = item.origin === 'session'
+        && !item.userLocked
+        && !item.pinned
+        && (
+          (item.status === 'in_progress' && idleMs > 12 * 3_600_000)
+          || (['waiting', 'blocked', 'failed'].includes(item.status) && idleMs > 24 * 3_600_000)
+        )
+      if (item.status !== 'reviewable' && !isStaleFinishedSession && !isGhostSession) continue
+      const doneAt = lastAtStr
       const doneDay = dayOfIso(doneAt) || item.day || day
       store.updateDailyTodo(item.todoId, {
         day: doneDay,
@@ -1295,9 +1632,11 @@ export function createDailyTodoEngine({
         needsAttention: false,
         waitReason: null,
         progressPercent: 100,
-        phaseText: item.phaseText && item.phaseText !== '可验收'
-          ? item.phaseText
-          : (item.origin === 'session' ? '本轮已完成' : '已完成'),
+        phaseText: isGhostSession
+          ? '历史会话已归档'
+          : (item.phaseText && item.phaseText !== '可验收'
+            ? item.phaseText
+            : (item.origin === 'session' ? '本轮已完成' : '已完成')),
         completedAt: doneAt,
       }, { bumpRev: false })
       migrated += 1
@@ -1496,36 +1835,58 @@ export function createDailyTodoEngine({
     return { day, changed, reason }
   }
 
-  // ------------------------------------------------------------ 慢回路：每小时定时重排 + 0-LLM 指纹复用
+  // ------------------------------------------------------------ 慢回路：全局工作+生活下一步建议引擎 + 0-LLM 指纹复用
 
-  function buildSynthesisInput(day) {
+  function readSessionLastSnippet(sid, fallbackSnippet = '') {
+    const live = sessionLive.get(sid)
+    if (live?.lastSnippet) return live.lastSnippet
+    if (fallbackSnippet) return fallbackSnippet
+    try {
+      const evs = store.listSourceEvents?.(`session:${sid}`) ?? []
+      if (!evs.length) return ''
+      for (let i = evs.length - 1; i >= Math.max(0, evs.length - 4); i -= 1) {
+        const text = clip(evs[i]?.content ?? '', 160)
+        if (text) return `${evs[i]?.role === 'user' ? '你：' : ''}${text}`
+      }
+    } catch (err) {
+      logger?.debug?.(`dsh-assistant: 读取会话末尾摘要跳过(${sid}): ${err?.message ?? err}`)
+    }
+    return ''
+  }
+
+  function buildSynthesisInput(day, { schedule = null, feishu = null } = {}) {
     const nowMs = now()
-    const cutoffIso = new Date(nowMs - 48 * 3_600_000).toISOString()
+    const cfg = settingsNow()
+    const tz = cfg.timezone || systemTimeZone()
+    const timeCtx = describeTimeContext(nowMs, tz)
+    const workCutoffIso = new Date(nowMs - 48 * 3_600_000).toISOString()
+    const lifeCutoffIso = new Date(nowMs - 72 * 3_600_000).toISOString()
+    const freshAudioCutoffIso = new Date(nowMs - 12 * 3_600_000).toISOString()
     const domainsById = new Map(store.listDomains().map((d) => [d.domainId, d]))
     const snapshot = store.latestAttentionSnapshot?.()
     const rankedById = new Map((snapshot?.payload?.ranked ?? []).map((r, idx) => [r.matterId, { ...r, order: idx }]))
 
-    const inProgressMatterIds = new Set(
-      store.listDailyTodos({ day, bucket: 'in_progress', includeCrossDayInProgress: true, limit: 200 })
-        .map((t) => t.matterId)
-        .filter(Boolean),
-    )
+    const inProgressRows = store.listDailyTodos({ day, bucket: 'in_progress', includeCrossDayInProgress: true, limit: 200 })
+    const inProgressMatterIds = new Set(inProgressRows.map((t) => t.matterId).filter(Boolean))
 
-    const activeMatters = store.listMatters({ activeOnly: false })
+    // 1) 分层抽样 L2 活跃事项：工作域（≤18）与生活/个人域（≤12）各自独立配额，防止高频代码项目挤掉生活事项
+    const allOpenMatters = store.listMatters({ activeOnly: false })
       .filter((m) => ['active', 'waiting'].includes(m.lifecycleStatus))
-      .slice(0, 30)
       .map((m) => {
+        const domain = m.domainId ? (domainsById.get(m.domainId) ?? null) : null
         const claims = store.listClaims({ subjectKind: 'matter', subjectId: m.matterId })
           .filter((c) => !isExcluded(c.status))
           .slice(0, 8)
         const contested = claims.filter((c) => c.status === 'contested')
         const rank = rankedById.get(m.matterId)
+        const category = classifyTodoCategory({ domain, matter: m })
         return {
           matterId: m.matterId,
           version: m.version,
           title: m.title,
           status: m.lifecycleStatus,
-          domain: m.domainId ? (domainsById.get(m.domainId)?.name ?? null) : null,
+          category,
+          domain: domain?.name ?? null,
           summary: clip(rank?.oneLine || m.summary || '', 160),
           whyNow: clip(rank?.whyNow || '', 100),
           decisionPrompt: clip(rank?.decisionPrompt || '', 120),
@@ -1544,9 +1905,22 @@ export function createDailyTodoEngine({
         }
       })
 
-    const recentEpisodes = store.listEpisodes({ limit: 20 })
-      .filter((ep) => !ep.endedAt || ep.endedAt >= cutoffIso || ep.createdAt >= cutoffIso)
-      .slice(0, 12)
+    const sortMatters = (a, b) => (
+      Number(b.needsDecision) - Number(a.needsDecision)
+      || Number(a.status === 'active') - Number(b.status === 'active') * -1
+      || String(b.updatedAt || '').localeCompare(String(a.updatedAt || ''))
+    )
+    const workMatters = allOpenMatters.filter((m) => m.category !== 'life').sort(sortMatters).slice(0, 18)
+    const lifeMatters = allOpenMatters.filter((m) => m.category === 'life').sort(sortMatters).slice(0, 12)
+    const activeMatters = [...workMatters, ...lifeMatters]
+
+    // 2) 分层近期经历：生活/会议录音（72h，独立配额 ≤10）与项目会话纪要（48h，≤8）
+    const allEpisodes = store.listEpisodes({ limit: 80 })
+    const recordingEpisodes = allEpisodes
+      .filter((ep) => ['meeting', 'voice_memo', 'routine_chat'].includes(ep.episodeKind))
+      .filter((ep) => !ep.endedAt || ep.endedAt >= lifeCutoffIso || ep.createdAt >= lifeCutoffIso)
+      .filter((ep) => Boolean(clip(ep.summary, 10)))
+      .slice(0, 10)
       .map((ep) => ({
         episodeId: ep.episodeId,
         kind: ep.episodeKind,
@@ -1555,20 +1929,97 @@ export function createDailyTodoEngine({
         endedAt: ep.endedAt || ep.createdAt,
       }))
 
+    const workEpisodes = allEpisodes
+      .filter((ep) => ep.episodeKind === 'work_session')
+      .filter((ep) => !ep.endedAt || ep.endedAt >= workCutoffIso || ep.createdAt >= workCutoffIso)
+      .filter((ep) => Boolean(clip(ep.summary, 10)))
+      .slice(0, 8)
+      .map((ep) => ({
+        episodeId: ep.episodeId,
+        kind: ep.episodeKind,
+        title: clip(ep.title || ep.sourceId, 80),
+        summary: clip(ep.summary || '', 180),
+        endedAt: ep.endedAt || ep.createdAt,
+      }))
+
+    // 近 12 小时刚转写、尚未完成 Stage 1 消化的最新录音对话片段（及时捕获刚说过的生活/工作安排）
+    let freshAudioSnippets = []
+    try {
+      const recentRec = store.listRecentRecordingEvents?.({ limit: 24, since: freshAudioCutoffIso }) ?? []
+      const seenSources = new Set()
+      for (const ev of recentRec) {
+        const text = clip(ev.content, 160)
+        if (!text || text.length < 8) continue
+        const key = `${ev.sourceId}:${ev.eventId}`
+        if (seenSources.has(key)) continue
+        seenSources.add(key)
+        freshAudioSnippets.push({
+          eventId: ev.eventId,
+          sourceTitle: clip(ev.sourceTitle || ev.sourceId, 60),
+          speaker: clip(ev.role || '', 24),
+          text,
+          occurredAt: ev.occurredAt || ev.createdAt,
+        })
+        if (freshAudioSnippets.length >= 6) break
+      }
+    } catch (err) {
+      logger?.debug?.(`dsh-assistant: 读取近期原始录音片段跳过: ${err?.message ?? err}`)
+    }
+
+    const recentEpisodes = [...recordingEpisodes, ...workEpisodes]
+
+    // 3) 当前全部待办、活跃/近期项目会话与受管工单态势
     const currentTodos = store.listDailyTodos({ day, includeCrossDayInProgress: true, limit: 200 })
       .map((t) => ({
         todoId: t.todoId,
         bucket: t.bucket,
         origin: t.origin,
         title: t.title,
-        summary: clip(t.summary, 100),
+        summary: clip(t.summary, 120),
+        phaseText: clip(t.phaseText || '', 80),
         status: t.status,
         priority: t.priority,
+        needsAttention: t.needsAttention,
+        waitReason: t.waitReason,
         matterId: t.matterId,
+        sessionId: t.sessionId,
+        ticketId: t.ticketId,
+        workspaceName: t.metadata?.workspaceName || workspaceNameOf(t.workspacePath),
+        category: classifyTodoCategory({
+          explicitCategory: t.metadata?.category,
+          domain: t.domainId ? domainsById.get(t.domainId) : null,
+          title: t.title,
+          summary: t.summary,
+          workspacePath: t.workspacePath,
+          sessionId: t.sessionId,
+          ticketId: t.ticketId,
+        }),
         userLocked: t.userLocked,
+        pinned: t.pinned,
         version: t.version,
+        lastCallbackAt: t.lastCallbackAt,
+        completedAt: t.completedAt,
+        lastSnippet: t.sessionId ? readSessionLastSnippet(t.sessionId, t.metadata?.lastSnippet || '') : '',
       }))
 
+    const activeSessionsAndTickets = currentTodos
+      .filter((t) => ['session', 'ticket'].includes(t.origin) && (t.bucket === 'in_progress' || (t.bucket === 'done' && t.completedAt && dayOfIso(t.completedAt) === day)))
+      .slice(0, 14)
+
+    // 4) 本机日历/提醒事项 + 飞书日历与近期重要对话
+    const effectiveSchedule = schedule || systemSchedule?.peek?.() || { supported: false, events: [], reminders: [] }
+    const effectiveFeishu = feishu || feishuSource?.peek?.() || { available: false, status: 'idle', events: [], conversations: [] }
+    const scheduleEvents = dedupeCalendarEvents(effectiveSchedule.events ?? [], effectiveFeishu.events ?? []).slice(0, 16)
+    const scheduleReminders = Array.isArray(effectiveSchedule.reminders) ? effectiveSchedule.reminders.slice(0, 12) : []
+    const feishuConversations = Array.isArray(effectiveFeishu.conversations) ? effectiveFeishu.conversations.slice(0, 8) : []
+
+    // 5) 近期用户反馈与个人生活节奏说明
+    const recentFeedback = readRecentFeedback(day).slice(-12)
+    const lifeContext = clip(cfg.dailyTodo?.lifeContext || '', 600)
+
+    const knownTodoIds = new Set(currentTodos.map((t) => t.todoId))
+    const knownSessionIds = new Set(currentTodos.map((t) => t.sessionId).filter(Boolean))
+    const knownTicketIds = new Set(currentTodos.map((t) => t.ticketId).filter(Boolean))
     const knownMatterIds = new Set(activeMatters.map((m) => m.matterId))
     const knownEventIds = new Set()
     for (const m of activeMatters) {
@@ -1577,23 +2028,48 @@ export function createDailyTodoEngine({
         for (const eid of c.evidenceIds) knownEventIds.add(eid)
       }
     }
+    for (const snip of freshAudioSnippets) {
+      if (snip.eventId) knownEventIds.add(snip.eventId)
+    }
 
     const externalTodosForFp = currentTodos
       .filter((t) => !(t.origin === 'auto_hourly' && !t.userLocked && t.bucket === 'daily' && t.status === 'open'))
-      .map((t) => [t.todoId, t.bucket, t.origin, t.status, t.title, t.userLocked])
+      .map((t) => [t.todoId, t.bucket, t.origin, t.status, t.title, t.userLocked, t.pinned, t.needsAttention, t.phaseText])
 
     const fingerprint = sha256Hex(stableStringify({
       day,
-      matters: activeMatters.map((m) => [m.matterId, m.version, m.status, m.needsDecision, m.claims.map((c) => [c.claimId, c.status])]),
+      dayPart: timeCtx.dayPart,
+      lifeContext,
+      matters: activeMatters.map((m) => [m.matterId, m.version, m.status, m.needsDecision, m.category, m.claims.map((c) => [c.claimId, c.status])]),
       episodes: recentEpisodes.map((e) => [e.episodeId, e.summary]),
+      freshAudio: freshAudioSnippets.map((s) => s.eventId),
       todos: externalTodosForFp,
+      scheduleEvents: scheduleEvents.map((e) => [e.id, e.source || 'apple', e.startAt, e.timingState]),
+      scheduleReminders: scheduleReminders.map((r) => [r.id, r.dueAt, r.timingState]),
+      feishuConversations: feishuConversations.map((c) => [c.chatId, c.lastMessageAt, c.awaitingMyReply]),
+      feedback: recentFeedback.map((f) => [f.todoId || f.title, f.action]),
     })).slice(0, 24)
 
     return {
       day,
+      timeCtx,
+      lifeContext,
+      workMatters,
+      lifeMatters,
       activeMatters,
+      recordingEpisodes,
+      workEpisodes,
+      freshAudioSnippets,
       recentEpisodes,
+      activeSessionsAndTickets,
+      scheduleEvents,
+      scheduleReminders,
+      feishuConversations,
       currentTodos,
+      recentFeedback,
+      knownTodoIds,
+      knownSessionIds,
+      knownTicketIds,
       knownMatterIds,
       knownEventIds,
       fingerprint,
@@ -1601,31 +2077,78 @@ export function createDailyTodoEngine({
   }
 
   function renderSynthesisPrompt(input) {
-    const decisionMatters = input.activeMatters.filter((m) => m.needsDecision)
-    const backgroundMatters = input.activeMatters.filter((m) => !m.needsDecision)
     const formatMatter = (m) => {
-      const tag = m.needsDecision ? '[需主人拍板/分歧]' : (m.hasActiveWork ? '[开发中/已有推进]' : `[${m.status}]`)
+      const tag = m.needsDecision ? '[需拍板/分歧]' : (m.hasActiveWork ? '[已有在途推进]' : `[${m.status}]`)
       const claimText = m.claims.slice(0, 4).map((c) => `${c.kind}/${c.status}:${c.attr}=${c.val}${c.evidenceIds.length ? `(${c.evidenceIds.join(',')})` : ''}`).join('；')
       return `- [${m.matterId}] ${tag} ${m.title}${m.domain ? `（${m.domain}）` : ''}：${m.decisionPrompt || m.summary || '无摘要'}${claimText ? ` | 关键断言：${claimText}` : ''}`
     }
+
+    const triageWork = input.activeSessionsAndTickets.filter((t) => t.bucket === 'in_progress' && (t.needsAttention || ['waiting', 'blocked', 'failed'].includes(t.status)))
+    const smoothWork = input.activeSessionsAndTickets.filter((t) => t.bucket === 'in_progress' && !t.needsAttention && !['waiting', 'blocked', 'failed'].includes(t.status))
+    const recentFinishedSessions = input.activeSessionsAndTickets.filter((t) => t.bucket === 'done').slice(0, 6)
+    const formatSess = (t) => `- [${t.todoId}]${t.sessionId ? ` (session:${t.sessionId})` : ''}${t.ticketId ? ` (ticket:${t.ticketId})` : ''} [${t.workspaceName || '通用'}] ${t.title} | 状态:${t.status}/${t.phaseText || '-'} ${t.lastSnippet ? `| 最新上下文:${t.lastSnippet}` : ''}`
+
     const lines = [
-      `# 今日日期：${input.day}`,
+      `# 当前时间：${input.timeCtx.day} ${input.timeCtx.weekdayLabel} ${input.timeCtx.clock}（${input.timeCtx.dayPartLabel}${input.timeCtx.isWeekend ? ' · 周末' : ' · 工作日'}，时区 ${input.timeCtx.timeZone}）`,
+      ...(input.lifeContext ? ['', '## 主人个人与生活节奏说明（必须结合当下时刻遵守）', input.lifeContext] : []),
       '',
-      '## 需主人亲自拍板 / 存在分歧的事项',
-      ...(decisionMatters.length ? decisionMatters.map(formatMatter) : ['（暂无待拍板分歧）']),
+      '## 1. 需要你立刻介入的项目会话 / 工单（等审批、等回答、卡住或异常）',
+      ...(triageWork.length ? triageWork.map(formatSess) : ['（当前无卡住等待介入的会话）']),
       '',
-      '## 其他活跃背景事项（仅供背景参考：严禁把研发/开发项目标题原封不动抄进每日任务；仅当存在今天需主人亲自执行的明确个人动作/承诺时再提炼）',
-      ...(backgroundMatters.length ? backgroundMatters.map(formatMatter) : ['（无）']),
+      '## 2. 正在后台平稳推进的项目会话 / 工单（无需打扰，仅作背景参考）',
+      ...(smoothWork.length ? smoothWork.map(formatSess) : ['（无）']),
       '',
-      '## 近 48 小时会议与会话纪要',
-      ...(input.recentEpisodes.length
-        ? input.recentEpisodes.map((ep) => `- (${ep.kind}) ${ep.title}：${ep.summary || '无摘要'}`)
-        : ['（暂无近期纪要）']),
+      '## 3. 今日刚结束一轮的项目会话（如有实质产出需要你验收或推进下一步，可提炼建议）',
+      ...(recentFinishedSessions.length ? recentFinishedSessions.map(formatSess) : ['（无）']),
       '',
-      '## 今日已有清单（勿重复已存在的手动/例行/动态计划/助理代办/推进项）',
-      ...(input.currentTodos.length
-        ? input.currentTodos.map((t) => `- [${t.todoId}] (${t.bucket}/${t.origin}/${t.status}${t.userLocked ? '/已锁定' : ''}) ${t.title}${t.matterId ? ` [${t.matterId}]` : ''}${t.summary ? `：${t.summary}` : ''}`)
+      '## 4. 工作领域活跃与待拍板事项（Work Matters）',
+      ...(input.workMatters.length ? input.workMatters.map(formatMatter) : ['（无）']),
+      '',
+      '## 5. 日常生活与个人领域事项（Life Matters · 必须按紧急度和当下时段与工作统筹排序）',
+      ...(input.lifeMatters.length ? input.lifeMatters.map(formatMatter) : ['（暂无归档生活事项）']),
+      '',
+      '## 6. 日历日程与提醒事项（本机 macOS + 飞书日历）',
+      ...(input.scheduleEvents.length
+        ? input.scheduleEvents.map((e) => `- [${e.source === 'feishu' ? '飞书日历' : '本机日历'}/${e.timingState}] ${e.startAt || ''} ${e.title}${e.calendarName ? `（${e.calendarName}）` : ''}${e.location ? ` @${e.location}` : ''}${e.minutesUntil != null ? `（距开始 ${e.minutesUntil} 分钟）` : ''}`)
+        : ['（无今日/明日日历日程或未授权）']),
+      ...(input.scheduleReminders.length
+        ? input.scheduleReminders.map((r) => `- [提醒/${r.timingState}] ${r.title}${r.listName ? `（${r.listName}）` : ''}${r.dueAt ? ` 截止:${r.dueAt}` : ''}${r.highPriority ? ' [高优]' : ''}`)
+        : []),
+      '',
+      '## 6.5 飞书近期重要对话（单聊与活跃未免打扰群聊）',
+      ...(input.feishuConversations?.length
+        ? input.feishuConversations.map((c) => {
+          const tags = [
+            c.chatMode === 'p2p' ? '单聊' : '群聊',
+            c.awaitingMyReply ? '待你回复' : '',
+            c.mentionedMe ? '@你' : '',
+          ].filter(Boolean).join('/')
+          const latest = `${c.lastSenderName || '对方'}：${c.lastMessageText || ''}`
+          return `- [${tags}] ${c.name}（${c.lastMessageAt || ''}）| 最新消息：${latest}`
+        })
+        : ['（暂无近期活跃飞书对话或尚未授权飞书个人身份）']),
+      '',
+      '## 7. 近期会议与生活录音纪要（近 72h）及最新口头片段',
+      ...(input.recordingEpisodes.length
+        ? input.recordingEpisodes.map((ep) => `- (${ep.kind}) ${ep.title}：${ep.summary}`)
+        : ['（暂无近期录音纪要）']),
+      ...(input.freshAudioSnippets.length
+        ? input.freshAudioSnippets.map((s) => `- [最新原声 ${s.eventId}] ${s.sourceTitle}${s.speaker ? `(${s.speaker})` : ''}：${s.text}`)
+        : []),
+      '',
+      '## 8. 近期项目会话纪要（近 48h）',
+      ...(input.workEpisodes.length
+        ? input.workEpisodes.map((ep) => `- (work_session) ${ep.title}：${ep.summary}`)
+        : ['（暂无近期会话纪要）']),
+      '',
+      '## 9. 今日已有清单（手动/例行/计划/助理代办/已完成；引用已有 todoId 排序与补充下一步指引，勿重复新建）',
+      ...(input.currentTodos.filter((t) => !['session', 'ticket'].includes(t.origin)).length
+        ? input.currentTodos.filter((t) => !['session', 'ticket'].includes(t.origin)).map((t) => `- [${t.todoId}] (${t.category}/${t.bucket}/${t.origin}/${t.status}${t.pinned ? '/置顶' : ''}${t.userLocked ? '/已锁定' : ''}) ${t.title}${t.matterId ? ` [${t.matterId}]` : ''}${t.summary ? `：${t.summary}` : ''}`)
         : ['（当前为空）']),
+      ...(input.recentFeedback.length
+        ? ['', '## 10. 主人近期反馈（务必尊重：不急/跳过/已推迟项不要强推到 now）',
+          ...input.recentFeedback.map((f) => `- [${f.action}] ${f.title || f.todoId}${f.note ? `（${f.note}）` : ''}`)]
+        : []),
     ]
     return lines.join('\n')
   }
@@ -1645,12 +2168,12 @@ export function createDailyTodoEngine({
     const hourSlot = hourSlotInZone(startedMs, tz)
     const hour = hourOfDayInZone(startedMs, tz)
 
-    if (!force && (triggerKind === 'hourly' || triggerKind === 'startup_catchup')) {
+    if (!force && (triggerKind === 'hourly' || triggerKind === 'startup_catchup' || triggerKind.startsWith('event_'))) {
       if (cfg.dailyTodo?.enabled === false) {
         return { skipped: true, reason: 'disabled', day, hourSlot }
       }
       if (isInQuietHours(hour, cfg.dailyTodo?.quietHoursStart, cfg.dailyTodo?.quietHoursEnd)) {
-        logger?.debug?.(`dsh-assistant: 今日待办每小时重排处于静默时段（${hour}:00），跳过`)
+        logger?.debug?.(`dsh-assistant: 今日下一步重算处于静默时段（${hour}:00），跳过`)
         return { skipped: true, reason: 'quiet_hours', day, hourSlot }
       }
     }
@@ -1658,7 +2181,33 @@ export function createDailyTodoEngine({
     const work = (async () => {
       syncDeterministic({ day, reason: triggerKind, seedInitialMatters: !cfg.provider || !cfg.model })
 
-      const slice = buildSynthesisInput(day)
+      // 被动刷新本机日历/提醒事项与飞书日历/对话缓存（绝不弹系统或 OAuth 授权框）
+      let latestSchedule = systemSchedule?.peek?.() ?? null
+      let latestFeishu = feishuSource?.peek?.() ?? null
+      await Promise.all([
+        systemSchedule
+          ? systemSchedule.refresh({
+            includeCalendar: cfg.dailyTodo?.includeAppleCalendar !== false,
+            includeReminders: cfg.dailyTodo?.includeAppleReminders !== false,
+            requestPermission: false,
+            force: Boolean(force),
+          }).then((res) => { latestSchedule = res }).catch((err) => {
+            logger?.debug?.(`dsh-assistant: 被动刷新本机日历缓存跳过: ${err?.message ?? err}`)
+          })
+          : Promise.resolve(),
+        feishuSource
+          ? feishuSource.refresh({
+            includeCalendar: cfg.dailyTodo?.includeFeishuCalendar !== false,
+            includeIm: cfg.dailyTodo?.includeFeishuIm !== false,
+            binPath: cfg.dailyTodo?.feishuCliPath || '',
+            force: Boolean(force),
+          }).then((res) => { latestFeishu = res }).catch((err) => {
+            logger?.debug?.(`dsh-assistant: 被动刷新飞书日程与对话缓存跳过: ${err?.message ?? err}`)
+          })
+          : Promise.resolve(),
+      ])
+
+      const slice = buildSynthesisInput(day, { schedule: latestSchedule, feishu: latestFeishu })
       const latestRun = store.latestDailyTodoRun({ day, status: ['completed', 'reused'] })
       if (!force && latestRun && latestRun.inputFingerprint && latestRun.inputFingerprint === slice.fingerprint) {
         const reusedRun = store.insertDailyTodoRun({
@@ -1673,6 +2222,7 @@ export function createDailyTodoEngine({
           startedAt: iso(startedMs),
           finishedAt: iso(),
         })
+        maybeNotifyUrgentNextSteps(snapshotSummary({ day }))
         onChanged({ kind: 'hourly_reused', runId: reusedRun.runId })
         return { ok: true, reused: true, modelCalled: false, run: reusedRun }
       }
@@ -1687,7 +2237,7 @@ export function createDailyTodoEngine({
         startedAt: iso(startedMs),
       })
 
-      // 无后台模型时走纯确定性路径（仍完成模板实例化、滚存、对账与排序）
+      // 无后台模型时走纯确定性路径（仍完成模板实例化、滚存、对账、日历融合与排序）
       if (!telemetry || !cfg.provider || !cfg.model) {
         syncDeterministic({ day, reason: `${triggerKind}_deterministic`, seedInitialMatters: true })
         const finished = store.updateDailyTodoRun(runRecord.runId, {
@@ -1697,6 +2247,7 @@ export function createDailyTodoEngine({
           summary: { deterministic: true, reason: 'model_unconfigured' },
           finishedAt: iso(),
         })
+        maybeNotifyUrgentNextSteps(snapshotSummary({ day }))
         onChanged({ kind: 'hourly_done', runId: finished.runId, modelCalled: false })
         return { ok: true, reused: false, modelCalled: false, deterministic: true, run: finished }
       }
@@ -1714,23 +2265,34 @@ export function createDailyTodoEngine({
         })
 
         const parsed = parseModelJson(call.text) ?? {}
-        const proposedTasks = Array.isArray(parsed.dailyTasks) ? parsed.dailyTasks.slice(0, 16) : []
+        const rawRecs = Array.isArray(parsed.recommendations)
+          ? parsed.recommendations.slice(0, 16)
+          : (Array.isArray(parsed.dailyTasks) ? parsed.dailyTasks.slice(0, 16) : [])
         const dropIds = Array.isArray(parsed.dropTodoIds) ? parsed.dropTodoIds.map(String) : []
+        const situationSummary = clip(
+          sanitizeCitations(String(parsed.situationSummary ?? ''), slice.knownEventIds).text,
+          140,
+        )
         const finishedIso = iso()
 
         let addedCount = 0
         let updatedCount = 0
         let preservedLockedCount = 0
         let preservedFreshCallbackCount = 0
+        const planItems = []
 
         store.withImmediateTx(() => {
           const allToday = store.listDailyTodos({ day, includeDeleted: true, includeCrossDayInProgress: true, limit: 400 })
           const byId = new Map(allToday.map((t) => [t.todoId, t]))
+          const bySessionId = new Map()
+          const byTicketId = new Map()
           const byMatterAuto = new Map()
           const byTitleAll = new Map()
           const activeMatterCovered = new Set()
 
           for (const t of allToday) {
+            if (!t.deleted && t.sessionId && !bySessionId.has(t.sessionId)) bySessionId.set(t.sessionId, t)
+            if (!t.deleted && t.ticketId && !byTicketId.has(t.ticketId)) byTicketId.set(t.ticketId, t)
             if (t.origin === 'auto_hourly' && t.matterId && !byMatterAuto.has(t.matterId)) {
               byMatterAuto.set(t.matterId, t)
             }
@@ -1762,20 +2324,58 @@ export function createDailyTodoEngine({
             return cbMs > (Number.isFinite(synthMs) ? synthMs : 0)
           }
 
-          proposedTasks.forEach((raw, idx) => {
+          rawRecs.forEach((raw, idx) => {
             const title = clip(sanitizeCitations(String(raw?.title ?? ''), slice.knownEventIds).text, MAX_TITLE_LEN)
             if (!title) return
-            const summary = clip(sanitizeCitations(String(raw?.summary ?? ''), slice.knownEventIds).text, MAX_SUMMARY_LEN)
+            const whyNow = clip(sanitizeCitations(String(raw?.whyNow ?? raw?.summary ?? ''), slice.knownEventIds).text, 160)
+            const nextStep = clip(sanitizeCitations(String(raw?.nextStep ?? ''), slice.knownEventIds).text, 180)
+            const summary = clip(sanitizeCitations(String(raw?.summary ?? whyNow ?? nextStep ?? ''), slice.knownEventIds).text, MAX_SUMMARY_LEN)
             const matterId = raw?.matterId && slice.knownMatterIds.has(String(raw.matterId)) ? String(raw.matterId) : null
+            const sessionId = raw?.sessionId && slice.knownSessionIds.has(String(raw.sessionId)) ? String(raw.sessionId) : null
+            const ticketId = raw?.ticketId && slice.knownTicketIds.has(String(raw.ticketId)) ? String(raw.ticketId) : null
             const evidenceIds = (Array.isArray(raw?.evidenceIds) ? raw.evidenceIds : [])
               .map(String)
               .filter((eid) => slice.knownEventIds.has(eid))
               .slice(0, 6)
             const priority = Math.max(0, Math.min(3, Number.isFinite(Number(raw?.priority)) ? Number(raw.priority) : 1))
-            const needsAttention = Boolean(raw?.needsAttention)
+            const urgency = normalizeUrgencyLevel(raw?.urgency, urgencyFromPriority(priority, Boolean(raw?.needsAttention)))
+            const needsAttention = Boolean(raw?.needsAttention) || urgency === 'now'
+            const category = classifyTodoCategory({
+              explicitCategory: raw?.category,
+              title,
+              summary: `${whyNow} ${nextStep}`,
+              sessionId,
+              ticketId,
+            })
+            const sourceChannel = VALID_SOURCE_CHANNELS.has(String(raw?.sourceChannel ?? '').trim())
+              ? String(raw.sourceChannel).trim()
+              : (ticketId ? 'ticket' : sessionId ? 'session' : matterId ? 'matter' : 'matter')
+            const actionKind = VALID_ACTION_KINDS.has(String(raw?.actionKind ?? '').trim())
+              ? String(raw.actionKind).trim()
+              : (sessionId ? 'open_session' : matterId ? 'resolve_matter' : category === 'life' ? 'offline_do' : 'ask_assistant')
+            const timeWindow = clip(raw?.timeWindow ?? '', 24) || null
+            const estimatedMinutes = Number.isFinite(Number(raw?.estimatedMinutes)) && Number(raw.estimatedMinutes) > 0
+              ? Math.min(480, Math.round(Number(raw.estimatedMinutes)))
+              : null
+            const dueAt = raw?.dueAt && Number.isFinite(Date.parse(String(raw.dueAt))) ? String(raw.dueAt) : null
             const sortOrder = (idx + 1) * 10
+            const adviceMeta = {
+              category,
+              urgency,
+              whyNow,
+              nextStep,
+              actionKind,
+              sourceChannel,
+              ...(timeWindow ? { timeWindow } : {}),
+              ...(estimatedMinutes ? { estimatedMinutes } : {}),
+              ...(dueAt ? { dueAt } : {}),
+              ...(sessionId ? { linkedSessionId: sessionId } : {}),
+              recommendedRank: idx,
+            }
 
             let matched = (raw?.todoId && byId.get(String(raw.todoId)))
+              || (ticketId && byTicketId.get(ticketId))
+              || (sessionId && bySessionId.get(sessionId))
               || (matterId && byMatterAuto.get(matterId))
               || byTitleAll.get(normalizeTitleKey(title))
               || null
@@ -1783,23 +2383,65 @@ export function createDailyTodoEngine({
             if (matched) {
               if (isProtectedByUser(matched)) {
                 preservedLockedCount += 1
+                // 不改写锁定/手动/例行/计划行本身，仅记录在 nextStepPlan 排名与建议中
+                if (!matched.deleted && matched.bucket !== 'done' && matched.status !== 'done' && matched.status !== 'snoozed') {
+                  planItems.push({
+                    recId: `rec:${matched.todoId}`,
+                    todoId: matched.todoId,
+                    sessionId: matched.sessionId || sessionId,
+                    ticketId: matched.ticketId || ticketId,
+                    matterId: matched.matterId || matterId,
+                    title: matched.title,
+                    ...adviceMeta,
+                    priority: matched.priority,
+                    needsAttention: matched.needsAttention || urgency === 'now',
+                    evidenceIds: evidenceIds.length ? evidenceIds : (matched.evidenceIds ?? []),
+                  })
+                }
                 return
               }
               if (isProtectedByFreshCallback(matched)) {
                 preservedFreshCallbackCount += 1
+                if (!matched.deleted && matched.bucket !== 'done') {
+                  planItems.push({
+                    recId: `rec:${matched.todoId}`,
+                    todoId: matched.todoId,
+                    sessionId: matched.sessionId || sessionId,
+                    ticketId: matched.ticketId || ticketId,
+                    matterId: matched.matterId || matterId,
+                    title: matched.title,
+                    ...adviceMeta,
+                    priority: Math.max(matched.priority, priority),
+                    needsAttention: matched.needsAttention || urgency === 'now',
+                    evidenceIds: evidenceIds.length ? evidenceIds : (matched.evidenceIds ?? []),
+                  })
+                }
                 return
               }
-              store.updateDailyTodo(matched.todoId, {
+              const updated = store.updateDailyTodo(matched.todoId, {
                 title,
                 summary,
                 priority,
                 needsAttention,
                 matterId: matterId ?? matched.matterId,
                 evidenceIds: evidenceIds.length ? evidenceIds : matched.evidenceIds,
+                metadata: adviceMeta,
                 sortOrder,
                 lastSynthesizedAt: finishedIso,
               }, { bumpRev: false })
               updatedCount += 1
+              planItems.push({
+                recId: `rec:${updated.todoId}`,
+                todoId: updated.todoId,
+                sessionId: updated.sessionId || sessionId,
+                ticketId: updated.ticketId || ticketId,
+                matterId: updated.matterId,
+                title: updated.title,
+                ...adviceMeta,
+                priority,
+                needsAttention,
+                evidenceIds: updated.evidenceIds ?? [],
+              })
               return
             }
 
@@ -1819,8 +2461,10 @@ export function createDailyTodoEngine({
               status: 'open',
               needsAttention,
               matterId,
+              sessionId: sessionId || null,
               sourceRef: matterId ? `matter:${matterId}` : `hourly:${sha256Hex(day, normalizeTitleKey(title)).slice(0, 12)}`,
               evidenceIds,
+              metadata: adviceMeta,
               sortOrder,
               userLocked: false,
               lastSynthesizedAt: finishedIso,
@@ -1829,6 +2473,18 @@ export function createDailyTodoEngine({
             byTitleAll.set(normalizeTitleKey(created.title), created)
             if (matterId) byMatterAuto.set(matterId, created)
             addedCount += 1
+            planItems.push({
+              recId: `rec:${created.todoId}`,
+              todoId: created.todoId,
+              sessionId: created.sessionId || sessionId,
+              ticketId: created.ticketId || ticketId,
+              matterId: created.matterId,
+              title: created.title,
+              ...adviceMeta,
+              priority,
+              needsAttention,
+              evidenceIds: created.evidenceIds ?? [],
+            })
           })
 
           // 清理明确标记过时的未锁定 auto_hourly 项（绝不碰手动/锁定/已回调项）
@@ -1851,10 +2507,18 @@ export function createDailyTodoEngine({
             updatedCount += 1
           }
 
+          store.setMeta?.(NEXT_STEP_PLAN_META_KEY, {
+            day,
+            generatedAt: finishedIso,
+            dayPart: slice.timeCtx.dayPart,
+            situationSummary,
+            items: planItems,
+          })
+
           store.bumpRevision()
         })
 
-        call.markUsefulDelta(addedCount + updatedCount || 1)
+        call.markUsefulDelta(addedCount + updatedCount || (planItems.length ? 1 : 0))
         const finished = store.updateDailyTodoRun(runRecord.runId, {
           status: 'completed',
           modelCalled: true,
@@ -1864,13 +2528,20 @@ export function createDailyTodoEngine({
           updatedCount,
           preservedLockedCount,
           preservedFreshCallbackCount,
-          summary: { proposed: proposedTasks.length, dropped: dropIds.length },
+          summary: {
+            proposed: rawRecs.length,
+            dropped: dropIds.length,
+            situationSummary,
+            workCount: planItems.filter((x) => x.category !== 'life').length,
+            lifeCount: planItems.filter((x) => x.category === 'life').length,
+          },
           finishedAt: iso(),
         })
         logger?.info?.(
-          `dsh-assistant: 今日待办重排完成（day=${day}, added=${addedCount}, updated=${updatedCount}, `
+          `dsh-assistant: 今日下一步重算完成（day=${day}, recs=${planItems.length}, added=${addedCount}, updated=${updatedCount}, `
           + `lockedProtected=${preservedLockedCount}, callbackProtected=${preservedFreshCallbackCount}）`,
         )
+        maybeNotifyUrgentNextSteps(snapshotSummary({ day }))
         onChanged({ kind: 'hourly_done', runId: finished.runId, modelCalled: true })
         return { ok: true, reused: false, modelCalled: true, run: finished }
       } catch (err) {
@@ -1881,7 +2552,7 @@ export function createDailyTodoEngine({
           errorMessage: clip(msg, 300),
           finishedAt: iso(),
         })
-        logger?.warn?.(`dsh-assistant: 今日待办每小时重排失败（已保留现有清单）: ${msg}`)
+        logger?.warn?.(`dsh-assistant: 今日下一步重算失败（已保留现有清单）: ${msg}`)
         onChanged({ kind: 'hourly_failed', runId: failedRun?.runId })
         if (triggerKind === 'manual') throw err
         return { ok: false, error: msg, run: failedRun }
@@ -1928,8 +2599,32 @@ export function createDailyTodoEngine({
       || (bucket === 'done' ? 'done' : bucket === 'in_progress' ? 'in_progress' : 'open')
     const checklist = input.checklist !== undefined ? normalizeChecklist(input.checklist) : []
     const todoProgress = checklist.length ? progressFromChecklist(checklist) : normalizeTodoProgress(input.todoProgress)
+    const explicitCategory = VALID_CATEGORIES.has(String(input.category ?? input.metadata?.category ?? '').trim().toLowerCase())
+      ? String(input.category ?? input.metadata?.category).trim().toLowerCase()
+      : null
+    const domainObj = input.domainId ? store.getDomain?.(input.domainId) : null
+    const matterObj = input.matterId ? store.getMatter?.(input.matterId) : null
+    const resolvedCategory = classifyTodoCategory({
+      explicitCategory,
+      domain: domainObj,
+      matter: matterObj,
+      title,
+      summary: input.summary ?? '',
+      workspacePath: input.workspacePath ?? '',
+      sessionId: input.sessionId ?? '',
+    })
+    const resolvedPriority = Number.isFinite(Number(input.priority)) ? Number(input.priority) : 1
+    const resolvedUrgency = input.urgency
+      ? normalizeUrgencyLevel(input.urgency, urgencyFromPriority(resolvedPriority, Boolean(input.needsAttention)))
+      : urgencyFromPriority(resolvedPriority, Boolean(input.needsAttention))
     const metadata = {
       ...(input.metadata && typeof input.metadata === 'object' ? input.metadata : {}),
+      category: resolvedCategory,
+      urgency: resolvedUrgency,
+      ...(input.whyNow ? { whyNow: clip(input.whyNow, 160) } : {}),
+      ...(input.nextStep ? { nextStep: clip(input.nextStep, 180) } : {}),
+      ...(input.timeWindow ? { timeWindow: clip(input.timeWindow, 24) } : {}),
+      ...(input.dueAt ? { dueAt: String(input.dueAt) } : {}),
       ...(input.workspacePath ? { workspaceName: workspaceNameOf(input.workspacePath) } : {}),
       ...(checklist.length ? { checklist } : {}),
     }
@@ -1940,7 +2635,7 @@ export function createDailyTodoEngine({
       origin,
       title,
       summary: clip(input.summary ?? '', MAX_SUMMARY_LEN),
-      priority: Number.isFinite(Number(input.priority)) ? Number(input.priority) : 1,
+      priority: resolvedPriority,
       status,
       phaseText: input.phaseText ? clip(input.phaseText, 120) : (bucket === 'in_progress' ? '待接收回调' : null),
       progressPercent: input.progressPercent ?? (bucket === 'done' ? 100 : progressPercentFrom(null, todoProgress)),
@@ -2010,6 +2705,18 @@ export function createDailyTodoEngine({
       metaPatch.findingsRead = false
     }
 
+    if (patch.category !== undefined) {
+      const cat = String(patch.category ?? '').trim().toLowerCase()
+      if (VALID_CATEGORIES.has(cat)) metaPatch.category = cat
+    }
+    if (patch.urgency !== undefined) {
+      metaPatch.urgency = normalizeUrgencyLevel(patch.urgency, 'today')
+    }
+    if (patch.whyNow !== undefined) metaPatch.whyNow = clip(patch.whyNow, 160)
+    if (patch.nextStep !== undefined) metaPatch.nextStep = clip(patch.nextStep, 180)
+    if (patch.timeWindow !== undefined) metaPatch.timeWindow = clip(patch.timeWindow, 24) || null
+    if (patch.dueAt !== undefined) metaPatch.dueAt = patch.dueAt ? String(patch.dueAt) : null
+
     if (patch.metadata && typeof patch.metadata === 'object') {
       Object.assign(metaPatch, patch.metadata)
       if (rawChecklist !== undefined) metaPatch.checklist = normalizeChecklist(rawChecklist)
@@ -2056,8 +2763,182 @@ export function createDailyTodoEngine({
     }
 
     const updated = store.updateDailyTodo(todoId, nextPatch, { expectedVersion: patch.expectedVersion ?? null })
+    if (nextPatch.bucket === 'done' && existing.bucket !== 'done') {
+      scheduleEventRefresh('todo_completed')
+    }
     onChanged({ kind: 'todo_updated', todoId: updated.todoId })
     return { todo: updated }
+  }
+
+  function computeDeferTargetIso(mode, curMs = now()) {
+    const cfg = settingsNow()
+    const tz = cfg.timezone || systemTimeZone()
+    const hour = hourOfDayInZone(curMs, tz)
+    if (mode === 'defer_evening' && hour < 18) {
+      // 推迟到今天 18:30 左右
+      const deltaHours = Math.max(1, 18 - hour)
+      return new Date(curMs + deltaHours * 3_600_000).toISOString()
+    }
+    // 推迟到次日 09:00 左右
+    const hoursToNextMorning = hour < 9 ? (9 - hour) : (24 - hour + 9)
+    return new Date(curMs + Math.max(2, hoursToNextMorning) * 3_600_000).toISOString()
+  }
+
+  function submitFeedback(targetId, input = {}) {
+    if (!targetId) throw todoError('INVALID_ID', '建议或待办 ID 无效')
+    const action = String(input?.action ?? '').trim().toLowerCase()
+    const allowed = new Set(['not_urgent', 'defer_evening', 'defer_tomorrow', 'pin_now', 'skip'])
+    if (!allowed.has(action)) {
+      throw todoError('INVALID_ARGUMENT', `不支持的反馈动作：${action}`)
+    }
+    const at = iso()
+    const day = currentDay()
+    const note = clip(input?.note ?? '', 160)
+    const existing = store.getDailyTodo(targetId)
+    let updatedTodo = null
+
+    if (existing && !existing.deleted) {
+      if (action === 'not_urgent') {
+        updatedTodo = store.updateDailyTodo(existing.todoId, {
+          priority: 0,
+          pinned: false,
+          needsAttention: false,
+          userLocked: true,
+          metadata: {
+            urgency: 'later',
+            userFeedback: { action, note, at },
+          },
+        })
+      } else if (action === 'pin_now') {
+        updatedTodo = store.updateDailyTodo(existing.todoId, {
+          priority: 3,
+          pinned: true,
+          needsAttention: true,
+          status: existing.status === 'snoozed' ? 'open' : existing.status,
+          snoozeUntil: null,
+          userLocked: true,
+          metadata: {
+            urgency: 'now',
+            userFeedback: { action, note, at },
+          },
+        })
+      } else if (action === 'defer_evening' || action === 'defer_tomorrow') {
+        const untilIso = computeDeferTargetIso(action)
+        updatedTodo = store.updateDailyTodo(existing.todoId, {
+          bucket: existing.bucket === 'in_progress' ? 'in_progress' : 'daily',
+          status: existing.bucket === 'in_progress' ? existing.status : 'snoozed',
+          snoozeUntil: untilIso,
+          needsAttention: false,
+          pinned: false,
+          userLocked: true,
+          metadata: {
+            urgency: 'later',
+            userFeedback: { action, note, at, snoozeUntil: untilIso },
+          },
+        })
+      } else if (action === 'skip') {
+        if (existing.origin === 'auto_hourly' && !existing.userLocked) {
+          updatedTodo = store.softDeleteDailyTodo(existing.todoId)
+        } else {
+          const untilIso = computeDeferTargetIso('defer_tomorrow')
+          updatedTodo = store.updateDailyTodo(existing.todoId, {
+            status: existing.bucket === 'in_progress' ? existing.status : 'snoozed',
+            snoozeUntil: untilIso,
+            needsAttention: false,
+            pinned: false,
+            metadata: {
+              urgency: 'later',
+              userFeedback: { action, note, at, snoozeUntil: untilIso },
+            },
+          })
+        }
+      }
+    }
+
+    const record = appendFeedbackRecord({
+      targetId: String(targetId),
+      todoId: existing?.todoId ?? null,
+      title: clip(input?.title || existing?.title || String(targetId), 120),
+      action,
+      note,
+      day,
+      at,
+    })
+
+    onChanged({ kind: 'todo_feedback', targetId: String(targetId), action })
+    scheduleEventRefresh(`feedback_${action}`)
+    return { ok: true, action, feedback: record, todo: updatedTodo }
+  }
+
+  async function authorizeSystemSchedule(opts = {}) {
+    const cfg = settingsNow()
+    const includeCalendar = opts.includeCalendar !== undefined ? Boolean(opts.includeCalendar) : (cfg.dailyTodo?.includeAppleCalendar !== false)
+    const includeReminders = opts.includeReminders !== undefined ? Boolean(opts.includeReminders) : (cfg.dailyTodo?.includeAppleReminders !== false)
+    if (!systemSchedule) {
+      return {
+        ok: false,
+        schedule: { supported: false, calendarStatus: 'unsupported', remindersStatus: 'unsupported', events: [], reminders: [] },
+      }
+    }
+    const schedule = await systemSchedule.refresh({
+      includeCalendar,
+      includeReminders,
+      requestPermission: true,
+      force: true,
+    })
+    onChanged({ kind: 'system_schedule_synced', calendarStatus: schedule.calendarStatus, remindersStatus: schedule.remindersStatus })
+    if (schedule.calendarStatus === 'authorized' || schedule.remindersStatus === 'authorized') {
+      scheduleEventRefresh('system_schedule_authorized')
+    }
+    return { ok: true, schedule }
+  }
+
+  async function startFeishuLogin(opts = {}) {
+    const cfg = settingsNow()
+    const includeCalendar = opts.includeCalendar !== undefined ? Boolean(opts.includeCalendar) : (cfg.dailyTodo?.includeFeishuCalendar !== false)
+    const includeIm = opts.includeIm !== undefined ? Boolean(opts.includeIm) : (cfg.dailyTodo?.includeFeishuIm !== false)
+    if (!feishuSource) {
+      return {
+        ok: false,
+        error: '飞书接入未启用',
+        feishu: { available: false, status: 'not_installed', calendarStatus: 'not_installed', imStatus: 'not_installed', events: [], conversations: [] },
+      }
+    }
+    const res = await feishuSource.startLogin({
+      includeCalendar,
+      includeIm,
+      binPath: cfg.dailyTodo?.feishuCliPath || '',
+    })
+    onChanged({ kind: 'feishu_auth_started', ok: Boolean(res?.ok) })
+    return res
+  }
+
+  async function completeFeishuLogin(opts = {}) {
+    const cfg = settingsNow()
+    const includeCalendar = opts.includeCalendar !== undefined ? Boolean(opts.includeCalendar) : (cfg.dailyTodo?.includeFeishuCalendar !== false)
+    const includeIm = opts.includeIm !== undefined ? Boolean(opts.includeIm) : (cfg.dailyTodo?.includeFeishuIm !== false)
+    if (!feishuSource) {
+      return {
+        ok: false,
+        error: '飞书接入未启用',
+        feishu: { available: false, status: 'not_installed', calendarStatus: 'not_installed', imStatus: 'not_installed', events: [], conversations: [] },
+      }
+    }
+    const res = await feishuSource.completeLogin({
+      deviceCode: opts.deviceCode || '',
+      includeCalendar,
+      includeIm,
+      binPath: cfg.dailyTodo?.feishuCliPath || '',
+    })
+    onChanged({ kind: 'feishu_synced', status: res?.feishu?.status ?? 'error' })
+    if (res?.ok) {
+      scheduleEventRefresh('feishu_authorized')
+    }
+    return res
+  }
+
+  function notifySignal(reason = 'external') {
+    scheduleEventRefresh(reason)
   }
 
   function deleteTodo(todoId) {
@@ -3185,13 +4066,518 @@ export function createDailyTodoEngine({
     const wsPath = ticket?.workspaceRoot || item.workspacePath || null
     const wsName = ticket?.workspaceName || item.metadata?.workspaceName || workspaceNameOf(wsPath) || null
     const isTriage = item.bucket === 'in_progress' && ['waiting', 'blocked', 'failed'].includes(item.status)
+    const category = classifyTodoCategory({
+      explicitCategory: item.metadata?.category,
+      domain,
+      matter,
+      title: item.title,
+      summary: item.summary,
+      workspacePath: wsPath,
+      sessionId: item.sessionId,
+      ticketId: item.ticketId,
+    })
+    const urgency = isTriage
+      ? 'now'
+      : normalizeUrgencyLevel(item.metadata?.urgency, urgencyFromPriority(item.priority, item.needsAttention))
+    const sourceChannel = VALID_SOURCE_CHANNELS.has(item.metadata?.sourceChannel)
+      ? item.metadata.sourceChannel
+      : (item.origin === 'ticket' ? 'ticket'
+        : item.origin === 'session' ? 'session'
+        : item.origin === 'plan_generated' ? 'plan'
+        : item.origin === 'assistant_routine' ? 'routine'
+        : item.metadata?.capturedFrom === 'oral_command' ? 'recording'
+        : item.origin === 'manual' || item.origin === 'recurring' ? 'manual'
+        : 'matter')
+    const actionKind = VALID_ACTION_KINDS.has(item.metadata?.actionKind)
+      ? item.metadata.actionKind
+      : ((item.sessionId || item.metadata?.linkedSessionId) ? 'open_session'
+        : item.matterId ? 'resolve_matter'
+        : category === 'life' ? 'offline_do'
+        : 'ask_assistant')
     return {
       ...item,
       matterTitle: matter?.title ?? ticket?.matterTitle ?? null,
       domainName: domain?.name ?? null,
       workspaceName: wsName,
       isTriage,
+      category,
+      urgency,
+      whyNow: item.metadata?.whyNow || '',
+      nextStep: item.metadata?.nextStep || '',
+      actionKind,
+      sourceChannel,
+      timeWindow: item.metadata?.timeWindow || null,
+      estimatedMinutes: item.metadata?.estimatedMinutes ?? null,
+      dueAt: item.metadata?.dueAt || null,
       ticket: ticket ?? null,
+    }
+  }
+
+  function buildNextStepPlan({ day, nowMs, tz, cfg, daily, inProgress, done, mattersById, domainsById }) {
+    const timeContext = describeTimeContext(nowMs, tz)
+    const scheduleContext = systemSchedule?.peek?.() ?? {
+      supported: false,
+      calendarStatus: 'unsupported',
+      remindersStatus: 'unsupported',
+      events: [],
+      reminders: [],
+      lastSyncedAt: null,
+    }
+    const feishuContext = feishuSource?.peek?.() ?? {
+      available: false,
+      binPath: '',
+      status: 'not_installed',
+      calendarStatus: 'not_installed',
+      imStatus: 'not_installed',
+      userName: '',
+      openId: '',
+      brand: 'feishu',
+      missingScopes: [],
+      pendingAuth: null,
+      events: [],
+      conversations: [],
+      lastSyncedAt: null,
+      error: null,
+    }
+    const mergedCalendarEvents = dedupeCalendarEvents(scheduleContext.events ?? [], feishuContext.events ?? [])
+    const recentFeedback = readRecentFeedback(day)
+    const skippedTargets = new Set(
+      recentFeedback
+        .filter((f) => f.day === day && ['skip', 'defer_evening', 'defer_tomorrow'].includes(f.action))
+        .map((f) => String(f.targetId || f.todoId || '')),
+    )
+    const notUrgentTargets = new Set(
+      recentFeedback
+        .filter((f) => f.action === 'not_urgent')
+        .map((f) => String(f.targetId || f.todoId || '')),
+    )
+
+    const persistedRaw = store.getMeta?.(NEXT_STEP_PLAN_META_KEY, null)
+    const persistedPlan = persistedRaw && persistedRaw.day === day ? persistedRaw : null
+    const llmByTodoId = new Map()
+    const llmBySessionId = new Map()
+    const llmByTicketId = new Map()
+    const llmItems = Array.isArray(persistedPlan?.items) ? persistedPlan.items : []
+    llmItems.forEach((it, idx) => {
+      const decorated = { ...it, _llmRank: idx }
+      if (it.todoId) llmByTodoId.set(it.todoId, decorated)
+      if (it.sessionId && !llmBySessionId.has(it.sessionId)) llmBySessionId.set(it.sessionId, decorated)
+      if (it.ticketId && !llmByTicketId.has(it.ticketId)) llmByTicketId.set(it.ticketId, decorated)
+    })
+
+    const recommendations = []
+    const seenTodoIds = new Set()
+    const seenSessionIds = new Set()
+    const seenTitleKeys = new Set()
+
+    const pushRec = (rec) => {
+      if (!rec?.title) return
+      if (rec.todoId && seenTodoIds.has(rec.todoId)) return
+      if (rec.sessionId && !rec.todoId && seenSessionIds.has(rec.sessionId)) return
+      const tk = normalizeTitleKey(rec.title)
+      if (tk && seenTitleKeys.has(tk) && !rec.todoId) return
+      if (rec.todoId) seenTodoIds.add(rec.todoId)
+      if (rec.sessionId) seenSessionIds.add(rec.sessionId)
+      if (tk) seenTitleKeys.add(tk)
+
+      const demoted = notUrgentTargets.has(rec.recId) || (rec.todoId && notUrgentTargets.has(rec.todoId))
+      const finalUrgency = demoted && !rec.isTriage ? 'later' : normalizeUrgencyLevel(rec.urgency, 'today')
+      const baseScore = finalUrgency === 'now' ? 90 : finalUrgency === 'next' ? 68 : finalUrgency === 'today' ? 45 : 20
+      const rankPenalty = Number.isFinite(rec._llmRank) ? Math.min(14, rec._llmRank * 0.8) : 6
+      const urgencyScore = Math.max(
+        1,
+        Math.min(
+          100,
+          Math.round(
+            baseScore
+            + (rec.pinned ? 12 : 0)
+            + (rec.isTriage ? 8 : 0)
+            + (rec.imminentSchedule ? 7 : 0)
+            + (Math.max(0, Math.min(3, Number(rec.priority) || 0)) * 3)
+            - rankPenalty,
+          ),
+        ),
+      )
+      recommendations.push({
+        ...rec,
+        urgency: finalUrgency,
+        urgencyScore,
+      })
+    }
+
+    // 1) 实时需介入的项目会话 / 工单（0-LLM 即时置顶进下一步建议）
+    const triageItems = inProgress.filter((t) => t.isTriage)
+    const backgroundActive = inProgress.filter((t) => !t.isTriage)
+
+    for (const item of triageItems) {
+      const llm = llmByTodoId.get(item.todoId)
+        || (item.ticketId ? llmByTicketId.get(item.ticketId) : null)
+        || (item.sessionId ? llmBySessionId.get(item.sessionId) : null)
+      const waitLabel = item.waitReason === 'approval' ? '等待你审批工具调用'
+        : item.waitReason === 'question' ? '会话正在等你回答问题'
+        : item.status === 'failed' ? '执行遇到异常，需你查看处理'
+        : '会话已暂停，等待你的下一步指令'
+      const itemTs = Date.parse(item.lastCallbackAt || item.updatedAt || '')
+      const staleManualSession = item.origin === 'session'
+        && Number.isFinite(itemTs)
+        && (nowMs - itemTs) > 6 * 3_600_000
+      pushRec({
+        recId: `todo:${item.todoId}`,
+        todoId: item.todoId,
+        sessionId: item.sessionId || item.ticket?.activeSessionId || null,
+        ticketId: item.ticketId || null,
+        matterId: item.matterId || null,
+        domainId: item.domainId || null,
+        domainName: item.domainName || null,
+        workspaceName: item.workspaceName || null,
+        origin: item.origin,
+        bucket: item.bucket,
+        status: item.status,
+        waitReason: item.waitReason || null,
+        phaseText: item.phaseText || null,
+        isTriage: !staleManualSession,
+        category: llm?.category || item.category || 'work',
+        sourceChannel: item.origin === 'ticket' ? 'ticket' : 'session',
+        urgency: staleManualSession ? 'later' : 'now',
+        priority: staleManualSession ? 1 : Math.max(3, item.priority || 3),
+        pinned: Boolean(item.pinned),
+        userLocked: Boolean(item.userLocked),
+        needsAttention: !staleManualSession,
+        title: item.title,
+        whyNow: llm?.whyNow || item.whyNow || `${waitLabel}${item.phaseText ? `（${item.phaseText}）` : ''}`,
+        nextStep: llm?.nextStep || item.nextStep || (item.sessionId ? '点击进入会话给出审批或回复，解除当前阻塞' : '查看详情并决定继续或调整方案'),
+        actionKind: (item.sessionId || item.ticket?.activeSessionId) ? 'open_session' : 'ask_assistant',
+        timeWindow: staleManualSession ? '可稍后' : '立刻',
+        estimatedMinutes: llm?.estimatedMinutes ?? 5,
+        dueAt: null,
+        evidenceIds: item.evidenceIds ?? [],
+        todo: item,
+        ticket: item.ticket ?? null,
+        _llmRank: staleManualSession ? 30 : (llm?._llmRank ?? 0),
+      })
+    }
+
+    // 2) 本机日历 + 飞书日历与提醒事项（临近日程/进行中事件 & 过期/今日提醒即时浮出，自动去重）
+    for (const ev of mergedCalendarEvents) {
+      const isFeishu = ev.source === 'feishu'
+      const recId = isFeishu ? `fcal:${ev.id}` : `cal:${ev.id}`
+      if (skippedTargets.has(recId)) continue
+      const isNow = ev.timingState === 'ongoing' || ev.timingState === 'starting_soon'
+      const isToday = ev.timingState === 'later_today' || ev.timingState === 'all_day_today'
+      if (!isNow && !isToday) continue
+      const cat = classifyTodoCategory({ calendarName: ev.calendarName, title: ev.title, summary: ev.notes })
+      const startClock = ev.startAt && !ev.isAllDay ? (() => {
+        const mins = minuteOfDayInZone(Date.parse(ev.startAt), tz)
+        return `${String(Math.floor(mins / 60) % 24).padStart(2, '0')}:${String(mins % 60).padStart(2, '0')}`
+      })() : '全天'
+      pushRec({
+        recId,
+        todoId: null,
+        calendarEventId: ev.id,
+        sessionId: null,
+        ticketId: null,
+        matterId: null,
+        domainName: ev.calendarName || (isFeishu ? '飞书日历' : '日历'),
+        workspaceName: null,
+        origin: isFeishu ? 'feishu_calendar' : 'calendar',
+        bucket: 'schedule',
+        status: 'open',
+        category: cat,
+        sourceChannel: isFeishu ? 'feishu_calendar' : 'calendar',
+        urgency: isNow ? 'now' : 'today',
+        imminentSchedule: isNow,
+        priority: isNow ? 3 : 2,
+        pinned: false,
+        userLocked: false,
+        needsAttention: isNow,
+        title: ev.title,
+        whyNow: ev.timingState === 'ongoing'
+          ? `${isFeishu ? '飞书日程' : '日程'}正在进行中（${startClock}${ev.location ? ` · ${ev.location}` : ''}）`
+          : ev.timingState === 'starting_soon'
+            ? `${isFeishu ? '飞书日程' : '日程'}距开始还有 ${Math.max(0, ev.minutesUntil ?? 0)} 分钟（${startClock}${ev.location ? ` · ${ev.location}` : ''}）`
+            : `${isFeishu ? '今日飞书日程' : '今日日程安排'} ${startClock}${ev.location ? ` · ${ev.location}` : ''}`,
+        nextStep: ev.notes || (ev.location ? `提前准备并前往/接入：${ev.location}` : '提前做好准备并准时参加'),
+        actionKind: 'offline_do',
+        timeWindow: isNow ? '立刻' : startClock,
+        estimatedMinutes: null,
+        dueAt: ev.startAt,
+        evidenceIds: [],
+        _llmRank: isNow ? 1 : 10,
+      })
+    }
+
+    // 2.5) 飞书近期待回复对话（单聊或群聊 @你 且最后一条非本人发出）
+    for (const conv of feishuContext.conversations ?? []) {
+      if (!conv?.awaitingMyReply || !conv.chatId) continue
+      const recId = `feishu-im:${conv.chatId}`
+      if (skippedTargets.has(recId)) continue
+      const msgMs = conv.lastMessageAt ? Date.parse(conv.lastMessageAt) : NaN
+      const ageMin = Number.isFinite(msgMs) ? Math.max(0, Math.round((nowMs - msgMs) / 60_000)) : 999
+      const isRecent = ageMin <= 180
+      const isP2p = conv.chatMode === 'p2p'
+      const cat = classifyTodoCategory({ title: conv.name, summary: conv.lastMessageText })
+      const senderLabel = conv.lastSenderName || conv.name || '对方'
+      const snippet = clip(conv.lastMessageText || '发来一条新消息', 68)
+      pushRec({
+        recId,
+        todoId: null,
+        feishuChatId: conv.chatId,
+        sessionId: null,
+        ticketId: null,
+        matterId: null,
+        domainName: isP2p ? '飞书单聊' : '飞书群聊',
+        workspaceName: null,
+        origin: 'feishu_im',
+        bucket: 'schedule',
+        status: 'open',
+        category: cat,
+        sourceChannel: 'feishu_im',
+        urgency: (conv.mentionedMe || isRecent) ? 'next' : 'today',
+        imminentSchedule: false,
+        priority: conv.mentionedMe ? 3 : 2,
+        pinned: false,
+        userLocked: false,
+        needsAttention: Boolean(conv.mentionedMe || isRecent),
+        title: isP2p ? `回复飞书单聊：${conv.name}` : `回复飞书提及：${conv.name}`,
+        whyNow: `${isP2p ? '飞书单聊' : '飞书群 @你'}待回复（${senderLabel}：${snippet}）`,
+        nextStep: `在飞书回复「${conv.name}」，或带入小助理整理上下文与回复要点`,
+        actionKind: 'ask_assistant',
+        timeWindow: isRecent ? '近期消息' : '今日内',
+        estimatedMinutes: 5,
+        dueAt: null,
+        evidenceIds: [],
+        _llmRank: conv.mentionedMe ? 4 : 6,
+      })
+    }
+
+    for (const rem of scheduleContext.reminders ?? []) {
+      const recId = `rem:${rem.id}`
+      if (skippedTargets.has(recId)) continue
+      const isNow = rem.timingState === 'overdue' || rem.timingState === 'due_soon'
+      const isNext = rem.timingState === 'due_today' || rem.timingState === 'high_no_due'
+      if (!isNow && !isNext) continue
+      const cat = classifyTodoCategory({ listName: rem.listName, title: rem.title, summary: rem.notes })
+      pushRec({
+        recId,
+        todoId: null,
+        reminderId: rem.id,
+        sessionId: null,
+        ticketId: null,
+        matterId: null,
+        domainName: rem.listName || '提醒事项',
+        workspaceName: null,
+        origin: 'reminder',
+        bucket: 'schedule',
+        status: 'open',
+        category: cat,
+        sourceChannel: 'reminder',
+        urgency: isNow ? 'now' : 'next',
+        imminentSchedule: isNow,
+        priority: isNow ? 3 : 2,
+        pinned: false,
+        userLocked: false,
+        needsAttention: isNow,
+        title: rem.title,
+        whyNow: rem.timingState === 'overdue'
+          ? '本机提醒事项已过期，建议尽快收口'
+          : rem.timingState === 'due_soon'
+            ? `本机提醒将在 ${Math.max(0, rem.minutesUntil ?? 0)} 分钟内到期`
+            : '本机提醒事项今日到期',
+        nextStep: rem.notes || '核对并完成这项提醒事项',
+        actionKind: 'offline_do',
+        timeWindow: isNow ? '立刻' : '今日内',
+        estimatedMinutes: null,
+        dueAt: rem.dueAt,
+        evidenceIds: [],
+        _llmRank: isNow ? 2 : 7,
+      })
+    }
+
+    // 3) 所有未暂缓的每日待办 / 自动提炼下一步 / 长期计划项 / 手动与口头任务
+    for (const item of daily) {
+      if (item.status === 'snoozed') continue
+      const llm = llmByTodoId.get(item.todoId)
+      const isUserDemoted = item.metadata?.userFeedback?.action === 'not_urgent'
+      const urgency = isUserDemoted
+        ? 'later'
+        : (item.pinned ? 'now' : normalizeUrgencyLevel(llm?.urgency ?? item.urgency, urgencyFromPriority(item.priority, item.needsAttention)))
+      const category = item.userLocked && item.metadata?.category
+        ? item.metadata.category
+        : (llm?.category || item.category || 'work')
+      pushRec({
+        recId: `todo:${item.todoId}`,
+        todoId: item.todoId,
+        sessionId: item.sessionId || item.metadata?.linkedSessionId || llm?.sessionId || null,
+        ticketId: item.ticketId || null,
+        matterId: item.matterId || null,
+        domainId: item.domainId || null,
+        domainName: item.domainName || null,
+        workspaceName: item.workspaceName || null,
+        origin: item.origin,
+        bucket: item.bucket,
+        status: item.status,
+        isTriage: false,
+        category,
+        sourceChannel: llm?.sourceChannel || item.sourceChannel || 'manual',
+        urgency,
+        priority: item.priority,
+        pinned: Boolean(item.pinned),
+        userLocked: Boolean(item.userLocked),
+        needsAttention: Boolean(item.needsAttention) || urgency === 'now',
+        title: item.title,
+        whyNow: llm?.whyNow || item.whyNow || item.summary || (item.origin === 'plan_generated' ? '今日个人计划安排' : item.origin === 'recurring' ? '每日固定节奏' : ''),
+        nextStep: llm?.nextStep || item.nextStep || (item.metadata?.checklist?.length ? `按步骤推进（共 ${item.metadata.checklist.length} 步）` : ''),
+        actionKind: llm?.actionKind || item.actionKind || (item.matterId ? 'resolve_matter' : category === 'life' ? 'offline_do' : 'ask_assistant'),
+        timeWindow: llm?.timeWindow || item.timeWindow || (urgency === 'now' ? '立刻' : null),
+        estimatedMinutes: llm?.estimatedMinutes ?? item.estimatedMinutes ?? null,
+        dueAt: llm?.dueAt || item.dueAt || null,
+        evidenceIds: item.evidenceIds ?? [],
+        todo: item,
+        _llmRank: llm?._llmRank ?? (item.metadata?.recommendedRank ?? 20),
+      })
+    }
+
+    // 4) 助理每日巡检产生的未读新发现
+    for (const item of done) {
+      if (item.origin !== 'assistant_routine' || !item.metadata?.hasNewFindings || item.metadata?.findingsRead) continue
+      pushRec({
+        recId: `finding:${item.todoId}`,
+        todoId: item.todoId,
+        sessionId: item.sessionId || null,
+        ticketId: null,
+        matterId: item.matterId || null,
+        domainName: item.domainName || '助理代办',
+        workspaceName: null,
+        origin: item.origin,
+        bucket: 'done',
+        status: item.status,
+        category: item.category || 'life',
+        sourceChannel: 'routine',
+        urgency: 'next',
+        priority: 2,
+        pinned: false,
+        userLocked: false,
+        needsAttention: true,
+        title: `查看新发现：${item.title}`,
+        whyNow: item.summary || '助理每日代办巡检到新变化，尚未查阅',
+        nextStep: '展开巡检报告核对新发现，或直接带入小助理继续跟进',
+        actionKind: 'ask_assistant',
+        timeWindow: '今日内',
+        estimatedMinutes: 5,
+        dueAt: null,
+        evidenceIds: item.evidenceIds ?? [],
+        todo: item,
+        _llmRank: 8,
+      })
+    }
+
+    // 5) 保留 LLM 针对今日刚完成会话提出的验收/推进下一步（未与已有项重复且未被跳过）
+    for (const llm of llmItems) {
+      if (!llm.sessionId || seenSessionIds.has(llm.sessionId)) continue
+      if (llm.todoId && seenTodoIds.has(llm.todoId)) continue
+      if (skippedTargets.has(llm.recId)) continue
+      const doneSess = done.find((d) => d.sessionId === llm.sessionId)
+      if (!doneSess) continue
+      pushRec({
+        recId: llm.recId || `sessnext:${llm.sessionId}`,
+        todoId: null,
+        sessionId: llm.sessionId,
+        ticketId: null,
+        matterId: llm.matterId || doneSess.matterId || null,
+        domainName: doneSess.domainName || null,
+        workspaceName: doneSess.workspaceName || null,
+        origin: 'session',
+        bucket: 'daily',
+        status: 'open',
+        category: llm.category || doneSess.category || 'work',
+        sourceChannel: 'session',
+        urgency: normalizeUrgencyLevel(llm.urgency, 'next'),
+        priority: llm.priority ?? 2,
+        pinned: false,
+        userLocked: false,
+        needsAttention: llm.urgency === 'now',
+        title: llm.title,
+        whyNow: llm.whyNow || '项目会话刚完成一轮输出，建议尽快复核并决定下一步',
+        nextStep: llm.nextStep || '进入对应会话验收改动并给出后续指令',
+        actionKind: 'open_session',
+        timeWindow: llm.timeWindow || '今日内',
+        estimatedMinutes: llm.estimatedMinutes ?? 10,
+        dueAt: llm.dueAt || null,
+        evidenceIds: llm.evidenceIds ?? [],
+        _llmRank: llm._llmRank,
+      })
+    }
+
+    recommendations.sort((a, b) => (
+      Number(b.pinned) - Number(a.pinned)
+      || (URGENCY_RANK[a.urgency] ?? 2) - (URGENCY_RANK[b.urgency] ?? 2)
+      || b.urgencyScore - a.urgencyScore
+      || (a._llmRank ?? 99) - (b._llmRank ?? 99)
+      || (b.priority ?? 0) - (a.priority ?? 0)
+    ))
+
+    const nowCount = recommendations.filter((r) => r.urgency === 'now').length
+    const workCount = recommendations.filter((r) => r.category !== 'life').length
+    const lifeCount = recommendations.filter((r) => r.category === 'life').length
+
+    const fallbackSummary = (() => {
+      const parts = []
+      if (nowCount > 0) parts.push(`${nowCount} 项需立刻处理`)
+      if (workCount > 0) parts.push(`工作 ${workCount} 项`)
+      if (lifeCount > 0) parts.push(`生活 ${lifeCount} 项`)
+      if (backgroundActive.length > 0) parts.push(`${backgroundActive.length} 项后台平稳推进中`)
+      return parts.length
+        ? `${timeContext.weekdayLabel}${timeContext.dayPartLabel}：${parts.join(' · ')}`
+        : `${timeContext.weekdayLabel}${timeContext.dayPartLabel}：当前暂无紧急阻塞，可自由安排重点工作或生活节奏`
+    })()
+
+    const situationSummary = (persistedPlan?.situationSummary && persistedPlan.dayPart === timeContext.dayPart)
+      ? persistedPlan.situationSummary
+      : fallbackSummary
+
+    return {
+      day,
+      generatedAt: persistedPlan?.generatedAt ?? iso(nowMs),
+      modelGenerated: Boolean(persistedPlan),
+      timeContext,
+      situationSummary,
+      recommendations: recommendations.map(({ _llmRank, ...rest }) => rest),
+      backgroundActive,
+      scheduleContext,
+      feishuContext,
+      mergedCalendarEvents,
+      lifeContextConfigured: Boolean(clip(cfg.dailyTodo?.lifeContext || '', 10)),
+      feedbackCount: recentFeedback.length,
+    }
+  }
+
+  function maybeNotifyUrgentNextSteps(snap) {
+    const recs = snap?.nextStepPlan?.recommendations ?? []
+    for (const rec of recs.slice(0, 3)) {
+      if (rec.urgency !== 'now') continue
+      // 工单已有 orchestrator 专属提醒，避免重复弹窗
+      if (rec.origin === 'ticket') continue
+      // 本机或飞书日历日程仅在距开始 ≤ 20 分钟或正在进行时轻提醒
+      if ((rec.sourceChannel === 'calendar' || rec.sourceChannel === 'feishu_calendar') && rec.imminentSchedule) {
+        const allEvents = snap?.nextStepPlan?.mergedCalendarEvents ?? snap?.nextStepPlan?.scheduleContext?.events ?? []
+        const ev = allEvents.find((e) => e.id === rec.calendarEventId)
+        if (ev && ev.timingState === 'starting_soon' && Number(ev.minutesUntil) > 20) continue
+      }
+      // 仅对高紧迫（日程即将开始 / 过期提醒 / 阻塞会话 / 模型新提炼的紧急下一步）触发宠物提醒
+      const isTriggerable = Boolean(
+        rec.isTriage
+        || rec.imminentSchedule
+        || (rec.origin === 'auto_hourly' && rec.urgency === 'now'),
+      )
+      if (!isTriggerable) continue
+      const label = rec.category === 'life' ? '生活急事' : '下一步建议'
+      maybePushUrgentPetNotice({
+        alertKey: `${rec.day || snap.day}:${rec.recId}`,
+        title: `${label} · ${rec.title}`,
+        body: rec.whyNow || rec.nextStep || rec.title,
+        sessionId: rec.sessionId || null,
+      })
+      break
     }
   }
 
@@ -3324,6 +4710,8 @@ export function createDailyTodoEngine({
     const assistantTemplates = templates.filter((t) => t.owner === 'assistant')
     const doneNewFindings = done.filter((t) => Boolean(t.metadata?.hasNewFindings)).length
     const doneUnreadFindings = done.filter((t) => Boolean(t.metadata?.hasNewFindings) && !t.metadata?.findingsRead).length
+    const nextStepPlan = buildNextStepPlan({ day, nowMs, tz, cfg, daily, inProgress, done, mattersById, domainsById })
+    const recs = nextStepPlan.recommendations
 
     return {
       day,
@@ -3331,6 +4719,7 @@ export function createDailyTodoEngine({
       daily,
       inProgress,
       done,
+      nextStepPlan,
       templates,
       recentRoutineRuns,
       counts: {
@@ -3339,6 +4728,15 @@ export function createDailyTodoEngine({
         dailyAttention: daily.filter((t) => t.status !== 'snoozed' && t.needsAttention).length,
         dailySnoozed: daily.filter((t) => t.status === 'snoozed').length,
         dailyPlan: daily.filter((t) => t.origin === 'plan_generated').length,
+        nextTotal: recs.length,
+        nextNow: recs.filter((r) => r.urgency === 'now').length,
+        nextWork: recs.filter((r) => r.category !== 'life').length,
+        nextLife: recs.filter((r) => r.category === 'life').length,
+        backgroundActive: nextStepPlan.backgroundActive.length,
+        calendarEvents: nextStepPlan.mergedCalendarEvents?.length ?? (nextStepPlan.scheduleContext.events?.length ?? 0),
+        remindersOpen: nextStepPlan.scheduleContext.reminders?.length ?? 0,
+        feishuEvents: nextStepPlan.feishuContext?.events?.length ?? 0,
+        feishuChatsAwaitingReply: (nextStepPlan.feishuContext?.conversations ?? []).filter((c) => c.awaitingMyReply).length,
         inProgress: inProgress.length,
         inProgressTriage,
         inProgressWaiting,
@@ -3369,6 +4767,14 @@ export function createDailyTodoEngine({
         quietHoursEnd: cfg.dailyTodo.quietHoursEnd ?? null,
         carryOverManual: cfg.dailyTodo.carryOverManual !== false,
         trackActiveSessions: cfg.dailyTodo.trackActiveSessions !== false,
+        includeAppleCalendar: cfg.dailyTodo.includeAppleCalendar !== false,
+        includeAppleReminders: cfg.dailyTodo.includeAppleReminders !== false,
+        includeFeishuCalendar: cfg.dailyTodo.includeFeishuCalendar !== false,
+        includeFeishuIm: cfg.dailyTodo.includeFeishuIm !== false,
+        feishuCliPath: cfg.dailyTodo.feishuCliPath ?? '',
+        alertUrgentViaPet: cfg.dailyTodo.alertUrgentViaPet !== false,
+        autoRefreshOnEvents: cfg.dailyTodo.autoRefreshOnEvents !== false,
+        lifeContext: cfg.dailyTodo.lifeContext ?? '',
         inQuietHours: isInQuietHours(hour, cfg.dailyTodo.quietHoursStart, cfg.dailyTodo.quietHoursEnd),
         running: Boolean(runningPromise),
         lastRunAt: latestRun?.finishedAt ?? latestRun?.startedAt ?? null,
@@ -3397,6 +4803,7 @@ export function createDailyTodoEngine({
     return {
       day: snap.day,
       items,
+      nextStepPlan: snap.nextStepPlan,
       counts: snap.counts,
       workspaceCounts: snap.workspaceCounts,
       templates: snap.templates,
@@ -3417,6 +4824,31 @@ export function createDailyTodoEngine({
     const hour = hourOfDayInZone(nowMs, tz)
     if (isInQuietHours(hour, cfg.dailyTodo.quietHoursStart, cfg.dailyTodo.quietHoursEnd)) {
       return { skipped: true, reason: 'quiet_hours' }
+    }
+
+    // 定时巡检顺带被动刷新本机日历与飞书缓存（5分钟TTL命中零开销），并检查临近日程/过期提醒轻提醒
+    if (systemSchedule || feishuSource) {
+      await Promise.all([
+        systemSchedule
+          ? systemSchedule.refresh({
+            includeCalendar: cfg.dailyTodo.includeAppleCalendar !== false,
+            includeReminders: cfg.dailyTodo.includeAppleReminders !== false,
+            requestPermission: false,
+          }).catch((err) => {
+            logger?.debug?.(`dsh-assistant: 巡检刷新本机日历跳过: ${err?.message ?? err}`)
+          })
+          : Promise.resolve(),
+        feishuSource
+          ? feishuSource.refresh({
+            includeCalendar: cfg.dailyTodo.includeFeishuCalendar !== false,
+            includeIm: cfg.dailyTodo.includeFeishuIm !== false,
+            binPath: cfg.dailyTodo.feishuCliPath || '',
+          }).catch((err) => {
+            logger?.debug?.(`dsh-assistant: 巡检刷新飞书日程与对话跳过: ${err?.message ?? err}`)
+          })
+          : Promise.resolve(),
+      ])
+      maybeNotifyUrgentNextSteps(snapshotSummary({ day }))
     }
 
     const intervalMin = Math.max(5, Math.min(360, Number(cfg.dailyTodo.intervalMinutes) || 60))
@@ -3457,6 +4889,34 @@ export function createDailyTodoEngine({
       syncDeterministic({ day: currentDay(), reason: 'startup' })
     } catch (err) {
       logger?.warn?.(`dsh-assistant: 今日待办启动确定性同步异常: ${err?.message ?? err}`)
+    }
+
+    // 启动静默探一次本机日历/提醒权限与今日缓存（绝不弹系统权限框）
+    if (systemSchedule) {
+      const cfg0 = settingsNow()
+      void systemSchedule.refresh({
+        includeCalendar: cfg0.dailyTodo?.includeAppleCalendar !== false,
+        includeReminders: cfg0.dailyTodo?.includeAppleReminders !== false,
+        requestPermission: false,
+      }).then(() => {
+        if (!stopped) onChanged({ kind: 'system_schedule_ready' })
+      }).catch((err) => {
+        logger?.debug?.(`dsh-assistant: 启动探查本机日历跳过: ${err?.message ?? err}`)
+      })
+    }
+
+    // 启动静默探一次飞书 lark-cli 授权状态与日程/对话缓存（绝不自动弹出登录）
+    if (feishuSource) {
+      const cfg0 = settingsNow()
+      void feishuSource.refresh({
+        includeCalendar: cfg0.dailyTodo?.includeFeishuCalendar !== false,
+        includeIm: cfg0.dailyTodo?.includeFeishuIm !== false,
+        binPath: cfg0.dailyTodo?.feishuCliPath || '',
+      }).then(() => {
+        if (!stopped) onChanged({ kind: 'feishu_ready' })
+      }).catch((err) => {
+        logger?.debug?.(`dsh-assistant: 启动探查飞书日历与对话跳过: ${err?.message ?? err}`)
+      })
     }
 
     // 通道 2：订阅全局 session/event
@@ -3513,6 +4973,7 @@ export function createDailyTodoEngine({
     started = false
     if (startupTimer) { clearTimeout(startupTimer); startupTimer = null }
     if (tickTimer) { clearInterval(tickTimer); tickTimer = null }
+    if (eventRefreshTimer) { clearTimeout(eventRefreshTimer); eventRefreshTimer = null }
     try { eventDispose?.() } catch (err) { logger?.debug?.(`dsh-assistant: 释放今日待办会话事件订阅失败: ${err?.message ?? err}`) }
     eventDispose = null
     for (const entry of sessionLive.values()) {
@@ -3558,6 +5019,11 @@ export function createDailyTodoEngine({
     createTodo,
     updateTodo,
     deleteTodo,
+    submitFeedback,
+    authorizeSystemSchedule,
+    startFeishuLogin,
+    completeFeishuLogin,
+    notifySignal,
     promoteToTicket,
     listTemplates,
     createTemplate,

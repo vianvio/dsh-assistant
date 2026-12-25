@@ -38,9 +38,40 @@ test('协议：通知必须带非空 id（否则永远清不掉）', () => {
 
 test('协议：可合并的消息只列了"覆盖即可"的那几种', () => {
   // 顺序敏感的消息（通知/清通知/总结）必须保序补发，不能进合并表
-  assert.deepEqual([...COALESCED_KINDS].sort(), ['config', 'hello', 'overlay', 'state'])
+  assert.deepEqual([...COALESCED_KINDS].sort(), ['config', 'hello', 'overlay', 'sessions', 'skin', 'skins', 'state'])
   assert.ok(!COALESCED_KINDS.includes(PetMessageKind.NOTICE))
   assert.ok(!COALESCED_KINDS.includes(PetMessageKind.NOTICE_CLEAR))
+})
+
+test('协议：skin 与 skins 消息校验规则严格生效', () => {
+  const skinMsg = createMessage(PetMessageKind.SKIN, {
+    id: 'pixel-cat',
+    manifestPath: '/tmp/pixel-cat/pet-skin.json',
+    fallbackManifestPath: '/tmp/builtin/pet-manifest.json',
+  })
+  assert.equal(decodeMessage(encodeMessage(skinMsg))?.id, 'pixel-cat')
+  assert.throws(() => createMessage(PetMessageKind.SKIN, { id: '' }))
+  assert.throws(() => createMessage(PetMessageKind.SKIN, { id: 'ok', manifestPath: 123 }))
+  assert.equal(decodeMessage(JSON.stringify({ v: 1, kind: 'skin' })), undefined)
+
+  const skinsMsg = createMessage(PetMessageKind.SKINS, {
+    active: 'builtin',
+    skins: [{ id: 'builtin', name: '内置默认', builtin: true }],
+  })
+  assert.equal(decodeMessage(encodeMessage(skinsMsg))?.skins?.length, 1)
+  assert.throws(() => createMessage(PetMessageKind.SKINS, { skins: 'not-array' }))
+  assert.equal(decodeMessage(JSON.stringify({ v: 1, kind: 'skins', skins: {} })), undefined)
+})
+
+test('协议：sessions 消息校验 sessions 字段必须为数组', () => {
+  const valid = createMessage(PetMessageKind.SESSIONS, {
+    activeSessionId: 's1',
+    recentSessionId: 's2',
+    sessions: [{ sessionId: 's1', title: '小助理', status: 'idle', busy: false, blank: false, active: true, recent: false }],
+  })
+  assert.equal(decodeMessage(encodeMessage(valid))?.sessions?.length, 1)
+  assert.throws(() => createMessage(PetMessageKind.SESSIONS, { sessions: 'not-array' }))
+  assert.equal(decodeMessage(JSON.stringify({ v: 1, kind: 'sessions', sessions: 'bad' })), undefined)
 })
 
 test('协议：带 state 的消息都要校验（NOTICE / PULSE.resumeState 也不例外）', () => {

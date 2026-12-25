@@ -1611,6 +1611,11 @@ rl.on('line', (line) => {
 
   store.updateSettings({
     audioSources: {
+      speech: {
+        routes: {
+          stream_asr: ['direct_h20', 'dstn_mcp', 'local_edge'],
+        },
+      },
       remoteAsr: {
         enabled: true,
         mode: 'auto',
