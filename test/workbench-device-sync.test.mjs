@@ -136,6 +136,16 @@ test('D2: Mac ↔ Windows 加密密区双向同步（记忆 + 当日总结待办
         content: '通过加密 Google Drive 密区同步记忆与当日总结待办，由张总确认节奏。',
       }],
     })
+    macStore.createEpisode({
+      sourceId: 'session:mac-sync-seed',
+      sourceVersion: 1,
+      fromSeq: 1,
+      toSeq: 1,
+      episodeKind: 'work_session',
+      title: '跨端同步方案设计纪要',
+      summary: '确定采用 Google Drive 加密密区同步记忆与当日总结待办。',
+      contentHash: 'hash-ep-1',
+    })
     macStore.applyPlan({
       actorAuthority: 'user_direct',
       plan: {
@@ -243,6 +253,7 @@ test('D2: Mac ↔ Windows 加密密区双向同步（记忆 + 当日总结待办
     assert.equal(winStore.listMatters({ activeOnly: false }).length, 1)
     assert.equal(winStore.listMatters({ activeOnly: false })[0].title, 'Windows 多端实时同步落地')
     assert.equal(winStore.listPeople().length, 1)
+    assert.equal(winStore.listEpisodes({ limit: 50 }).length, 1, '对端缺少原始 sources 记录时 episodes 仍应正常合入')
     assert.equal(winStore.listVoiceprintProfiles().length, 1)
     assert.equal(winStore.listVoiceprintProfiles()[0].sampleAudioPath, null, 'Mac 本地音频路径绝不可泄漏到 Windows')
 

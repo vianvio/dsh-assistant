@@ -8155,9 +8155,10 @@ export function createMemoryStore({ filePath = ':memory:', logger = console, now
     let memoryApplied = 0
     let todosApplied = 0
 
-    withImmediateTx(() => {
-      db.exec('PRAGMA foreign_keys = OFF')
-      try {
+    // SQLite 规定 PRAGMA foreign_keys 仅在事务外生效（BEGIN IMMEDIATE 内部执行会静默忽略）
+    db.exec('PRAGMA foreign_keys = OFF')
+    try {
+      withImmediateTx(() => {
         const mem = bundle.memory && typeof bundle.memory === 'object' ? bundle.memory : null
         if (mem) {
           // 1) mem_domains (PK: domain_id, UNIQUE: name)
@@ -8531,10 +8532,10 @@ export function createMemoryStore({ filePath = ':memory:', logger = console, now
         if (memoryApplied + todosApplied > 0) {
           bumpRevision()
         }
-      } finally {
-        db.exec('PRAGMA foreign_keys = ON')
-      }
-    })
+      })
+    } finally {
+      db.exec('PRAGMA foreign_keys = ON')
+    }
 
     return {
       changed: memoryApplied + todosApplied,
