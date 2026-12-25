@@ -15,7 +15,7 @@
 
 import { execFile } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { existsSync } from 'node:fs'
+import { existsSync, readdirSync } from 'node:fs'
 import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { hostname, tmpdir } from 'node:os'
 import { basename, extname, join } from 'node:path'
@@ -274,6 +274,24 @@ export function createCloudSyncBus({
       for (const cand of winCandidates) {
         if (existsSync(cand)) return cand
       }
+      // 兼容 winget 安装后将 rclone.exe 放在 WinGet\Packages\Rclone.Rclone_*\rclone-*\rclone.exe 且当前 GUI 进程尚未刷新 PATH
+      const wingetPkgsDir = env?.LOCALAPPDATA ? join(env.LOCALAPPDATA, 'Microsoft', 'WinGet', 'Packages') : ''
+      if (wingetPkgsDir && existsSync(wingetPkgsDir)) {
+        try {
+          for (const pkgDir of readdirSync(wingetPkgsDir)) {
+            if (!pkgDir.toLowerCase().startsWith('rclone.rclone')) continue
+            const base = join(wingetPkgsDir, pkgDir)
+            const direct = join(base, 'rclone.exe')
+            if (existsSync(direct)) return direct
+            for (const sub of readdirSync(base)) {
+              const nested = join(base, sub, 'rclone.exe')
+              if (existsSync(nested)) return nested
+            }
+          }
+        } catch (err) {
+          logger?.debug?.(`dsh-assistant: 扫描 WinGet rclone 目录跳过: ${err?.message ?? err}`)
+        }
+      }
       return rcloneBin && rcloneBin !== DEFAULT_RCLONE_BIN ? rcloneBin : 'rclone'
     }
     const posixCandidates = [rcloneBin, '/usr/local/bin/rclone', '/opt/homebrew/bin/rclone', '/usr/bin/rclone'].filter(Boolean)
@@ -339,8 +357,26 @@ export function createCloudSyncBus({
     const isNetworkOp = ['copy', 'copyto', 'sync', 'lsd', 'lsf', 'lsjson', 'about', 'mkdir'].includes(args[0])
     const finalArgs = isSocksProxy && isNetworkOp && !args.includes('--disable-http2')
       ? [...args, '--disable-http2']
-      : args
-    return runCmd(resolveRcloneBinary(), finalArgs, { windowsHide: true, ...cmdOpts, env: resolved.env })
+      : [...args]
+    if (isNetworkOp && !finalArgs.includes('--retries-sleep')) {
+      finalArgs.push('--retries-sleep', '2s')
+    }
+    const maxAttempts = isNetworkOp && !execFileImpl ? 3 : 1
+    let lastErr
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      try {
+        return await runCmd(resolveRcloneBinary(), finalArgs, { windowsHide: true, ...cmdOpts, env: resolved.env })
+      } catch (err) {
+        lastErr = err
+        const errText = `${err?.stderr ?? ''} ${err?.message ?? ''}`
+        const isTransientQuota = /Quota exceeded|rateLimitExceeded|userRateLimitExceeded|Error 429|Error 403/iu.test(errText)
+        if (!isTransientQuota || attempt >= maxAttempts) throw err
+        const waitMs = attempt * 2_500
+        logger?.debug?.(`dsh-assistant: Google Drive 瞬时配额抖动，${waitMs}ms 后自动重试 (${attempt}/${maxAttempts})`)
+        await new Promise((resolve) => setTimeout(resolve, waitMs))
+      }
+    }
+    throw lastErr
   }
 
   function ensureDeviceIdentity() {
@@ -904,22 +940,15 @@ export function createCloudSyncBus({
             && (forcePush || hasNonEmptyTodos(postBundle.todos))
 
           const deviceRemoteSubDir = `${VAULT_DEVICE_SYNC_REMOTE_DIR}/${identity.deviceId}`
-          if (!dryRun && shouldPushMem) {
-            const memGzPath = join(stageDir, 'memory.json.gz')
-            await writeFile(memGzPath, gzipSync(Buffer.from(JSON.stringify({ schemaVersion: 1, memory: postBundle.memory }), 'utf8')))
-            await pushFileToVault(memGzPath, deviceRemoteSubDir, 'memory.json.gz')
-            syncState.lastPushedMemorySha = postMemorySha
-            pushedMemory = true
-          }
-          if (!dryRun && shouldPushTodos) {
-            const todosGzPath = join(stageDir, 'todos.json.gz')
-            await writeFile(todosGzPath, gzipSync(Buffer.from(JSON.stringify({ schemaVersion: 1, todos: postBundle.todos }), 'utf8')))
-            await pushFileToVault(todosGzPath, deviceRemoteSubDir, 'todos.json.gz')
-            syncState.lastPushedTodosSha = postTodosSha
-            pushedTodos = true
-          }
-          if (!dryRun && (pushedMemory || pushedTodos)) {
-            const manifestPath = join(stageDir, 'manifest.json')
+          const outDir = join(stageDir, 'out')
+          if (!dryRun && (shouldPushMem || shouldPushTodos)) {
+            await mkdir(outDir, { recursive: true })
+            if (shouldPushMem) {
+              await writeFile(join(outDir, 'memory.json.gz'), gzipSync(Buffer.from(JSON.stringify({ schemaVersion: 1, memory: postBundle.memory }), 'utf8')))
+            }
+            if (shouldPushTodos) {
+              await writeFile(join(outDir, 'todos.json.gz'), gzipSync(Buffer.from(JSON.stringify({ schemaVersion: 1, todos: postBundle.todos }), 'utf8')))
+            }
             const manifest = {
               schemaVersion: 1,
               deviceId: identity.deviceId,
@@ -936,8 +965,26 @@ export function createCloudSyncBus({
               },
               updatedAt: iso(),
             }
-            await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8')
-            await pushFileToVault(manifestPath, deviceRemoteSubDir, 'manifest.json')
+            await writeFile(join(outDir, 'manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`, 'utf8')
+
+            if (mockRoot) {
+              const destDir = join(mockRoot, 'vault-crypt', VAULT_DEVICE_SYNC_REMOTE_DIR, identity.deviceId)
+              await mkdir(destDir, { recursive: true })
+              if (shouldPushMem) await copyFile(join(outDir, 'memory.json.gz'), join(destDir, 'memory.json.gz'))
+              if (shouldPushTodos) await copyFile(join(outDir, 'todos.json.gz'), join(destDir, 'todos.json.gz'))
+              await copyFile(join(outDir, 'manifest.json'), join(destDir, 'manifest.json'))
+            } else {
+              const targetDir = `${activeVaultRemote}:${deviceRemoteSubDir}`
+              await runRclone(['copy', outDir, targetDir, '--transfers', '2', '--retries', '3', '--low-level-retries', '5'], { timeout: 90_000 })
+            }
+            if (shouldPushMem) {
+              syncState.lastPushedMemorySha = postMemorySha
+              pushedMemory = true
+            }
+            if (shouldPushTodos) {
+              syncState.lastPushedTodosSha = postTodosSha
+              pushedTodos = true
+            }
             syncState.lastPushAt = iso()
           }
         }
