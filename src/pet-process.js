@@ -35,17 +35,31 @@ import { noticeMessage } from './pet-reducer.js'
 const here = dirname(fileURLToPath(import.meta.url))
 const packageRoot = resolve(here, '..')
 
-/** 随包分发的 helper（macOS）。可用 DSH_ASSISTANT_HELPER 覆盖，便于调试别的构建。 */
-export const defaultHelperPath = resolve(
-  packageRoot,
-  'runtime',
-  'bin',
-  'darwin',
-  'dsh-assistant-helper.app',
-  'Contents',
-  'MacOS',
-  'dsh-assistant-helper',
-)
+/** 按平台解析随包分发的原生 helper 路径（macOS / Windows）。可用 DSH_ASSISTANT_HELPER 覆盖。 */
+export function defaultHelperPathForPlatform(platform = process.platform) {
+  if (platform === 'win32') {
+    return resolve(
+      packageRoot,
+      'runtime',
+      'bin',
+      'win32',
+      'dsh-assistant-helper.exe',
+    )
+  }
+  return resolve(
+    packageRoot,
+    'runtime',
+    'bin',
+    'darwin',
+    'dsh-assistant-helper.app',
+    'Contents',
+    'MacOS',
+    'dsh-assistant-helper',
+  )
+}
+
+/** 随包分发的 helper（按当前平台自动选择 macOS .app 或 Windows .exe）。 */
+export const defaultHelperPath = defaultHelperPathForPlatform(process.platform)
 
 /** 素材包目录（helper 用它找 pet-manifest.json）。 */
 export function defaultAssetRoot() {
@@ -141,6 +155,7 @@ export class PetProcess {
         },
         stdio: ['pipe', 'pipe', 'pipe'],
         detached: false,
+        windowsHide: true,
       })
     } catch (error) {
       this.#onFailure(`spawn 异常: ${error instanceof Error ? error.message : String(error)}`)
@@ -425,6 +440,7 @@ export function probeHelper(helperPath, { assetRoot, timeoutMs = 8000 } = {}) {
     const child = spawn(helperPath, ['--headless'], {
       env: { ...process.env, DSH_ASSISTANT_ASSET_ROOT: assetRoot ?? defaultAssetRoot() },
       stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
     })
     const seen = []
     let settled = false
@@ -519,6 +535,7 @@ export function probeProtocol(helperPath, { assetRoot, timeoutMs = 8000 } = {}) 
     const child = spawn(helperPath, ['--headless'], {
       env: { ...process.env, DSH_ASSISTANT_ASSET_ROOT: assetRoot ?? defaultAssetRoot() },
       stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
     })
     const seen = []
     const errors = []

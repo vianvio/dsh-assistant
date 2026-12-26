@@ -396,6 +396,16 @@ export function mountWorkbench(element, options = {}) {
     infraLoading: false,
     busy: {},
     toastText: '',
+    modelCatalog: {
+      status: 'idle',
+      groups: [],
+      failures: [],
+      providers: [],
+      defaultModel: null,
+      error: '',
+      showManual: false,
+      mountError: '',
+    },
   }
 
   let eventAbort = null
@@ -413,6 +423,9 @@ export function mountWorkbench(element, options = {}) {
   const pendingInteractions = []
   const trackedImpressions = new Set()
   let mountedPickers = []
+  let activeModelPickerHandle = null
+  let renderNativeModelSlotFn = null
+  let modelCatalogInFlight = null
   let pendingModalMounts = []
   let pendingSelectionRef = null
   let memoryGraphInstance = null
@@ -609,6 +622,8 @@ export function mountWorkbench(element, options = {}) {
       try { handle?.dispose?.() } catch (err) { void err }
     }
     mountedPickers = []
+    activeModelPickerHandle = null
+    renderNativeModelSlotFn = null
   }
 
   function hasOpenNativeMenu() {
@@ -9917,7 +9932,7 @@ export function mountWorkbench(element, options = {}) {
       dailyTodoAutoEvents: dt.autoRefreshOnEvents !== false,
       provider: textOf(cur.provider),
       model: textOf(cur.model),
-      reasoningEffort: textOf(cur.reasoningEffort) || 'max',
+      reasoningEffort: cur.reasoningEffort === undefined || cur.reasoningEffort === null ? 'max' : textOf(cur.reasoningEffort),
       assistantWorkspacePath: textOf(cur.assistantWorkspacePath),
       sessionEnabled: cur.sessionEnabled === true,
       workspacePaths: arr(cur.workspacePaths).join('\n'),
@@ -9997,6 +10012,9 @@ export function mountWorkbench(element, options = {}) {
     }
     if (mappedTab === 'voice') {
       void refreshMeshSpeechPool({ silent: true })
+    }
+    if (mappedTab === 'model') {
+      void loadModelCatalog({ silent: true })
     }
   }
 
@@ -10095,12 +10113,13 @@ export function mountWorkbench(element, options = {}) {
     state.onboardingDraft = {
       provider: textOf(cur.provider),
       model: textOf(cur.model),
-      reasoningEffort: textOf(cur.reasoningEffort) || 'max',
+      reasoningEffort: cur.reasoningEffort === undefined || cur.reasoningEffort === null ? 'max' : textOf(cur.reasoningEffort),
       workspacePaths: arr(cur.workspacePaths).join('\n'),
       recordingEnabled: cur.recordingEnabled === true,
     }
     state.modal = { kind: 'onboarding', fromSettings, saving: false, error: '' }
     renderModal()
+    void loadModelCatalog({ silent: true })
   }
 
   function dismissOnboarding() {
@@ -10114,23 +10133,399 @@ export function mountWorkbench(element, options = {}) {
     }
   }
 
+  function normalizeModelCatalogPayload(resp) {
+    const rawCatalog = resp?.modelCatalog && typeof resp.modelCatalog === 'object' ? resp.modelCatalog : null
+    const groups = arr(rawCatalog?.groups)
+      .filter((g) => g && typeof g === 'object' && textOf(g.id))
+      .map((g) => ({
+        id: textOf(g.id),
+        name: textOf(g.name) || textOf(g.id),
+        models: arr(g.models)
+          .filter((m) => m && typeof m === 'object' && textOf(m.id))
+          .map((m) => ({
+            id: textOf(m.id),
+            name: textOf(m.name) || textOf(m.id),
+            description: textOf(m.description),
+            reasoning: m.reasoning && Array.isArray(m.reasoning.efforts)
+              ? {
+                efforts: m.reasoning.efforts
+                  .filter((ef) => ef && textOf(ef.id))
+                  .map((ef) => ({ id: textOf(ef.id), name: textOf(ef.name) || textOf(ef.id) })),
+                defaultEffort: m.reasoning.defaultEffort === undefined ? undefined : textOf(m.reasoning.defaultEffort),
+              }
+              : null,
+          })),
+      }))
+      .filter((g) => g.models.length > 0)
+    const failures = arr(rawCatalog?.failures)
+      .filter((f) => f && typeof f === 'object')
+      .map((f) => ({
+        id: textOf(f.id),
+        name: textOf(f.name) || textOf(f.id) || '未知提供方',
+        message: textOf(f.message) || '模型列表加载失败',
+      }))
+    const providers = arr(resp?.providers)
+      .filter((p) => p && typeof p === 'object' && textOf(p.id))
+      .map((p) => ({ id: textOf(p.id), name: textOf(p.name) || textOf(p.id) }))
+    const rawDefault = resp?.defaultModel ?? rawCatalog?.default ?? null
+    const defaultModel = rawDefault && textOf(rawDefault.provider) && textOf(rawDefault.model)
+      ? {
+        provider: textOf(rawDefault.provider),
+        model: textOf(rawDefault.model),
+        reasoningEffort: textOf(rawDefault.reasoningEffort),
+      }
+      : null
+    return { groups, failures, providers, defaultModel }
+  }
+
+  function findCatalogModelEntry(providerId, modelId) {
+    const pid = textOf(providerId)
+    const mid = textOf(modelId)
+    if (!pid || !mid) return null
+    const group = state.modelCatalog.groups.find((g) => g.id === pid)
+    if (!group) return null
+    const model = group.models.find((m) => m.id === mid)
+    return model ? { group, model } : null
+  }
+
+  async function loadModelCatalog({ force = false, silent = false } = {}) {
+    const mc = state.modelCatalog
+    if (!force && mc.status === 'ready' && mc.groups.length > 0) {
+      renderNativeModelSlotFn?.()
+      return mc
+    }
+    if (modelCatalogInFlight && !force) return modelCatalogInFlight
+    mc.status = 'loading'
+    mc.error = ''
+    renderNativeModelSlotFn?.()
+    const job = api('/models')
+      .then((resp) => {
+        if (state.disposed) return mc
+        const parsed = normalizeModelCatalogPayload(resp)
+        mc.groups = parsed.groups
+        mc.failures = parsed.failures
+        mc.providers = parsed.providers
+        mc.defaultModel = parsed.defaultModel
+        mc.status = 'ready'
+        mc.error = ''
+        renderNativeModelSlotFn?.()
+        return mc
+      })
+      .catch((err) => {
+        if (state.disposed) return mc
+        mc.status = 'error'
+        mc.error = err?.message || '读取模型目录失败'
+        renderNativeModelSlotFn?.()
+        if (!silent) toast(`模型目录读取失败：${mc.error}`)
+        return mc
+      })
+      .finally(() => {
+        if (modelCatalogInFlight === job) modelCatalogInFlight = null
+      })
+    modelCatalogInFlight = job
+    return job
+  }
+
+  function syncHostModelPickerValue(draft) {
+    try {
+      activeModelPickerHandle?.update?.({
+        value: {
+          provider: textOf(draft?.provider),
+          model: textOf(draft?.model),
+          reasoningEffort: textOf(draft?.reasoningEffort),
+        },
+      })
+    } catch (err) {
+      void err
+    }
+  }
+
+  function createNativeModelPickerSlot(draft, { compact = false } = {}) {
+    const slotEl = el('div', { class: 'wb-native-model-box', dataset: { nativeModelPicker: 'true' } })
+    const SEP = '\u0000'
+
+    const applyDraftChange = ({ repaint = true } = {}) => {
+      syncHostModelPickerValue(draft)
+      if (draft === state.settingsDraft) syncSettingsStatus()
+      if (repaint) paint()
+    }
+
+    const paint = () => {
+      const mc = state.modelCatalog
+      const curProvider = textOf(draft.provider)
+      const curModel = textOf(draft.model)
+      const curEffort = textOf(draft.reasoningEffort)
+      const curKey = curProvider && curModel ? `${curProvider}${SEP}${curModel}` : ''
+      const totalModels = mc.groups.reduce((sum, g) => sum + g.models.length, 0)
+      const matched = findCatalogModelEntry(curProvider, curModel)
+      const efforts = arr(matched?.model?.reasoning?.efforts)
+      const defaultEffort = matched?.model?.reasoning?.defaultEffort
+      const showManual = Boolean(
+        !mountModelSelector
+        || mc.showManual
+        || mc.mountError
+        || mc.status === 'error'
+        || (mc.status === 'ready' && totalModels === 0),
+      )
+
+      const modelSelectChildren = [
+        el('option', {
+          value: '',
+          selected: !curKey,
+          text: mc.status === 'loading' ? '正在加载可用模型…' : (totalModels > 0 ? '请选择分析模型…' : '暂无可选目录模型'),
+        }),
+      ]
+      if (curKey && !matched) {
+        modelSelectChildren.push(
+          el('option', {
+            value: curKey,
+            selected: true,
+            text: `${curModel}（当前：${curProvider}）`,
+          }),
+        )
+      }
+      for (const group of mc.groups) {
+        modelSelectChildren.push(
+          el('optgroup', { attrs: { label: group.name } },
+            ...group.models.map((model) => {
+              const key = `${group.id}${SEP}${model.id}`
+              return el('option', {
+                value: key,
+                selected: key === curKey,
+                text: model.name === model.id ? model.name : `${model.name} (${model.id})`,
+              })
+            }),
+          ),
+        )
+      }
+
+      const modelSelect = el('select', {
+        class: 'wb-select',
+        dataset: { focusKey: 'set-model-select' },
+        attrs: { 'aria-label': '选择后台分析模型' },
+        onChange: (e) => {
+          const val = String(e.target.value || '')
+          if (!val) {
+            draft.provider = ''
+            draft.model = ''
+            draft.reasoningEffort = ''
+            applyDraftChange()
+            return
+          }
+          const sepIdx = val.indexOf(SEP)
+          if (sepIdx <= 0) return
+          const nextProvider = val.slice(0, sepIdx)
+          const nextModel = val.slice(sepIdx + 1)
+          draft.provider = nextProvider
+          draft.model = nextModel
+          const nextEntry = findCatalogModelEntry(nextProvider, nextModel)
+          const nextEfforts = arr(nextEntry?.model?.reasoning?.efforts)
+          if (nextEfforts.length > 0) {
+            const currentStillValid = nextEfforts.some((ef) => ef.id === draft.reasoningEffort)
+            if (!currentStillValid) {
+              const preferred = nextEntry.model.reasoning.defaultEffort
+              draft.reasoningEffort = preferred !== undefined ? textOf(preferred) : ''
+            }
+          } else {
+            draft.reasoningEffort = ''
+          }
+          applyDraftChange()
+        },
+      }, ...modelSelectChildren)
+
+      const effortOptions = []
+      if (efforts.length > 0) {
+        if (defaultEffort === undefined || !curEffort) {
+          effortOptions.push(el('option', { value: '', selected: !curEffort, text: '跟随模型默认' }))
+        }
+        for (const ef of efforts) {
+          effortOptions.push(el('option', { value: ef.id, selected: curEffort === ef.id, text: ef.name }))
+        }
+        if (curEffort && !efforts.some((ef) => ef.id === curEffort)) {
+          effortOptions.push(el('option', { value: curEffort, selected: true, text: `${curEffort}（自定义）` }))
+        }
+      } else if (curEffort) {
+        effortOptions.push(
+          el('option', { value: '', selected: false, text: '跟随模型默认' }),
+          el('option', { value: curEffort, selected: true, text: `${curEffort}（当前设置）` }),
+        )
+      } else {
+        effortOptions.push(el('option', { value: '', selected: true, text: '跟随模型默认' }))
+      }
+
+      const effortSelect = el('select', {
+        class: 'wb-select',
+        dataset: { focusKey: 'set-model-effort' },
+        disabled: !curProvider || !curModel || (efforts.length === 0 && !curEffort),
+        attrs: { 'aria-label': '思考强度' },
+        onChange: (e) => {
+          draft.reasoningEffort = textOf(e.target.value)
+          applyDraftChange()
+        },
+      }, ...effortOptions)
+
+      const canUseDefault = Boolean(
+        mc.defaultModel?.provider
+        && mc.defaultModel?.model
+        && (mc.defaultModel.provider !== curProvider || mc.defaultModel.model !== curModel),
+      )
+
+      const statusText = mc.status === 'loading'
+        ? '正在读取宿主可用模型目录…'
+        : mc.status === 'error'
+          ? `模型目录读取失败：${mc.error}`
+          : totalModels > 0
+            ? `已读取 ${mc.groups.length} 个提供方 · ${totalModels} 个可用模型${mc.mountError ? '（已自动切换至内置选择器）' : ''}`
+            : (mc.providers.length > 0
+              ? `已检测到 ${mc.providers.length} 个提供方但暂未返回可用模型，请检查登录/密钥或在下方手动填写。`
+              : '未检测到可用模型提供方，请先在星河启智登录或配置模型后点击刷新，或在下方手动填写。')
+
+      const nodes = [
+        el('div', { class: compact ? 'wb-stack-sm' : 'wb-form-row-2' },
+          el('label', { class: 'wb-field' },
+            el('span', { class: 'wb-field-label', text: '可用模型（直接选择）' }),
+            modelSelect,
+          ),
+          el('label', { class: 'wb-field' },
+            el('span', { class: 'wb-field-label', text: '思考强度' }),
+            effortSelect,
+          ),
+        ),
+        el('div', { class: 'wb-native-model-meta' },
+          el('span', { class: 'wb-hint', text: statusText }),
+          el('div', { class: 'wb-action-row' },
+            canUseDefault ? el('button', {
+              class: 'wb-btn is-ghost is-sm',
+              type: 'button',
+              text: '采用默认模型',
+              onClick: () => {
+                draft.provider = textOf(mc.defaultModel.provider)
+                draft.model = textOf(mc.defaultModel.model)
+                draft.reasoningEffort = textOf(mc.defaultModel.reasoningEffort)
+                applyDraftChange()
+              },
+            }) : null,
+            el('button', {
+              class: 'wb-btn is-ghost is-sm',
+              type: 'button',
+              disabled: mc.status === 'loading',
+              text: mc.status === 'loading' ? '刷新中…' : '刷新目录',
+              onClick: () => void loadModelCatalog({ force: true }),
+            }),
+            mountModelSelector ? el('button', {
+              class: 'wb-btn is-ghost is-sm',
+              type: 'button',
+              text: showManual ? '收起手动填写' : '手动填写',
+              onClick: () => {
+                mc.showManual = !showManual
+                paint()
+              },
+            }) : null,
+          ),
+        ),
+      ]
+
+      if (mc.failures.length > 0) {
+        nodes.push(
+          el('div', { class: 'wb-native-model-failures' },
+            ...mc.failures.slice(0, 3).map((f) => el('div', { text: `${f.name}：${f.message}` })),
+          ),
+        )
+      }
+
+      if (showManual) {
+        nodes.push(
+          el('div', { class: compact ? 'wb-stack-sm' : 'wb-form-row-2' },
+            el('label', { class: 'wb-field' },
+              el('span', { class: 'wb-field-label', text: 'Provider' }),
+              el('input', {
+                class: 'wb-input is-mono',
+                value: curProvider,
+                placeholder: 'sciverse-platform / deepseek-official',
+                dataset: { focusKey: 'set-model-provider' },
+                onInput: (e) => {
+                  draft.provider = e.target.value
+                  applyDraftChange({ repaint: false })
+                },
+              }),
+            ),
+            el('label', { class: 'wb-field' },
+              el('span', { class: 'wb-field-label', text: 'Model' }),
+              el('input', {
+                class: 'wb-input is-mono',
+                value: curModel,
+                placeholder: '模型 ID',
+                dataset: { focusKey: 'set-model-name' },
+                onInput: (e) => {
+                  draft.model = e.target.value
+                  applyDraftChange({ repaint: false })
+                },
+              }),
+            ),
+          ),
+          el('label', { class: 'wb-field' },
+            el('span', { class: 'wb-field-label', text: '思考强度（可选）' }),
+            el('input', {
+              class: 'wb-input is-mono',
+              value: curEffort,
+              placeholder: '留空跟随模型默认，如 low / medium / high / max',
+              dataset: { focusKey: 'set-model-effort-manual' },
+              onInput: (e) => {
+                draft.reasoningEffort = e.target.value
+                applyDraftChange({ repaint: false })
+              },
+            }),
+          ),
+        )
+      }
+
+      slotEl.replaceChildren(...nodes.filter(Boolean))
+    }
+
+    renderNativeModelSlotFn = paint
+    paint()
+    return slotEl
+  }
+
   function mountModelSlot(dialog, draft) {
     const slotContainer = dialog.querySelector('[data-model-slot="true"]')
     if (!mountModelSelector || !slotContainer) return
     pendingModalMounts.push(() => {
       try {
+        state.modelCatalog.mountError = ''
         const handle = mountModelSelector(slotContainer, {
           value: { provider: draft.provider, model: draft.model, reasoningEffort: draft.reasoningEffort },
           onChange: (next) => {
             draft.provider = textOf(next?.provider)
             draft.model = textOf(next?.model)
-            if (next?.reasoningEffort) draft.reasoningEffort = textOf(next.reasoningEffort)
+            draft.reasoningEffort = textOf(next?.reasoningEffort)
+            renderNativeModelSlotFn?.()
             if (draft === state.settingsDraft) syncSettingsStatus()
           },
+          onCatalogState: (snap) => {
+            if (!snap || state.disposed) return
+            if (snap.status === 'ready' && Array.isArray(snap.groups) && snap.groups.length > 0 && state.modelCatalog.groups.length === 0) {
+              const parsed = normalizeModelCatalogPayload({ modelCatalog: snap })
+              state.modelCatalog.groups = parsed.groups
+              state.modelCatalog.failures = parsed.failures
+              state.modelCatalog.status = 'ready'
+              state.modelCatalog.error = ''
+              renderNativeModelSlotFn?.()
+            }
+          },
         })
-        if (handle) mountedPickers.push(handle)
+        if (handle) {
+          mountedPickers.push(handle)
+          activeModelPickerHandle = handle
+        }
       } catch (err) {
-        slotContainer.append(el('p', { class: 'wb-hint', text: err.message }))
+        state.modelCatalog.mountError = err?.message || '宿主模型选择器暂不可用'
+        if (dialog.querySelector?.('[data-native-model-picker="true"]')) {
+          slotContainer.hidden = true
+          renderNativeModelSlotFn?.()
+        } else {
+          slotContainer.append(el('p', { class: 'wb-hint', text: err.message }))
+        }
       }
     })
   }
@@ -10154,7 +10549,7 @@ export function mountWorkbench(element, options = {}) {
           if (draft.provider.trim() && draft.model.trim()) {
             patch.provider = draft.provider.trim()
             patch.model = draft.model.trim()
-            patch.reasoningEffort = draft.reasoningEffort || 'max'
+            patch.reasoningEffort = textOf(draft.reasoningEffort)
           }
           patch.workspacePaths = bizDirs
           if (bizDirs.length) patch.sessionEnabled = true
@@ -10209,16 +10604,7 @@ export function mountWorkbench(element, options = {}) {
             el('div', { class: 'wb-field' },
               el('div', { dataset: { modelSlot: 'true' } }),
             ),
-            !mountModelSelector ? el('div', { class: 'wb-form-row-2' },
-              el('label', { class: 'wb-field' },
-                el('span', { class: 'wb-field-label', text: 'Provider' }),
-                el('input', { class: 'wb-input', value: draft.provider, placeholder: 'deepseek-official', onInput: (e) => { draft.provider = e.target.value } }),
-              ),
-              el('label', { class: 'wb-field' },
-                el('span', { class: 'wb-field-label', text: 'Model' }),
-                el('input', { class: 'wb-input', value: draft.model, placeholder: 'deepseek-flash', onInput: (e) => { draft.model = e.target.value } }),
-              ),
-            ) : null,
+            createNativeModelPickerSlot(draft, { compact: true }),
             el('p', { class: 'wb-hint', text: '小助理专属空间由系统自动维护并永久隔离，不参与业务采集。' }),
           ),
           el('div', { class: 'wb-setup-divider', text: '→' }),
@@ -10277,7 +10663,7 @@ export function mountWorkbench(element, options = {}) {
     const patch = {
       provider: d.provider.trim(),
       model: d.model.trim(),
-      reasoningEffort: d.reasoningEffort || 'max',
+      reasoningEffort: textOf(d.reasoningEffort),
       assistantWorkspacePath: textOf(d.assistantWorkspacePath),
       sessionEnabled: d.sessionEnabled,
       workspacePaths: d.workspacePaths.split('\n').map((s) => s.trim()).filter(Boolean),
@@ -10633,6 +11019,10 @@ export function mountWorkbench(element, options = {}) {
       if (state.settingsTab === id || m.saving) return
       state.settingsTab = id
       renderModal({ resetScroll: true })
+      if (id === 'model') {
+        void loadModelCatalog({ silent: true })
+        return
+      }
       if (id !== 'voice') return
       if (d.remoteAsrEnabled && d.remoteAsrTransport === 'dsh_host_mcp' && hasDshMcpChannel() && !d.remoteAsrDshLoaded && !d.remoteAsrDshLoading) {
         void refreshDshMcpServices({ silent: true })
@@ -11916,28 +12306,7 @@ export function mountWorkbench(element, options = {}) {
           settingsHeading(ICONS.sparkle, '后台分析模型'),
           el('p', { class: 'wb-hint', text: '用于整理会话和录音、提取待办以及生成简报。' }),
           mountModelSelector ? el('div', { dataset: { modelSlot: 'true' } }) : null,
-          !mountModelSelector ? el('div', { class: 'wb-form-row-2' },
-            el('label', { class: 'wb-field' },
-              el('span', { class: 'wb-field-label', text: 'Provider' }),
-              el('input', {
-                class: 'wb-input',
-                value: d.provider,
-                placeholder: 'deepseek-official',
-                dataset: { focusKey: 'set-model-provider' },
-                onInput: (e) => { d.provider = e.target.value },
-              }),
-            ),
-            el('label', { class: 'wb-field' },
-              el('span', { class: 'wb-field-label', text: 'Model' }),
-              el('input', {
-                class: 'wb-input',
-                value: d.model,
-                placeholder: 'deepseek-flash',
-                dataset: { focusKey: 'set-model-name' },
-                onInput: (e) => { d.model = e.target.value },
-              }),
-            ),
-          ) : null,
+          createNativeModelPickerSlot(d),
           el('p', { class: 'wb-hint', text: '预算控制、调用账本与重建脉络位于顶栏「用量与运维」。' }),
         ),
       ]
@@ -12107,7 +12476,7 @@ export function mountWorkbench(element, options = {}) {
       el('div', { class: 'wb-kpi' },
         el('span', { class: 'wb-kpi-label', text: '调用次数' }),
         el('span', { class: 'wb-kpi-value wb-num', text: `${tel.calls ?? 0}` }),
-        el('span', { class: 'wb-kpi-sub', text: `模型 ${cfg.model || '未配置'} · ${cfg.reasoningEffort || 'max'}` }),
+        el('span', { class: 'wb-kpi-sub', text: `模型 ${cfg.model ? (cfg.reasoningEffort ? `${cfg.model} · ${cfg.reasoningEffort}` : cfg.model) : '未配置'}` }),
       ),
       el('div', { class: 'wb-kpi' },
         el('span', { class: 'wb-kpi-label', text: '后台状态' }),

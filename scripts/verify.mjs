@@ -30,12 +30,15 @@ const notes = []
 }
 
 /* ---- 2. 原生 helper ---- */
+const isWin = process.platform === 'win32'
+const helperSourcesRel = isWin ? 'native-win' : 'native/Sources'
+const helperRebuildCmd = isWin ? 'npm run build:helper:win' : 'npm run build:helper'
 if (!helperAvailable()) {
-  problems.push(`缺少原生 helper（${defaultHelperPath}）—— 运行 \`npm run build:helper\``)
+  problems.push(`缺少原生 helper（${defaultHelperPath}）—— 运行 \`${helperRebuildCmd}\``)
 } else {
   notes.push(`原生 helper: ${(statSync(defaultHelperPath).size / 1e6).toFixed(2)} MB`)
   notes.push(`素材包解析根: ${defaultAssetRoot()}`)
-  problems.push(...staleHelperProblems('native/Sources', defaultHelperPath, 'npm run build:helper', '原生 helper'))
+  problems.push(...staleHelperProblems(helperSourcesRel, defaultHelperPath, helperRebuildCmd, '原生 helper'))
 }
 
 /* ---- 2b. 内置 A1 BLE 原生采集器 ---- */
@@ -74,7 +77,7 @@ function staleHelperProblems(sourcesRel = 'native/Sources', binPath = defaultHel
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       const full = join(dir, entry.name)
       if (entry.isDirectory()) walk(full)
-      else if (entry.name.endsWith('.swift')) {
+      else if (entry.name.endsWith('.swift') || entry.name.endsWith('.cs')) {
         const at = statSync(full).mtimeMs
         if (at > newestAt) { newestAt = at; newest = full }
       }
@@ -113,14 +116,14 @@ async function probeWarm(run) {
 }
 
 /* ---- 4. 协议握手（真实进程） ---- */
-if (helperAvailable() && process.platform === 'darwin') {
+if (helperAvailable() && (process.platform === 'darwin' || process.platform === 'win32')) {
   const result = await probeWarm(() => probeHelper(defaultHelperPath, { assetRoot: defaultAssetRoot(), timeoutMs: 20000 }))
   if (result.ok) notes.push(`协议握手: ${result.seen.join(' → ')}`)
   else problems.push(`协议握手失败: ${result.reason ?? 'unknown'}（seen=${(result.seen ?? []).join(',')}）`)
 }
 
 /* ---- 4b. 协议一致性：宿主能发的每种消息都要被认（不能再出现"按钮点了没反应"） ---- */
-if (helperAvailable() && process.platform === 'darwin') {
+if (helperAvailable() && (process.platform === 'darwin' || process.platform === 'win32')) {
   const result = await probeWarm(() => probeProtocol(defaultHelperPath, { assetRoot: defaultAssetRoot(), timeoutMs: 20000 }))
   if (result.ok) {
     notes.push(`协议一致性: ${[...new Set(result.seen)].join(' → ')}（宿主能发的消息全被认下）`)

@@ -119,7 +119,7 @@ export function createWorkbenchModelPicker({
       container.append(slot)
     } else container.append(node)
     const style = doc.createElement('style')
-    style.textContent = '[data-workbench-model-picker]>div{width:100%;min-width:0}[data-workbench-model-picker]>div>button{box-sizing:border-box;width:100%;max-width:none;height:40px;min-height:40px;justify-content:flex-start;border:1px solid var(--dsw-alias-border-l2,rgba(128,128,128,.3));border-radius:8px;padding:8px 10px;font-size:13px;line-height:20px}[data-workbench-model-picker]>div>button>svg:last-child{margin-left:auto}'
+    style.textContent = '[data-workbench-model-picker]>div{width:100%;min-width:0}[data-workbench-model-picker]>div>button{box-sizing:border-box;width:100%;max-width:none;height:40px;min-height:40px;justify-content:flex-start;border:1px solid var(--dsw-alias-border-l2,rgba(128,128,128,.3));border-radius:8px;padding:8px 10px;font-size:13px;line-height:20px;color:var(--dsw-alias-label-primary,inherit);background:var(--dsw-alias-bg-input,transparent)}[data-workbench-model-picker]>div>button>svg:last-child{margin-left:auto}'
     node.append(style)
     const mount = doc.createElement('div')
     // Wrapper is kept separate so native component unmount does not remove style.
@@ -127,6 +127,9 @@ export function createWorkbenchModelPicker({
     node.append(mount)
     const abort = new AbortController()
     const controller = createModelPickerDirectory({ value: options.value, loadCatalog: () => loadCatalog({ signal: abort.signal }), onChange: options.onChange, logger })
+    const unsubscribeState = typeof options.onCatalogState === 'function'
+      ? controller.directory.subscribe(() => { options.onCatalogState(controller.directory.getSnapshot()) })
+      : null
     const root = typeof mountPortal === 'function' ? mountPortal(mount) : createRoot(mount)
     let disabled = Boolean(options.disabled)
     let disposed = false
@@ -176,6 +179,7 @@ export function createWorkbenchModelPicker({
         if (disposed) return
         disposed = true
         abort.abort()
+        unsubscribeState?.()
         unsubscribe?.()
         controller.dispose()
         root.unmount()

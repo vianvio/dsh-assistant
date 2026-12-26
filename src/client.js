@@ -3806,8 +3806,8 @@ window.__ModuleLoader__.load({
         let stop
         setError('')
         Promise.all([
-          import('/plugins/dsh-assistant/workbench-assets/workbench-view.js?v=0.5.1-dsh030-ui5&attempt=' + attempt),
-          import('/plugins/dsh-assistant/workbench-assets/workbench-model-picker.js?v=0.5.1-dsh030'),
+          import('/plugins/dsh-assistant/workbench-assets/workbench-view.js?v=0.5.2-win-model-1&attempt=' + attempt),
+          import('/plugins/dsh-assistant/workbench-assets/workbench-model-picker.js?v=0.5.2-win-model-1'),
           import('/plugins/dsh-assistant/workbench-assets/workbench-workspace-picker.js?v=0.5.1-dsh030'),
         ])
           .then(async ([view, picker, wsPicker]) => {

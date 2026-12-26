@@ -14,12 +14,12 @@ import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
 import { PetMessageKind, PetState, createMessage, decodeMessage } from '../src/protocol.js'
-import { PetProcess, defaultHelperPath, helperAvailable, probeHelper, probeProtocol } from '../src/pet-process.js'
+import { PetProcess, defaultHelperPath, defaultHelperPathForPlatform, helperAvailable, probeHelper, probeProtocol } from '../src/pet-process.js'
 import { coverageGate } from './helpers/coverage.mjs'
 import { warmHelper } from '../scripts/warm-helper.mjs'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
-const helperReady = process.platform === 'darwin' && helperAvailable()
+const helperReady = (process.platform === 'darwin' || process.platform === 'win32') && helperAvailable()
 const quiet = { info() {}, warn() {}, error() {}, debug() {} }
 
 /**
@@ -43,6 +43,11 @@ const nativeGate = coverageGate(
   'DSH_ASSISTANT_SKIP_NATIVE',
   `找不到可执行的 helper（${defaultHelperPath}）；仓库自带编译产物，缺了就跑 \`npm run build:helper\``,
 )
+
+test('进程：helper 路径按平台区分 darwin .app 与 win32 .exe', () => {
+  assert.match(defaultHelperPathForPlatform('darwin'), /runtime[\\/]bin[\\/]darwin[\\/]dsh-assistant-helper\.app/)
+  assert.match(defaultHelperPathForPlatform('win32'), /runtime[\\/]bin[\\/]win32[\\/]dsh-assistant-helper\.exe$/)
+})
 
 test('进程：helper 缺失时只告警、不抛异常', () => {
   const warnings = []

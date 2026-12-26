@@ -4984,3 +4984,32 @@
   .wb-kpi-grid { grid-template-columns: 1fr; }
   .wb-root { --wb-pad-x: 12px; --wb-pad-y: 10px; }
 }
+
+.wb-native-model-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--wb-border-subtle);
+  background: var(--wb-surface-2, var(--wb-surface));
+}
+.wb-native-model-head,
+.wb-native-model-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.wb-native-model-failures {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  background: rgba(220, 68, 55, 0.08);
+  color: var(--wb-danger);
+  font-size: 12px;
+  line-height: 1.45;
+}

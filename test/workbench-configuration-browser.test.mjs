@@ -272,3 +272,41 @@ test('内置模式兼容历史收录偏好，插件暂停及保存后刷新失�
   assert.deepEqual(preferences[1], { novaMemory: { mode: 'builtin', bridgeRecordings: false } })
   assert.deepEqual(exceptions, [])
 })
+
+test('设置弹窗分析模型页：内置原生分组下拉可直接选模型并清理不支持的思考强度后保存', browserOptions, async (t) => {
+  const { evaluate, until, store, exceptions } = await openWorkbench(t, {
+    settings: { provider: '', model: '', reasoningEffort: 'max' },
+    ctx: {
+      llm: {
+        listProviders: () => [{ id: 'sciverse-platform', name: '星河启智平台模型' }],
+        listModels: async () => [
+          { id: 'sv-fast', name: 'SciVerse Fast' },
+          { id: 'sv-think', name: 'SciVerse Think' },
+        ],
+        resolveModelInfo: async (_pid, mid) => (
+          mid === 'sv-think'
+            ? { reasoning: { efforts: [{ id: 'low', name: '低' }, { id: 'high', name: '高' }], defaultEffort: 'high' } }
+            : {}
+        ),
+      },
+    },
+  })
+  await evaluate(`find('[aria-label="打开设置"], [title="设置"], [data-wb-open-settings]')?.click() || [...root.querySelectorAll('button')].find(b => b.getAttribute('aria-label')?.includes('设置') || b.title?.includes('设置'))?.click()`)
+  await until("!!find('[data-settings-tab=\"model\"]')")
+  await evaluate(`find('[data-settings-tab="model"]').click()`)
+  await until("find('[data-focus-key=\"set-model-select\"]')?.options?.length >= 3")
+  // 选中无 reasoningEfforts 的模型：应自动清空残留的 max 并激活保存按钮
+  await evaluate(`(() => {
+    const sel = find('[data-focus-key="set-model-select"]')
+    sel.value = 'sciverse-platform\\u0000sv-fast'
+    sel.dispatchEvent(new Event('change', { bubbles: true }))
+  })()`)
+  assert.equal(await evaluate("find('[data-settings-save]').disabled"), false)
+  await evaluate(`find('[data-settings-save]').click()`)
+  await until("!find('.wb-dialog.is-settings')")
+  assert.equal(store.settings().provider, 'sciverse-platform')
+  assert.equal(store.settings().model, 'sv-fast')
+  assert.equal(store.settings().reasoningEffort, '')
+  assert.deepEqual(exceptions, [])
+})
+

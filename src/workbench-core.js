@@ -5450,18 +5450,111 @@ export function createWorkbenchCore({
     agentUpdateStance,
     followup,
     async models() {
-      const providers = service('llm')?.listProviders?.() ?? []
+      const llm = service('llm')
+      const providers = typeof llm?.listProviders === 'function' ? (llm.listProviders() ?? []) : []
+      let defaultModel = null
+      const defaultModelSvc = service('agentDefaultModel')
+      if (typeof defaultModelSvc?.currentSelection === 'function') {
+        try {
+          defaultModel = defaultModelSvc.currentSelection() ?? null
+        } catch (err) {
+          logger?.debug?.(`dsh-assistant: 读取宿主默认模型配置失败: ${err?.message ?? err}`)
+        }
+      }
       const modelCtrl = service('modelController')
       let modelCatalog = null
       if (typeof modelCtrl?.catalog === 'function') {
-        modelCatalog = (await modelCtrl.catalog()) ?? null
+        try {
+          modelCatalog = (await modelCtrl.catalog()) ?? null
+        } catch (err) {
+          logger?.warn?.(`dsh-assistant: modelController.catalog() 读取失败，尝试降级构建模型目录: ${err?.message ?? err}`)
+        }
       } else {
         const sessionCtrl = service('sessionController')
         if (typeof sessionCtrl?.modelCatalog === 'function') {
-          modelCatalog = (await sessionCtrl.modelCatalog()) ?? null
+          try {
+            modelCatalog = (await sessionCtrl.modelCatalog()) ?? null
+          } catch (err) {
+            logger?.warn?.(`dsh-assistant: sessionController.modelCatalog() 读取失败，尝试降级构建模型目录: ${err?.message ?? err}`)
+          }
         }
       }
-      return { providers, modelCatalog }
+      const hasUsableCatalog = Boolean(
+        modelCatalog
+        && Array.isArray(modelCatalog.groups)
+        && (modelCatalog.groups.length > 0 || providers.length === 0),
+      )
+      if (!hasUsableCatalog && typeof llm?.listModels === 'function' && providers.length > 0) {
+        const built = await Promise.all(providers.map(async (provider) => {
+          const providerId = String(provider?.id ?? '').trim()
+          const providerName = String(provider?.name ?? providerId).trim() || providerId
+          if (!providerId) return null
+          try {
+            const rawModels = (await llm.listModels(providerId)) ?? []
+            const entries = await Promise.all(rawModels.map(async (model) => {
+              const modelId = String(model?.id ?? '').trim()
+              if (!modelId) return null
+              let resolved = null
+              if (typeof llm.resolveModelInfo === 'function') {
+                try {
+                  resolved = await llm.resolveModelInfo(providerId, modelId)
+                } catch (err) {
+                  logger?.debug?.(`dsh-assistant: 解析模型详情失败（${providerId}/${modelId}）: ${err?.message ?? err}`)
+                }
+              }
+              const rawReasoning = resolved?.reasoning ?? model?.reasoning
+              let reasoning
+              if (rawReasoning && Array.isArray(rawReasoning.efforts)) {
+                reasoning = {
+                  efforts: rawReasoning.efforts.map((effort) => ({
+                    id: effort.id,
+                    name: effort.name ?? effort.id,
+                    ...(effort.description === undefined ? {} : { description: effort.description }),
+                  })),
+                  ...(rawReasoning.defaultEffort === undefined ? {} : { defaultEffort: rawReasoning.defaultEffort }),
+                }
+              }
+              return {
+                id: modelId,
+                name: String(model?.name ?? modelId).trim() || modelId,
+                ...(model?.description === undefined ? {} : { description: model.description }),
+                ...(reasoning === undefined ? {} : { reasoning }),
+                ...(model?.badge === undefined ? {} : { badge: model.badge }),
+              }
+            }))
+            return {
+              kind: 'group',
+              group: { id: providerId, name: providerName, models: entries.filter(Boolean) },
+            }
+          } catch (err) {
+            logger?.warn?.(`dsh-assistant: 列出模型提供方失败（${providerId}）: ${err?.message ?? err}`)
+            return {
+              kind: 'failure',
+              failure: {
+                id: providerId,
+                name: providerName,
+                message: err instanceof Error ? err.message : String(err),
+              },
+            }
+          }
+        }))
+        const groups = built.filter((item) => item?.kind === 'group' && item.group.models.length > 0).map((item) => item.group)
+        const failures = built.filter((item) => item?.kind === 'failure').map((item) => item.failure)
+        if (!modelCatalog || !Array.isArray(modelCatalog.groups) || groups.length > 0 || failures.length > 0) {
+          const existingFailures = Array.isArray(modelCatalog?.failures) ? modelCatalog.failures : []
+          modelCatalog = {
+            ...(defaultModel ? { default: { ...defaultModel } } : (modelCatalog?.default ? { default: modelCatalog.default } : {})),
+            routableProviders: groups.map((group) => group.id),
+            groups,
+            failures: failures.length > 0 ? failures : existingFailures,
+          }
+        }
+      }
+      return {
+        providers,
+        modelCatalog,
+        ...(defaultModel ? { defaultModel } : {}),
+      }
     },
   }
 }

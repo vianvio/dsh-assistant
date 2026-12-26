@@ -10,7 +10,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
-import { appBundlePath, createWindowRaiser } from '../src/pet-window.js'
+import { appBundlePath, createWindowRaiser, winDesktopExecutableName } from '../src/pet-window.js'
 
 const DESKTOP_EXEC = '/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness'
 
@@ -117,4 +117,31 @@ test('路径推导：只认 app 包内的可执行文件', () => {
   assert.equal(appBundlePath('/Applications/Some.app/Contents/MacOS/some-helper'), '/Applications/Some.app')
   assert.equal(appBundlePath('/usr/local/bin/node'), undefined)
   assert.equal(appBundlePath(undefined), undefined)
+})
+
+test('抬窗口（Windows 桌面端）：通过 powershell 激活星河启智主窗口，node.exe 返回 false', () => {
+  assert.equal(winDesktopExecutableName('E:\\Program Files\\sciverse-app\\星河启智.exe'), '星河启智')
+  assert.equal(winDesktopExecutableName('C:\\Program Files\\nodejs\\node.exe'), undefined)
+  const spawn = fakeExecFile()
+  const raiseWin = createWindowRaiser({ warn() {}, debug() {} }, {
+    electron: undefined,
+    execFile: spawn.run,
+    platform: 'win32',
+    execPath: 'E:\\Program Files\\sciverse-app\\星河启智.exe',
+  })
+  assert.equal(raiseWin(), true)
+  assert.equal(spawn.calls.length, 1)
+  assert.equal(spawn.calls[0][0], 'powershell.exe')
+  assert.ok(spawn.calls[0][1].some((arg) => String(arg).includes('星河启智')))
+  assert.equal(spawn.calls[0][2]?.windowsHide, true)
+
+  const spawnNode = fakeExecFile()
+  const raiseNode = createWindowRaiser({ warn() {}, debug() {} }, {
+    electron: undefined,
+    execFile: spawnNode.run,
+    platform: 'win32',
+    execPath: 'C:\\Program Files\\nodejs\\node.exe',
+  })
+  assert.equal(raiseNode(), false)
+  assert.equal(spawnNode.calls.length, 0)
 })

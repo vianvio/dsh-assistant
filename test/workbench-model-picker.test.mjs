@@ -130,3 +130,60 @@ test('DSH 0.3.0 兼容：mountModelSelector 透传 useMobile / useDocumentPortal
   handle.dispose()
   assert.equal(unmountedViaPortal, true)
 })
+
+test('core.models() 在 modelController 缺失或抛错时降级从 llm 构建完整目录并隔离失败提供方', async () => {
+  const { createMemoryStore } = await import('../src/workbench-memory-store.js')
+  const { createWorkbenchCore } = await import('../src/workbench-core.js')
+  const store = createMemoryStore({ filePath: ':memory:' })
+  const warnings = []
+  const core = createWorkbenchCore({
+    store,
+    cloudSync: false,
+    rsi: false,
+    orchestrator: false,
+    dailyTodo: false,
+    logger: { debug() {}, info() {}, warn: (m) => warnings.push(String(m)), error() {} },
+    ctx: {
+      llm: {
+        listProviders: () => [
+          { id: 'sciverse-platform', name: '星河启智平台模型' },
+          { id: 'broken-provider', name: '故障提供方' },
+        ],
+        listModels: async (pid) => {
+          if (pid === 'broken-provider') throw new Error('token expired')
+          return [
+            { id: 'sv-fast', name: 'SciVerse Fast' },
+            { id: 'sv-think', name: 'SciVerse Think' },
+          ]
+        },
+        resolveModelInfo: async (_pid, mid) => (
+          mid === 'sv-think'
+            ? { reasoning: { efforts: [{ id: 'low', name: '低' }, { id: 'high', name: '高' }], defaultEffort: 'high' } }
+            : {}
+        ),
+      },
+      modelController: {
+        catalog: async () => { throw new Error('modelController not ready') },
+      },
+      agentDefaultModel: {
+        currentSelection: () => ({ provider: 'sciverse-platform', model: 'sv-think', reasoningEffort: 'high' }),
+      },
+    },
+  })
+  try {
+    const res = await core.models()
+    assert.equal(res.providers.length, 2)
+    assert.equal(res.modelCatalog.groups.length, 1)
+    assert.equal(res.modelCatalog.groups[0].id, 'sciverse-platform')
+    assert.deepEqual(res.modelCatalog.groups[0].models.map((m) => m.id), ['sv-fast', 'sv-think'])
+    assert.equal(res.modelCatalog.groups[0].models[1].reasoning?.defaultEffort, 'high')
+    assert.equal(res.modelCatalog.failures.length, 1)
+    assert.equal(res.modelCatalog.failures[0].id, 'broken-provider')
+    assert.deepEqual(res.defaultModel, { provider: 'sciverse-platform', model: 'sv-think', reasoningEffort: 'high' })
+    assert.ok(warnings.some((w) => w.includes('modelController.catalog()')), '应记录降级告警日志')
+  } finally {
+    await core.stop()
+    store.close()
+  }
+})
+

@@ -24,6 +24,16 @@ export function appBundlePath(execPath) {
   return /^(.*\.app)\/Contents\/MacOS\//.exec(String(execPath ?? ''))?.[1]
 }
 
+/** 从 Windows 可执行文件路径判断是否为桌面端宿主（星河启智 / DeepSeek Harness 等 .exe）。 */
+export function winDesktopExecutableName(execPath) {
+  const raw = String(execPath ?? '').trim()
+  if (!raw) return undefined
+  const base = raw.split(/[\\/]/u).pop() || ''
+  if (!/\.exe$/iu.test(base)) return undefined
+  if (/^node\.exe$/iu.test(base)) return undefined
+  return base.replace(/\.exe$/iu, '')
+}
+
 /** 从 require 到的 electron 模块里挑出我们要的两个能力；不合格就当没有。 */
 function usable(loaded) {
   return loaded?.app && loaded?.BrowserWindow ? loaded : undefined
@@ -34,6 +44,7 @@ export function createWindowRaiser(logger = console, options = {}) {
   const execPath = options.execPath ?? process.execPath
   const spawn = options.execFile ?? execFile
   const bundle = appBundlePath(execPath)
+  const winAppName = platform === 'win32' ? winDesktopExecutableName(execPath) : undefined
 
   let electron = options.electron
   let resolved = options.electron !== undefined
@@ -49,7 +60,7 @@ export function createWindowRaiser(logger = console, options = {}) {
   }
   // 一开始就解析一次：否则"这台机器到底能不能抬窗口"要等用户第一次点通知才知道
   const inProcess = electronApi()
-  if (!inProcess && !(platform === 'darwin' && bundle !== undefined)) {
+  if (!inProcess && !(platform === 'darwin' && bundle !== undefined) && !(platform === 'win32' && winAppName !== undefined)) {
     logger?.debug?.('dsh-assistant: 当前环境没有可抬起的 DSH 窗口（网页版/headless？），点通知只切会话')
   }
 
@@ -68,6 +79,27 @@ export function createWindowRaiser(logger = console, options = {}) {
         window.focus()
         // macOS：不抢焦点的话，窗口只是"显示"出来，仍然留在别的 app 后面
         loaded.app.focus?.({ steal: true })
+        return true
+      } catch (error) {
+        logger?.warn?.(`dsh-assistant: 抬窗口失败: ${messageOf(error)}`)
+        return false
+      }
+    }
+
+    if (platform === 'win32' && winAppName !== undefined) {
+      try {
+        const safeName = winAppName.replace(/'/gu, "''")
+        const script = [
+          'Add-Type -Name DshWinRaise -Namespace Win32 -MemberDefinition \'[DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd); [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow); [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);\'',
+          `$p = Get-Process -Name '${safeName}' -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1`,
+          'if ($p) { if ([Win32.DshWinRaise]::IsIconic($p.MainWindowHandle)) { [void][Win32.DshWinRaise]::ShowWindow($p.MainWindowHandle, 9) }; [void][Win32.DshWinRaise]::SetForegroundWindow($p.MainWindowHandle) }',
+        ].join('; ')
+        spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', script], {
+          stdio: 'ignore',
+          windowsHide: true,
+        }, (error) => {
+          if (error) logger?.debug?.(`dsh-assistant: 激活 Windows DSH 窗口失败: ${messageOf(error)}`)
+        })
         return true
       } catch (error) {
         logger?.warn?.(`dsh-assistant: 抬窗口失败: ${messageOf(error)}`)
