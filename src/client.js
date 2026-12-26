@@ -30,6 +30,7 @@ window.__ModuleLoader__.load({
     }
 
     const WORKBENCH_API = '/plugins/dsh-assistant/workbench'
+    const PET_REMOTE_TASKS_API = '/plugins/dsh-assistant/config/remote-tasks'
     const RAIL_WIDTH_KEY = 'dsh-assistant.railWidth'
     const WB_REF_RE = /@wb\[([a-zA-Z0-9_-]+)\|([^|\]]+)\|([^\]]+)\]/gu
 
@@ -39,6 +40,7 @@ window.__ModuleLoader__.load({
       let assistantSessions = []
       let remoteAssistantSessions = []
       let remoteHiddenProjectIds = []
+      const remoteTaskSessions = new Map()
       let remoteSyncSig = ''
       let references = []
       let pickerActive = false
@@ -112,7 +114,21 @@ window.__ModuleLoader__.load({
           const clean = String(sid)
           return remoteAssistantSessions.find((item) => item?.sessionId === clean)
             ?? assistantSessions.find((item) => item?.sessionId === clean && item?.remoteMachine)
+            ?? remoteTaskSessions.get(clean)
             ?? null
+        },
+        rememberRemoteTaskSessions(tasks = []) {
+          if (!Array.isArray(tasks)) return
+          for (const item of tasks) {
+            const sid = String(item?.sessionId ?? '').trim()
+            if (!sid || !item?.sciverseSession) continue
+            if (remoteTaskSessions.has(sid)) remoteTaskSessions.delete(sid)
+            remoteTaskSessions.set(sid, { ...item, remoteMachine: true })
+            if (remoteTaskSessions.size > 120) {
+              const oldest = remoteTaskSessions.keys().next().value
+              if (oldest) remoteTaskSessions.delete(oldest)
+            }
+          }
         },
         getRemoteHiddenProjectIds: () => remoteHiddenProjectIds,
         setRemoteAssistantSessions(nextSessions, nextHiddenProjectIds = []) {
@@ -1517,44 +1533,87 @@ window.__ModuleLoader__.load({
       }
 
       const remoteSessions = []
+      const remoteActiveTasks = []
       const seenSessionIds = new Set()
+      const seenActiveTaskIds = new Set()
       for (const s of sessionList) {
         if (!s || typeof s.id !== 'string' || !s.id.trim()) continue
         const sid = s.id.trim()
-        if (seenSessionIds.has(sid)) continue
         const pid = s.projectId !== undefined && s.projectId !== null ? String(s.projectId) : ''
         const wid = s.workspaceId !== undefined && s.workspaceId !== null ? String(s.workspaceId) : ''
         const proj = (pid && projectById.get(pid)) || (wid && projectById.get(wid)) || null
         const machineId = String(s.machineId || s.activeMachineId || proj?.machineId || '').trim()
-        const isKnownLocalSession = Boolean(
+        const explicitRemoteByMachine = Boolean(resolvedLocalId && machineId && machineId !== resolvedLocalId)
+        const explicitLocalByMachine = Boolean(resolvedLocalId && machineId && machineId === resolvedLocalId)
+        const isKnownLocalSession = !explicitRemoteByMachine && Boolean(
           s.local === true
-          || (localSidSet && localSidSet.has(sid))
-          || (resolvedLocalId && machineId && machineId === resolvedLocalId),
+          || explicitLocalByMachine
+          || (localSidSet && localSidSet.has(sid)),
         )
         const isRemoteMachine = !isKnownLocalSession && Boolean(
-          s.local === false
-          || (resolvedLocalId && machineId && machineId !== resolvedLocalId)
+          explicitRemoteByMachine
+          || s.local === false
           || (localSidSet && !localSidSet.has(sid) && Boolean(machineId)),
         )
         const wsKey = String(s.workspaceKey || proj?.name || '').trim()
         const cwd = String(s.cwd || proj?.path || proj?.localPath || '').trim()
+        const wsKeyLower = wsKey.toLowerCase()
+        const isInternalBgTask = wsKeyLower === '.analysis-workspace'
+          || wsKeyLower === '.routine-workspace'
+          || /(?:^|[\\/])\.(?:analysis-workspace|routine-workspace)(?:[\\/]|$)/i.test(cwd)
 
         const isAssistantMatch = Boolean(
           (pid && matchedAssistantProjectIds.has(pid))
           || (wid && matchedAssistantProjectIds.has(wid))
-          || (unifyDefaults && wsKey.toLowerCase() === '.assistant-workspace')
+          || (unifyDefaults && wsKeyLower === '.assistant-workspace')
           || (cwd && isAssistantWorkspaceCwd(cwd)),
         )
-        if (!isAssistantMatch || !isRemoteMachine) continue
-
-        seenSessionIds.add(sid)
         const machine = machineId ? machineById.get(machineId) : null
         const platformLabel = platformLabelFromMachine(machine, cwd)
+        const stateStr = String(s.state || 'IDLE').toUpperCase()
+        const isWaiting = stateStr === 'WAITING'
+          || stateStr === 'WAITING_APPROVAL'
+          || stateStr === 'WAITING_INPUT'
+          || Boolean(s.pendingInteraction)
+        const isRunning = stateStr === 'RUNNING' || s.running === true
+        const sciverseSessionPayload = {
+          ...s,
+          id: sid,
+          local: false,
+          ...(pid || proj?.id ? { projectId: pid || String(proj.id) } : {}),
+          ...(machineId ? { machineId } : {}),
+          ...(wsKey ? { workspaceKey: wsKey } : {}),
+        }
+
+        if (isRemoteMachine && !isInternalBgTask && (isRunning || isWaiting) && !seenActiveTaskIds.has(sid)) {
+          seenActiveTaskIds.add(sid)
+          const rawTaskTitle = (!s.untitled && typeof s.title === 'string' && s.title.trim() && s.title.trim() !== sid)
+            ? s.title.trim()
+            : ''
+          const rawProjLabel = String(proj?.name || wsKey || '').trim()
+          const isWorktreeLabel = /^tk_[a-f0-9]{8,24}$/i.test(rawProjLabel)
+          const displayProject = isAssistantMatch
+            ? (rawTaskTitle || '小助理')
+            : ((!rawProjLabel || isWorktreeLabel) ? (rawTaskTitle || '跨端任务') : rawProjLabel)
+          remoteActiveTasks.push({
+            sessionId: sid,
+            project: displayProject.slice(0, 48),
+            title: (rawTaskTitle || displayProject).slice(0, 80),
+            state: isWaiting ? 'WAITING' : 'RUNNING',
+            machineId,
+            machineName: String(machine?.name || '').trim(),
+            platformLabel,
+            sciverseSession: sciverseSessionPayload,
+          })
+        }
+
+        if (!isAssistantMatch || !isRemoteMachine || seenSessionIds.has(sid)) continue
+
+        seenSessionIds.add(sid)
         const createdAt = toClientIso(s.createdAt) || toClientIso(s.updatedAt) || new Date().toISOString()
         const updatedAt = toClientIso(s.updatedAt) || createdAt
         const blank = s.blank === true
-        const stateStr = String(s.state || 'IDLE').toUpperCase()
-        const busy = stateStr === 'RUNNING'
+        const busy = isRunning || isWaiting
         const rawTitle = (!s.untitled && typeof s.title === 'string' && s.title.trim() && s.title.trim() !== sid)
           ? s.title.trim()
           : '小助理'
@@ -1575,17 +1634,10 @@ window.__ModuleLoader__.load({
           updatedAt,
           lastMessageAt: blank ? null : updatedAt,
           state: stateStr,
-          status: busy ? 'working' : 'idle',
+          status: isWaiting ? 'waiting' : (isRunning ? 'working' : 'idle'),
           busy,
           blank,
-          sciverseSession: {
-            ...s,
-            id: sid,
-            local: false,
-            ...(pid || proj?.id ? { projectId: pid || String(proj.id) } : {}),
-            ...(machineId ? { machineId } : {}),
-            ...(wsKey ? { workspaceKey: wsKey } : {}),
-          },
+          sciverseSession: sciverseSessionPayload,
         })
       }
 
@@ -1593,6 +1645,7 @@ window.__ModuleLoader__.load({
       return {
         localMachineId: resolvedLocalId,
         remoteSessions,
+        remoteActiveTasks,
         hiddenProjectIds: [...hiddenProjectIds],
       }
     }
@@ -1667,29 +1720,36 @@ window.__ModuleLoader__.load({
       return out
     }
 
-    async function fetchSciverseMeshCatalog(env = typeof window !== 'undefined' ? window : null) {
+    async function fetchSciverseMeshCatalog(env = typeof window !== 'undefined' ? window : null, { cachedMeta = null, refreshMeta = true } = {}) {
       if (!env || typeof env !== 'object') return null
       const mesh = env.sciverseNativeMesh
       const meshReq = typeof env.sciverseMeshRequest === 'function' ? env.sciverseMeshRequest : null
       const scvSessions = env.sciverseSessions
+      const canReuseMeta = Boolean(!refreshMeta && cachedMeta && Array.isArray(cachedMeta.projects) && cachedMeta.projects.length > 0)
 
       if (mesh && typeof mesh.listSessions === 'function' && typeof mesh.read === 'function') {
         const [machines, projects, sessionsPayload, membership] = await Promise.all([
-          typeof mesh.listMachines === 'function'
-            ? collectSciversePagedItems((after) => readSciverseNativeMeshJson(mesh, mesh.listMachines(after)))
-            : Promise.resolve([]),
-          typeof mesh.listProjects === 'function'
-            ? collectSciversePagedItems((after) => readSciverseNativeMeshJson(mesh, mesh.listProjects(undefined, after)))
-            : Promise.resolve([]),
+          canReuseMeta
+            ? Promise.resolve(cachedMeta.machines)
+            : (typeof mesh.listMachines === 'function'
+              ? collectSciversePagedItems((after) => readSciverseNativeMeshJson(mesh, mesh.listMachines(after)))
+              : Promise.resolve([])),
+          canReuseMeta
+            ? Promise.resolve(cachedMeta.projects)
+            : (typeof mesh.listProjects === 'function'
+              ? collectSciversePagedItems((after) => readSciverseNativeMeshJson(mesh, mesh.listProjects(undefined, after)))
+              : Promise.resolve([])),
           readSciverseNativeMeshJson(mesh, mesh.listSessions()),
-          typeof env.sciverseProduct?.meshMembershipStatus === 'function'
-            ? Promise.resolve(env.sciverseProduct.meshMembershipStatus()).catch(() => null)
-            : Promise.resolve(null),
+          canReuseMeta && cachedMeta.localMachineId
+            ? Promise.resolve({ leftMesh: false, machineId: cachedMeta.localMachineId })
+            : (typeof env.sciverseProduct?.meshMembershipStatus === 'function'
+              ? Promise.resolve(env.sciverseProduct.meshMembershipStatus()).catch(() => null)
+              : Promise.resolve(null)),
         ])
         const sessions = Array.isArray(sessionsPayload?.items) ? sessionsPayload.items : []
         const localMachineId = membership && !membership.leftMesh && membership.machineId != null
           ? String(membership.machineId)
-          : ''
+          : (cachedMeta?.localMachineId || '')
         return { machines, projects, sessions, localMachineId }
       }
 
@@ -1748,21 +1808,43 @@ window.__ModuleLoader__.load({
 
     let pendingSciverseRemoteRefresh = null
     let lastSciverseRemoteRefreshAt = 0
+    let cachedSciverseMeta = null
+    let lastSciverseMetaRefreshAt = 0
+    let lastRemoteTasksSig = ''
+    let lastRemoteTasksPostAt = 0
     let activeClientCtx = null
-    function refreshSciverseRemoteSessions({ force = false, ctx = activeClientCtx } = {}) {
+    function refreshSciverseRemoteSessions({ force = false, fastOnly = false, ctx = activeClientCtx } = {}) {
       const env = typeof window !== 'undefined' ? window : null
       if (!env || (!env.sciverseNativeMesh && typeof env.sciverseMeshRequest !== 'function' && !env.sciverseSessions)) {
         return Promise.resolve(null)
       }
       const nowMs = Date.now()
-      if (!force && nowMs - lastSciverseRemoteRefreshAt < 10_000 && pendingSciverseRemoteRefresh === null) {
+      const minGapMs = fastOnly ? 3_500 : 10_000
+      if (!force && nowMs - lastSciverseRemoteRefreshAt < minGapMs && pendingSciverseRemoteRefresh === null) {
         return Promise.resolve(null)
       }
       if (pendingSciverseRemoteRefresh) return pendingSciverseRemoteRefresh
       pendingSciverseRemoteRefresh = (async () => {
         try {
-          const catalog = await fetchSciverseMeshCatalog(env)
+          const needMeta = force || !cachedSciverseMeta || (Date.now() - lastSciverseMetaRefreshAt >= 45_000)
+          let catalog = await fetchSciverseMeshCatalog(env, { cachedMeta: cachedSciverseMeta, refreshMeta: needMeta })
           if (!catalog) return null
+          if (!needMeta && cachedSciverseMeta) {
+            const knownPids = new Set(cachedSciverseMeta.projects.map((p) => String(p?.id ?? '')))
+            const hasUnknownProject = catalog.sessions.some((s) => s?.projectId && !knownPids.has(String(s.projectId)))
+            if (hasUnknownProject) {
+              const fullCatalog = await fetchSciverseMeshCatalog(env, { cachedMeta: null, refreshMeta: true })
+              if (fullCatalog) catalog = fullCatalog
+            }
+          }
+          if (needMeta || !cachedSciverseMeta || catalog.projects.length > (cachedSciverseMeta.projects?.length ?? 0)) {
+            cachedSciverseMeta = {
+              machines: catalog.machines,
+              projects: catalog.projects,
+              localMachineId: catalog.localMachineId || '',
+            }
+            lastSciverseMetaRefreshAt = Date.now()
+          }
           lastSciverseRemoteRefreshAt = Date.now()
           const policy = workbenchBridge.getHiddenWorkspacePolicy()
           const localById = readClientService(ctx, 'sessions')?.list?.getSnapshot?.()?.byId ?? null
@@ -1775,6 +1857,38 @@ window.__ModuleLoader__.load({
             localSessionIds,
             policy,
           })
+          workbenchBridge.rememberRemoteTaskSessions(matched.remoteActiveTasks)
+          const tasksSig = JSON.stringify(
+            matched.remoteActiveTasks.map((t) => [t.sessionId, t.state, t.project]),
+          )
+          const nowPost = Date.now()
+          const needTaskPost = force
+            || tasksSig !== lastRemoteTasksSig
+            || (matched.remoteActiveTasks.length > 0 && nowPost - lastRemoteTasksPostAt >= 45_000)
+          if (needTaskPost) {
+            lastRemoteTasksSig = tasksSig
+            lastRemoteTasksPostAt = nowPost
+            void fetch(PET_REMOTE_TASKS_API, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({
+                tasks: matched.remoteActiveTasks.map((t) => ({
+                  sessionId: t.sessionId,
+                  project: t.project,
+                  title: t.title,
+                  state: t.state,
+                  machineId: t.machineId,
+                  machineName: t.machineName,
+                })),
+              }),
+              cache: 'no-store',
+            }).then((res) => {
+              if (!res?.ok) lastRemoteTasksSig = ''
+            }).catch((err) => {
+              void err
+              lastRemoteTasksSig = ''
+            })
+          }
           const changed = workbenchBridge.setRemoteAssistantSessions(matched.remoteSessions, matched.hiddenProjectIds)
           if (changed || force) {
             const res = await fetch(`${WORKBENCH_API}/assistant-sessions/remote-sync`, {
@@ -4206,7 +4320,15 @@ window.__ModuleLoader__.load({
         /** @param {boolean} force 同一个会话也再报一次（回到 DSH 时用） */
         const report = (force = false) => {
           const visible = typeof document === 'undefined' || document.visibilityState === 'visible'
-          const id = focused && visible ? (activeSessionId(list.getSnapshot()) ?? null) : null
+          let urlSid = null
+          try {
+            urlSid = typeof location !== 'undefined' && location?.href
+              ? (new URL(location.href).searchParams.get('session') || null)
+              : null
+          } catch (err) {
+            void err
+          }
+          const id = focused && visible ? (activeSessionId(list.getSnapshot()) ?? urlSid ?? null) : null
           const now = Date.now()
           if (!force && id === reported) return
           // focus 与 visibilitychange 回到窗口时几乎同时触发，别发两遍
@@ -4959,9 +5081,27 @@ window.__ModuleLoader__.load({
       }
       let disposed = false
       let lastPolicyKey = ''
-      const trigger = (force = false) => {
+      let lastActiveTaskCount = 0
+      let pollTimer = null
+      const scheduleNextPoll = () => {
         if (disposed) return
-        void refreshSciverseRemoteSessions({ force })
+        if (pollTimer) clearTimeout(pollTimer)
+        const hidden = typeof document !== 'undefined' && document.visibilityState === 'hidden'
+        const delayMs = lastActiveTaskCount > 0 ? 5_000 : (hidden ? 15_000 : 10_000)
+        pollTimer = setTimeout(() => {
+          pollTimer = null
+          trigger(false, true)
+        }, delayMs)
+      }
+      const trigger = (force = false, fastOnly = false) => {
+        if (disposed) return
+        void refreshSciverseRemoteSessions({ force, fastOnly }).then((res) => {
+          if (disposed) return
+          if (res && Array.isArray(res.remoteActiveTasks)) {
+            lastActiveTaskCount = res.remoteActiveTasks.length
+          }
+          scheduleNextPoll()
+        })
       }
 
       // 策略变更（如用户在高级配置中修改了跨端等价路径）时立即重新扫描跨端项目
@@ -4973,34 +5113,29 @@ window.__ModuleLoader__.load({
         })
         if (key === lastPolicyKey) return
         lastPolicyKey = key
-        trigger(true)
+        trigger(true, false)
       })
 
-      // 启动后 4 秒补拉一次（等待星河启智账号/算力网鉴权就绪），随后每 60 秒低频刷新
-      const bootTimer = setTimeout(() => trigger(true), 4000)
+      // 启动后 4 秒补拉一次（等待星河启智账号/算力网鉴权就绪），运行中有任务时 5 秒轻量轮询，空闲 12 秒
+      const bootTimer = setTimeout(() => trigger(true, false), 4000)
       const bootRetryTimer = setTimeout(() => {
-        if (!disposed && workbenchBridge.getRemoteAssistantSessions().length === 0) trigger(true)
+        if (!disposed && workbenchBridge.getRemoteAssistantSessions().length === 0) trigger(true, false)
       }, 12_000)
-      const pollTimer = setInterval(() => {
-        if (typeof document === 'undefined' || document.visibilityState !== 'hidden') {
-          trigger(false)
-        }
-      }, 60_000)
 
-      const onFocus = () => trigger(false)
+      const onFocus = () => trigger(false, true)
       const onVisible = () => {
-        if (typeof document !== 'undefined' && document.visibilityState === 'visible') trigger(false)
+        if (typeof document !== 'undefined' && document.visibilityState === 'visible') trigger(false, true)
       }
       try { window.addEventListener?.('focus', onFocus) } catch (err) { void err }
       try { document?.addEventListener?.('visibilitychange', onVisible) } catch (err) { void err }
 
-      trigger(true)
+      trigger(true, false)
 
       const dispose = () => {
         disposed = true
         clearTimeout(bootTimer)
         clearTimeout(bootRetryTimer)
-        clearInterval(pollTimer)
+        if (pollTimer) clearTimeout(pollTimer)
         try { unsubPolicy?.() } catch (err) { void err }
         try { window.removeEventListener?.('focus', onFocus) } catch (err) { void err }
         try { document?.removeEventListener?.('visibilitychange', onVisible) } catch (err) { void err }

@@ -20,6 +20,10 @@ import { createMemoryStore } from '../src/workbench-memory-store.js'
 import { createWorkbenchCore } from '../src/workbench-core.js'
 import { createWorkbenchHandler, WORKBENCH_ENDPOINT } from '../src/workbench-endpoint.js'
 import { createCapture } from '../src/workbench-capture.js'
+import { PetReducer } from '../src/pet-reducer.js'
+import { PetMessageKind, PetState } from '../src/protocol.js'
+import { createConfigHandler, REMOTE_TASKS_ENDPOINT } from '../src/pet-endpoint.js'
+import { createMemoryScope } from '../src/pet-settings.js'
 import { createServer } from 'node:http'
 import { createWorkspacePickerAdapter, isDefaultExcludedWorkspacePath } from '../src/workbench-workspace-picker.js'
 import {
@@ -684,4 +688,116 @@ test('星河启智跨设备会话发现（Windows 侧发现 Mac 默认路径与�
     rmSync(tmp, { recursive: true, force: true })
   }
 })
+
+test('跨设备运行中任务同步至桌面宠物：3 个远端任务实时显示 WORKING、完成弹通知并可跨端直开、失联超时自愈', async () => {
+  const clientMod = loadClientModule()
+  const {
+    workbenchBridge,
+    matchSciverseUnifiedCatalog,
+    openSciverseOrLocalSession,
+  } = clientMod.__test
+
+  // 1) matchSciverseUnifiedCatalog 从星河启智会话中准确提取 3 个远端 RUNNING 任务并忽略 .analysis-workspace
+  //    即便 s-mac-1 正在被 Windows 观察并出现在 localSessionIds 里，只要 machineId !== localMachineId 仍应识别为远端运行中任务
+  const matched = matchSciverseUnifiedCatalog({
+    localMachineId: '1000000041',
+    localSessionIds: new Set(['s-mac-1']),
+    machines: [
+      { id: '1000000020', name: 'ViandeMacBook-Pro.local', os: 'Darwin' },
+      { id: '1000000041', name: 'WIN-6M7RSFKGFKI', os: 'Windows_NT' },
+    ],
+    projects: [
+      { id: 'p-dsh', name: 'dsh-assistant', machineId: '1000000020', projectType: 'LOCAL' },
+      { id: 'p-nova', name: 'novaMemory', machineId: '1000000020', projectType: 'LOCAL' },
+      { id: 'p-asst', name: '.assistant-workspace', machineId: '1000000020', projectType: 'LOCAL' },
+      { id: 'p-ana', name: '.analysis-workspace', machineId: '1000000020', projectType: 'LOCAL' },
+    ],
+    sessions: [
+      { id: 's-mac-1', title: '修复语音服务', projectId: 'p-dsh', machineId: '1000000020', state: 'RUNNING' },
+      { id: 's-mac-2', title: '同步图谱', projectId: 'p-nova', machineId: '1000000020', state: 'RUNNING' },
+      { id: 's-mac-3', title: '日常小助理', projectId: 'p-asst', machineId: '1000000020', state: 'RUNNING' },
+      { id: 's-mac-ana', title: '后台分析', projectId: 'p-ana', machineId: '1000000020', state: 'RUNNING' },
+      { id: 's-mac-idle', title: '空闲历史', projectId: 'p-dsh', machineId: '1000000020', state: 'IDLE' },
+    ],
+    policy: { unifyDefaultAssistantPaths: true },
+  })
+
+  assert.equal(matched.remoteActiveTasks.length, 3, '应识别出 3 个正在执行的跨设备任务并忽略 .analysis-workspace')
+  assert.deepEqual(matched.remoteActiveTasks.map((t) => t.sessionId), ['s-mac-1', 's-mac-2', 's-mac-3'])
+  assert.equal(matched.remoteActiveTasks[0].project, 'dsh-assistant')
+  assert.equal(matched.remoteActiveTasks[2].project, '日常小助理', '小助理项目不应暴露 .assistant-workspace 名称')
+
+  // 2) PetReducer.syncRemoteTasks：3 个任务进入 WORKING 并行态 → 1 个完成弹完成通知 → 全部完成进入 SUCCESS → tick 回落 IDLE
+  let clock = 1_000_000
+  const reducer = new PetReducer({ focusDwellMs: 0, now: () => clock })
+
+  const m3 = reducer.syncRemoteTasks(matched.remoteActiveTasks, { viewedSessionId: null })
+  const stateMsg3 = [...m3].reverse().find((m) => m.kind === PetMessageKind.STATE)
+  assert.equal(stateMsg3?.state, PetState.WORKING, '3 个跨端任务运行时宠物应立即进入 WORKING 而非待机')
+  assert.equal(stateMsg3?.parallel?.running, 3)
+
+  // s-mac-1 结束，剩下 2 个继续跑：宠物保持 WORKING（2 个），同时弹出 s-mac-1 完成通知
+  clock += 5_000
+  const m2 = reducer.syncRemoteTasks(matched.remoteActiveTasks.slice(1), { viewedSessionId: null })
+  const stateMsg2 = [...m2].reverse().find((m) => m.kind === PetMessageKind.STATE)
+  const notice1 = m2.find((m) => m.kind === PetMessageKind.NOTICE && m.sessionId === 's-mac-1')
+  assert.equal(stateMsg2?.state, PetState.WORKING)
+  assert.equal(stateMsg2?.parallel?.running, 2)
+  assert.ok(notice1, '远端任务结束且不在前台查看时应弹出完成通知卡片')
+
+  // 剩下 2 个继续运行后全部结束（其中 s-mac-2 正在被用户查看，不弹通知；s-mac-3 弹通知）
+  clock += 5_000
+  const m0 = reducer.syncRemoteTasks([], { viewedSessionId: 's-mac-2' })
+  assert.ok(m0.some((m) => m.kind === PetMessageKind.NOTICE && m.sessionId === 's-mac-3'))
+  assert.equal(m0.some((m) => m.kind === PetMessageKind.NOTICE && m.sessionId === 's-mac-2'), false, '正在查看的远端会话完成不应重复弹通知')
+
+  clock += 3_000
+  const tickIdle = reducer.tick(clock)
+  const idleMsg = [...tickIdle].reverse().find((m) => m.kind === PetMessageKind.STATE)
+  assert.equal(idleMsg?.state, PetState.IDLE, '庆祝停留结束后应自动回到 IDLE')
+
+  // 3) 失联超时兜底：120s 无心跳静默回落 IDLE，不产生误报完成通知
+  clock += 1_000
+  reducer.syncRemoteTasks([{ sessionId: 's-stale', project: 'stale-proj', state: 'RUNNING' }], { viewedSessionId: null })
+  assert.equal(reducer.focus()?.state, PetState.WORKING)
+  clock += 125_000
+  const staleMsgs = reducer.tick(clock)
+  assert.equal(reducer.focus()?.state, PetState.IDLE)
+  assert.equal(staleMsgs.some((m) => m.kind === PetMessageKind.NOTICE), false, '失联超时回落不得发误报完成通知')
+
+  // 4) HTTP POST /config/remote-tasks 端点 + 点击完成后通过 __SCIVERSE_OPEN_SESSION__ 直开远端业务会话
+  const syncedPayloads = []
+  const handler = createConfigHandler(
+    createMemoryScope({}),
+    () => ({ syncRemoteTasks: (tasks) => { syncedPayloads.push(tasks); return tasks.length } }),
+    silentLogger,
+  )
+  const server = createServer((req, res) => { void handler(req, res) })
+  try {
+    await new Promise((r) => server.listen(0, '127.0.0.1', r))
+    const { port } = server.address()
+    const res = await fetch(`http://127.0.0.1:${port}${REMOTE_TASKS_ENDPOINT}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ tasks: matched.remoteActiveTasks }),
+    })
+    assert.equal(res.status, 200)
+    const body = await res.json()
+    assert.equal(body.count, 3)
+    assert.equal(syncedPayloads[0].length, 3)
+  } finally {
+    await new Promise((r) => server.close(r))
+  }
+
+  // 点击远端业务任务完成气泡：即使该会话不是小助理会话，也能命中 rememberRemoteTaskSessions 并走 __SCIVERSE_OPEN_SESSION__
+  const scvOpened = []
+  clientMod.__window.__SCIVERSE_OPEN_SESSION__ = (payload) => { scvOpened.push(payload); return Promise.resolve() }
+  workbenchBridge.rememberRemoteTaskSessions(matched.remoteActiveTasks)
+  openSciverseOrLocalSession({ get: () => null }, { sessionId: 's-mac-1', remoteMachine: true }, { allowWorkbenchFallback: false })
+  assert.equal(scvOpened.length, 1)
+  assert.equal(scvOpened[0].id, 's-mac-1')
+  assert.equal(scvOpened[0].machineId, '1000000020')
+  assert.equal(scvOpened[0].local, false)
+})
+
 

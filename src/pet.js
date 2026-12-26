@@ -57,6 +57,8 @@ export function mountPet({
   // 最近同步到原生端的小助理会话列表快照（用于 helper 重启补发与菜单展示）
   let assistantSessions = null
   let assistantSessionsSignature = ''
+  // 记录已知跨设备远端任务会话 ID，用于点击其完成通知时透传 remoteMachine 走星河启智跨端打开
+  const knownRemoteTaskIds = new Set()
   /**
    * 这一次 ready 是不是"进程刚起来的那一次"。
    *
@@ -416,6 +418,13 @@ export function mountPet({
               forceOpenTab: true,
               ...(matchedAssistant.remoteMachine ? { remoteMachine: true } : {}),
             })
+          } else if (knownRemoteTaskIds.has(target)) {
+            enqueueCommand({
+              kind: 'open-session',
+              sessionId: target,
+              remoteMachine: true,
+              forceOpenTab: true,
+            })
           } else {
             openSession(target)
           }
@@ -715,6 +724,32 @@ export function mountPet({
 
     /** 同步小助理多对话列表给原生悬浮窗（右键快捷打开 / 快速回复菜单）。 */
     syncAssistantSessions: (payload) => syncAssistantSessions(payload),
+
+    /** 同步星河启智跨设备（如 Mac / 云主机）正在运行的任务状态，使本机桌面宠物实时显示进行中与完成通知。 */
+    syncRemoteTasks(tasks = []) {
+      const list = Array.isArray(tasks) ? tasks : []
+      for (const item of list) {
+        const sid = String(item?.sessionId ?? item?.id ?? '').trim()
+        if (sid) {
+          knownRemoteTaskIds.add(sid)
+          if (knownRemoteTaskIds.size > 200) {
+            const oldest = knownRemoteTaskIds.values().next().value
+            if (oldest) knownRemoteTaskIds.delete(oldest)
+          }
+        }
+      }
+      if (!reducer) return 0
+      try {
+        const messages = reducer.syncRemoteTasks(list, { viewedSessionId })
+        if (process) {
+          for (const message of messages) process.send(message)
+        }
+        return list.length
+      } catch (error) {
+        logger.warn?.(`dsh-assistant: 同步跨端运行任务状态失败: ${errorText(error)}`)
+        return 0
+      }
+    },
 
     /** 透传工作台/外部轻量通知到宠物气泡（纯展示，不做模型总结）。 */
     pushNotice(payload) {

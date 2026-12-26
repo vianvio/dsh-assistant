@@ -41,6 +41,9 @@ export const CONFIG_ENDPOINT = '/plugins/dsh-assistant/config'
 /** 「用户看了某个会话」的上报路径。 */
 export const VIEWED_ENDPOINT = `${CONFIG_ENDPOINT}/viewed`
 
+/** 客户端同步星河启智跨设备运行任务状态的路径。 */
+export const REMOTE_TASKS_ENDPOINT = `${CONFIG_ENDPOINT}/remote-tasks`
+
 /** 客户端长轮询取命令的路径。 */
 export const PENDING_ENDPOINT = `${CONFIG_ENDPOINT}/pending`
 
@@ -276,6 +279,11 @@ export function createConfigHandler(settings, petHandle, logger = console, optio
 
     if (req.method === 'POST' && path === VIEWED_ENDPOINT) {
       await handleViewed(req, res, petHandle, rejects)
+      return
+    }
+
+    if (req.method === 'POST' && path === REMOTE_TASKS_ENDPOINT) {
+      await handleRemoteTasks(req, res, petHandle, rejects)
       return
     }
 
@@ -531,6 +539,18 @@ async function handleViewed(req, res, petHandle, rejects) {
     }
     const cleared = petHandle?.()?.viewed?.(sessionId) ?? 0
     jsonResponse(res, 200, { sessionId, cleared })
+  } catch (error) {
+    rejects?.reject(req, 400, messageOf(error))
+    jsonResponse(res, 400, { error: messageOf(error) })
+  }
+}
+
+async function handleRemoteTasks(req, res, petHandle, rejects) {
+  try {
+    const body = await readJsonBody(req, 64 * 1024)
+    const tasks = Array.isArray(body?.tasks) ? body.tasks : []
+    const count = petHandle?.()?.syncRemoteTasks?.(tasks) ?? 0
+    jsonResponse(res, 200, { count })
   } catch (error) {
     rejects?.reject(req, 400, messageOf(error))
     jsonResponse(res, 400, { error: messageOf(error) })

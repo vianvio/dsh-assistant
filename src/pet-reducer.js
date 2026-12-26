@@ -61,6 +61,8 @@ const CHILD_WORK_KINDS = new Set([
  * 那就永远等不到 end，父会话会被永久钉在"进行中"。所以给一个静默窗口兜底。
  */
 const CHILD_STALE_MS = 10 * 60 * 1000
+/** 跨设备远端任务心跳静默多久自动回落（防止客户端关闭后宠物永久卡在 WORKING）。 */
+const REMOTE_TASK_STALE_MS = 120 * 1000
 
 /**
  * 每个父会话最多记多少个子会话（超出丢最旧的）。
@@ -182,6 +184,8 @@ export class PetReducer {
     this.childSessions = new Map()
     /** 每个父会话上次整理子表（剔静默过期项）的时刻 */
     this.childPrunedAt = new Map()
+    /** 由星河启智客户端上报的跨设备远端运行中任务 ID 集合（绝不覆盖本机实时 session/event 持有的会话）。 */
+    this.remoteTaskIds = new Set()
     this.clock = 0
     this.lastSignature = undefined
   }
@@ -206,6 +210,11 @@ export class PetReducer {
   handle(session, event, { viewedSessionId } = {}) {
     const normalized = normalize(event)
     if (!normalized) return []
+    const sid = sessionId(session)
+    if (sid && this.remoteTaskIds.has(sid)) {
+      // 本机事件总线开始产出该会话的真实事件时，立即将所有权交还本机状态机
+      this.remoteTaskIds.delete(sid)
+    }
     const subagent = isSubagent(session)
     // 子会话默认不占一格，但要把"我还在跑"记到父会话头上
     if (subagent && !this.includeSubagents) return this.#trackChild(session, normalized)
@@ -390,16 +399,166 @@ export class PetReducer {
     }))
   }
 
+  /**
+   * 同步星河启智跨设备（如 Mac / 云主机）正在执行的任务快照，
+   * 让当前端（如 Windows）的桌面宠物实时反映所有在跑任务数量、状态并在结束时弹出可点击的完成通知。
+   * 绝不干扰或覆盖本机已通过 session/event 跟踪的本地会话。
+   */
+  syncRemoteTasks(tasks = [], { viewedSessionId } = {}) {
+    const now = this.now()
+    const list = Array.isArray(tasks) ? tasks.slice(0, 32) : []
+    const nextIds = new Set()
+    const messages = []
+
+    const driveRemoteEvent = (session, rawEvent) => {
+      const normalized = normalize(rawEvent)
+      if (!normalized) return
+      const evicted = this.#drainEvictions()
+      const entry = this.#entry(session, false)
+      entry.touchedAt = ++this.clock
+      entry.project = rawEvent?.data?.projectName || entry.project
+      entry.remote = true
+      entry.remoteLastSeenAt = now
+
+      const outcome = entry.machine.consume(normalized, now)
+      if (!outcome.changed) {
+        messages.push(...evicted)
+        return
+      }
+
+      messages.push(...evicted, ...this.#render())
+      const isFocus = this.#focus() === entry
+
+      if (outcome.pulse && isFocus) {
+        messages.push(createMessage(PetMessageKind.PULSE, {
+          state: outcome.pulse.state,
+          ttlMs: outcome.pulse.holdMs ?? HOLD_MS[outcome.pulse.state] ?? 2000,
+          message: machineMessage(entry.machine),
+          resumeState: PetState.IDLE,
+        }))
+      }
+
+      if (outcome.pulse
+        && !(outcome.pulse.state === PetState.SUCCESS && entry.machine.id === viewedSessionId)) {
+        const state = outcome.pulse.state
+        const copy = noticeCopy(state, {
+          project: entry.project,
+          detail: entry.machine.task ?? machineStage(entry.machine),
+        })
+        const notice = {
+          id: `${entry.machine.id}:${this.clock}`,
+          sessionId: entry.machine.id,
+          project: entry.project ?? '会话',
+          state,
+          title: copy.title,
+          detail: copy.detail,
+          createdAt: now,
+        }
+        messages.push(...this.#rememberNotice(entry, notice))
+      }
+
+      if (outcome.changed && outcome.from !== undefined && outcome.from !== PetState.WAITING
+        && outcome.state === PetState.WAITING) {
+        const copy = noticeCopy(PetState.WAITING, {
+          project: entry.project,
+          detail: machineStage(entry.machine),
+        })
+        const notice = {
+          id: `${entry.machine.id}${WAITING_NOTICE_SUFFIX}`,
+          sessionId: entry.machine.id,
+          project: entry.project ?? '会话',
+          state: PetState.WAITING,
+          title: copy.title,
+          detail: copy.detail,
+          createdAt: now,
+        }
+        messages.push(...this.#rememberNotice(entry, notice))
+      }
+
+      if (outcome.changed && outcome.from === PetState.WAITING && outcome.state !== PetState.WAITING) {
+        messages.push(...this.#clearWaitingNotice(entry, 'resolved'))
+      }
+    }
+
+    for (const raw of list) {
+      const sid = String(raw?.sessionId ?? raw?.id ?? '').trim()
+      if (!sid) continue
+      // 本机实时事件流正在跟踪该会话时，绝不越权覆盖
+      if (this.projects.has(sid) && !this.remoteTaskIds.has(sid)) continue
+
+      nextIds.add(sid)
+      this.remoteTaskIds.add(sid)
+      const label = String(raw?.project || raw?.title || '跨端任务').trim().slice(0, 48) || '跨端任务'
+      const taskState = String(raw?.state ?? 'RUNNING').toUpperCase()
+      const syntheticSession = { header: { id: sid }, id: sid }
+      const entry = this.#entry(syntheticSession, false)
+      entry.project = label
+      entry.remote = true
+      entry.remoteLastSeenAt = now
+
+      if (taskState === 'WAITING') {
+        if (entry.machine.state !== PetState.WAITING) {
+          driveRemoteEvent(syntheticSession, { type: 'approval/asked', data: { projectName: label } })
+        }
+      } else {
+        if (entry.machine.state === PetState.WAITING) {
+          driveRemoteEvent(syntheticSession, { type: 'approval/decided', data: { projectName: label } })
+        }
+        if (!ACTIVE_STATES.has(entry.machine.state)) {
+          driveRemoteEvent(syntheticSession, { type: 'turn/start', data: { projectName: label } })
+          driveRemoteEvent(syntheticSession, { type: 'tool/call', data: { name: 'remote_task', projectName: label } })
+        } else if (entry.machine.state === PetState.THINKING) {
+          driveRemoteEvent(syntheticSession, { type: 'tool/call', data: { name: 'remote_task', projectName: label } })
+        } else {
+          entry.machine.updatedAt = now
+        }
+      }
+    }
+
+    for (const prevSid of [...this.remoteTaskIds]) {
+      if (nextIds.has(prevSid)) continue
+      this.remoteTaskIds.delete(prevSid)
+      const entry = this.projects.get(prevSid)
+      if (!entry || !ACTIVE_STATES.has(entry.machine.state)) continue
+      driveRemoteEvent(
+        { header: { id: prevSid }, id: prevSid },
+        { type: 'turn/end', data: { reason: { kind: 'completed' }, projectName: entry.project } },
+      )
+    }
+
+    messages.push(...this.#render())
+    return messages
+  }
+
   /** 计时器驱动：让 SUCCESS/ERROR 这类停留态到点回落（宿主每秒调一次即可）。 */
   tick(now = this.now()) {
     let changed = false
+    const extraMessages = []
     for (const entry of this.projects.values()) {
       if (entry.machine.tick(now)) changed = true
+    }
+    // 远端任务上报失联兜底（超过 120s 无心跳静默回落，绝不发误报完成通知）
+    for (const sid of [...this.remoteTaskIds]) {
+      const entry = this.projects.get(sid)
+      if (!entry) {
+        this.remoteTaskIds.delete(sid)
+        continue
+      }
+      if (now - (entry.remoteLastSeenAt ?? 0) >= REMOTE_TASK_STALE_MS) {
+        this.remoteTaskIds.delete(sid)
+        if (entry.machine.state === PetState.WAITING) {
+          extraMessages.push(...this.#clearWaitingNotice(entry, 'stale'))
+        }
+        if (ACTIVE_STATES.has(entry.machine.state)) {
+          const aborted = normalize({ type: 'turn/end', data: { reason: { kind: 'aborted' } } })
+          if (aborted && entry.machine.consume(aborted, now).changed) changed = true
+        }
+      }
     }
     // 顺带让"子会话静默过期"能自愈：不重算的话，父会话会一直显示进行中，
     // 直到下一条事件到来。#render 自己按签名去重，重复调用不会刷屏。
     this.#pruneChildSessions()
-    const messages = this.#render()
+    const messages = [...extraMessages, ...this.#render()]
     if (!changed && messages.length === 0) return []
     return messages
   }
