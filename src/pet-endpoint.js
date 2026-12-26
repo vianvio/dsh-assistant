@@ -313,6 +313,7 @@ export function createConfigHandler(settings, petHandle, logger = console, optio
         fields: fieldMetadata(),
         storage: storageOf(settings),
         activeSkin: activeSkinSummary(skinManager, settings),
+        remoteSync: handle?.remoteSyncStatus?.() ?? null,
         envOverride: Boolean(process.env.DSH_ASSISTANT_ASSET_ROOT),
       })
       return
@@ -549,7 +550,8 @@ async function handleRemoteTasks(req, res, petHandle, rejects) {
   try {
     const body = await readJsonBody(req, 64 * 1024)
     const tasks = Array.isArray(body?.tasks) ? body.tasks : []
-    const count = petHandle?.()?.syncRemoteTasks?.(tasks) ?? 0
+    const meta = body?.meta && typeof body.meta === 'object' ? body.meta : null
+    const count = petHandle?.()?.syncRemoteTasks?.(tasks, meta) ?? 0
     jsonResponse(res, 200, { count })
   } catch (error) {
     rejects?.reject(req, 400, messageOf(error))

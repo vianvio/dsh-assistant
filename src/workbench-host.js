@@ -47,6 +47,9 @@ export function mountWorkbench(ctx, logger = console, options = {}) {
     ensureHiddenAssistantDir(routineWorkspaceDir, { logger })
   }
   let active
+  let activeStore
+  let lastPetSyncSig = ''
+  let lastPetSyncWriteAt = 0
   let stopped = false
   const effects = []
   const retirements = new Set()
@@ -156,6 +159,7 @@ export function mountWorkbench(ctx, logger = console, options = {}) {
         })
         disposeTools = registerWorkbenchTools(scope, localCore)
         active = localCore
+        activeStore = store
         localCore.start()
         logger?.info?.('dsh-assistant: 工作台 v2.0（nova-ddd）已就绪')
       } catch (error) {
@@ -163,6 +167,7 @@ export function mountWorkbench(ctx, logger = console, options = {}) {
         if (localCore) await localCore.stop().catch((c) => report('工作台初始化清理失败', c))
         store?.close()
         if (active === localCore) active = undefined
+        if (activeStore === store) activeStore = undefined
         report('工作台初始化失败', error)
       }
     })()
@@ -171,6 +176,7 @@ export function mountWorkbench(ctx, logger = console, options = {}) {
       if (retired) return
       retired = true
       if (active === localCore) active = undefined
+      if (activeStore === store) activeStore = undefined
       const job = ready.then(async () => {
         disposeTools?.()
         if (localCore) await localCore.stop()
@@ -210,6 +216,26 @@ export function mountWorkbench(ctx, logger = console, options = {}) {
 
   return {
     get core() { return active },
+    recordPetRemoteSync(status) {
+      if (!activeStore?.setMeta || !status || typeof status !== 'object') return false
+      try {
+        const sig = JSON.stringify({
+          count: status.count,
+          focusState: status.focusState,
+          taskIds: status.taskIds,
+          meta: status.meta ?? null,
+        })
+        const now = Date.now()
+        if (sig === lastPetSyncSig && now - lastPetSyncWriteAt < 60_000) return false
+        lastPetSyncSig = sig
+        lastPetSyncWriteAt = now
+        activeStore.setMeta('pet_remote_sync_status', status)
+        return true
+      } catch (err) {
+        logger?.debug?.(`dsh-assistant: 写入跨端同步状态失败: ${err?.message ?? String(err)}`)
+        return false
+      }
+    },
     async stop() {
       if (stopped) return
       stopped = true

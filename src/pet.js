@@ -42,6 +42,7 @@ export function mountPet({
   raiseWindow,
   isIgnoredSession = null,
   assistant = null,
+  onRemoteTasksSynced = null,
 } = {}) {
   if (!settings) throw new TypeError('mountPet 需要 settings 作用域（见 createSettingsScope）')
   const raise = raiseWindow ?? createWindowRaiser(logger)
@@ -59,6 +60,8 @@ export function mountPet({
   let assistantSessionsSignature = ''
   // 记录已知跨设备远端任务会话 ID，用于点击其完成通知时透传 remoteMachine 走星河启智跨端打开
   const knownRemoteTaskIds = new Set()
+  let lastRemoteSyncStatus = null
+  let lastRemoteSyncCount = -1
   /**
    * 这一次 ready 是不是"进程刚起来的那一次"。
    *
@@ -726,7 +729,7 @@ export function mountPet({
     syncAssistantSessions: (payload) => syncAssistantSessions(payload),
 
     /** 同步星河启智跨设备（如 Mac / 云主机）正在运行的任务状态，使本机桌面宠物实时显示进行中与完成通知。 */
-    syncRemoteTasks(tasks = []) {
+    syncRemoteTasks(tasks = [], meta = null) {
       const list = Array.isArray(tasks) ? tasks : []
       for (const item of list) {
         const sid = String(item?.sessionId ?? item?.id ?? '').trim()
@@ -738,18 +741,57 @@ export function mountPet({
           }
         }
       }
-      if (!reducer) return 0
+      const recordStatus = (focusState) => {
+        const cleanMeta = meta && typeof meta === 'object'
+          ? {
+            source: typeof meta.source === 'string' ? meta.source.slice(0, 32) : undefined,
+            meshAvailable: typeof meta.meshAvailable === 'boolean' ? meta.meshAvailable : undefined,
+            localMachineId: typeof meta.localMachineId === 'string' ? meta.localMachineId.slice(0, 40) : undefined,
+            totalMeshSessions: Number.isFinite(Number(meta.totalMeshSessions)) ? Number(meta.totalMeshSessions) : undefined,
+            meshActiveCount: Number.isFinite(Number(meta.meshActiveCount)) ? Number(meta.meshActiveCount) : undefined,
+            domActiveCount: Number.isFinite(Number(meta.domActiveCount)) ? Number(meta.domActiveCount) : undefined,
+            remoteAssistantCount: Number.isFinite(Number(meta.remoteAssistantCount)) ? Number(meta.remoteAssistantCount) : undefined,
+            lastError: typeof meta.lastError === 'string' && meta.lastError ? meta.lastError.slice(0, 160) : undefined,
+          }
+          : null
+        lastRemoteSyncStatus = {
+          updatedAt: new Date().toISOString(),
+          count: list.length,
+          taskIds: list.map((item) => String(item?.sessionId ?? item?.id ?? '').trim()).filter(Boolean).slice(0, 12),
+          focusState: focusState ?? null,
+          ...(cleanMeta ? { meta: cleanMeta } : {}),
+        }
+        try {
+          onRemoteTasksSynced?.(lastRemoteSyncStatus)
+        } catch (err) {
+          logger.debug?.(`dsh-assistant: 记录跨端任务同步状态失败: ${errorText(err)}`)
+        }
+      }
+      if (!reducer) {
+        recordStatus(null)
+        return 0
+      }
       try {
         const messages = reducer.syncRemoteTasks(list, { viewedSessionId })
         if (process) {
           for (const message of messages) process.send(message)
         }
+        const focusState = reducer.focus()?.state ?? null
+        if (list.length !== lastRemoteSyncCount) {
+          lastRemoteSyncCount = list.length
+          logger.info?.(`dsh-assistant: 跨设备任务同步 count=${list.length} focus=${focusState ?? 'IDLE'} source=${meta?.source ?? 'unknown'}`)
+        }
+        recordStatus(focusState)
         return list.length
       } catch (error) {
         logger.warn?.(`dsh-assistant: 同步跨端运行任务状态失败: ${errorText(error)}`)
+        recordStatus(reducer?.focus?.()?.state ?? null)
         return 0
       }
     },
+
+    /** 最近一次跨端任务同步摘要（供配置端点与诊断查看）。 */
+    remoteSyncStatus: () => lastRemoteSyncStatus,
 
     /** 透传工作台/外部轻量通知到宠物气泡（纯展示，不做模型总结）。 */
     pushNotice(payload) {

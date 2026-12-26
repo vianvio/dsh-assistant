@@ -221,6 +221,7 @@ export class PetReducer {
 
     const evicted = this.#drainEvictions()
     const entry = this.#entry(session, subagent)
+    entry.remote = false
     entry.touchedAt = ++this.clock
     entry.project = projectName(session, event) ?? entry.project
 
@@ -483,8 +484,9 @@ export class PetReducer {
     for (const raw of list) {
       const sid = String(raw?.sessionId ?? raw?.id ?? '').trim()
       if (!sid) continue
-      // 本机实时事件流正在跟踪该会话时，绝不越权覆盖
-      if (this.projects.has(sid) && !this.remoteTaskIds.has(sid)) continue
+      // 本机实时事件流正在跟踪该会话时，绝不越权覆盖；已由远端托管过的会话可跨多轮继续更新
+      const existing = this.projects.get(sid)
+      if (existing && !existing.remote && !this.remoteTaskIds.has(sid)) continue
 
       nextIds.add(sid)
       this.remoteTaskIds.add(sid)

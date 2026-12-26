@@ -800,4 +800,147 @@ test('跨设备运行中任务同步至桌面宠物：3 个远端任务实时显
   assert.equal(scvOpened[0].local, false)
 })
 
+test('跨设备双源融合与多轮复用：侧边栏 DOM ongoing/warning 零延迟融合、缺失 localMachineId 兜底、同一远端会话二轮重跑不再被锁死', async () => {
+  const clientMod = loadClientModule()
+  const {
+    matchSciverseUnifiedCatalog,
+    fetchSciverseMeshCatalog,
+    scanSidebarActiveTasks,
+    fuseActiveTasks,
+  } = clientMod.__test
+
+  // 1) localMachineId 与 localSessionIds 均缺失时：仍能靠 OS 差异/CLOUD 识别跨端小助理会话与运行中任务
+  const fallbackMatched = matchSciverseUnifiedCatalog({
+    localMachineId: '',
+    localSessionIds: null,
+    currentOs: 'Windows',
+    machines: [
+      { id: '1000000020', name: 'ViandeMacBook-Pro.local', os: 'Darwin' },
+      { id: '1000000041', name: 'WIN-6M7RSFKGFKI', os: 'Windows_NT' },
+    ],
+    projects: [
+      { id: 'p-asst-mac', name: '.assistant-workspace', machineId: '1000000020', projectType: 'LOCAL' },
+      { id: 'p-cloud', name: 'cloud-exp', projectType: 'CLOUD' },
+    ],
+    sessions: [
+      { id: 's-mac-asst', title: 'Mac日常', projectId: 'p-asst-mac', machineId: '1000000020', state: 'IDLE' },
+      { id: 's-cloud-run', title: '云端训练', projectId: 'p-cloud', projectType: 'CLOUD', state: 'RUNNING' },
+      { id: 's-mac-run', title: '修复语音', projectId: 'p-asst-mac', machineId: '1000000020', state: 'RUNNING' },
+    ],
+    policy: { unifyDefaultAssistantPaths: true },
+  })
+  assert.equal(fallbackMatched.remoteSessions.length, 2, '缺失 localMachineId 时应按 OS 差异识别 Mac 小助理对话')
+  assert.equal(fallbackMatched.remoteActiveTasks.length, 2, '应识别出 CLOUD 与 Mac 两个运行中任务')
+
+  // 2) fetchSciverseMeshCatalog 在 meshMembershipStatus 缺 machineId 时回退 localWorkspaceStatus
+  const enc = (obj) => new TextEncoder().encode(JSON.stringify(obj))
+  const mockStreams = new Map()
+  let seq = 0
+  const openMock = (payload) => {
+    const requestId = `req-${++seq}`
+    mockStreams.set(requestId, [enc(payload)])
+    return Promise.resolve({ requestId, status: 200 })
+  }
+  const cat = await fetchSciverseMeshCatalog({
+    sciverseNativeMesh: {
+      listMachines: () => openMock({ items: [{ id: '1000000041', name: 'WIN-6M7RSFKGFKI', os: 'Windows_NT' }] }),
+      listProjects: () => openMock({ items: [] }),
+      listSessions: () => openMock({ items: [] }),
+      read: (id) => {
+        const q = mockStreams.get(id) ?? []
+        if (q.length > 0) return Promise.resolve({ done: false, bytes: q.shift() })
+        return Promise.resolve({ done: true, bytes: new Uint8Array() })
+      },
+      cancel: () => Promise.resolve(),
+    },
+    sciverseProduct: {
+      meshMembershipStatus: () => Promise.resolve({ ok: true, leftMesh: false }),
+      localWorkspaceStatus: () => Promise.resolve({ ok: true, leftMesh: false, machineId: '1000000041', machineName: 'WIN-6M7RSFKGFKI' }),
+    },
+  })
+  assert.equal(cat.localMachineId, '1000000041')
+  assert.equal(cat.localMachineName, 'WIN-6M7RSFKGFKI')
+
+  // 3) 侧边栏 DOM 扫描 + 双源融合（含跳过 .analysis-workspace 与归档行、以及 DOM 确认结束后立即收口）
+  const makeRow = ({ key, title = '', state = '', archived = false }) => ({
+    className: archived ? 'sessionRow archived' : 'sessionRow',
+    textContent: title,
+    getAttribute: (name) => {
+      if (name === 'data-row-key') return key
+      if (name === 'aria-description') return archived ? '已归档' : null
+      return null
+    },
+    querySelector: (sel) => {
+      if (sel.includes('title')) return { textContent: title }
+      if (sel === '[data-state="ongoing"]') return state === 'ongoing' ? { tag: 'span' } : null
+      if (sel === '[data-state="warning"]') return state === 'warning' ? { tag: 'span' } : null
+      return null
+    },
+  })
+  const mockDoc = {
+    querySelectorAll: () => [
+      makeRow({ key: 'workspace:ws-dao', title: 'dao-ai' }),
+      makeRow({ key: 'session:s-dom-1', title: '修图任务', state: 'ongoing' }),
+      makeRow({ key: 'session:s-dom-wait', title: '等待审批', state: 'warning' }),
+      makeRow({ key: 'session:s-dom-done', title: '已完成会话', state: '' }),
+      makeRow({ key: 'session:s-dom-arch', title: '归档会话', state: 'ongoing', archived: true }),
+      makeRow({ key: 'workspace:ws-ana', title: '.analysis-workspace' }),
+      makeRow({ key: 'session:s-ana-1', title: '后台分析', state: 'ongoing' }),
+    ],
+  }
+  const domScan = scanSidebarActiveTasks(mockDoc)
+  assert.deepEqual(
+    domScan.activeTasks.map((t) => [t.sessionId, t.state, t.project]),
+    [
+      ['s-dom-1', 'RUNNING', 'dao-ai'],
+      ['s-dom-wait', 'WAITING', 'dao-ai'],
+    ],
+  )
+  assert.equal(domScan.idleSessionIds.has('s-dom-done'), true)
+
+  const fused = fuseActiveTasks({
+    meshTasks: [
+      { sessionId: 's-dom-done', project: 'dao-ai', state: 'RUNNING' }, // DOM 已无 ongoing，应立刻收口
+      { sessionId: 's-dom-wait', project: 'dao-ai', state: 'RUNNING' }, // DOM 提示 warning，应升级 WAITING
+      { sessionId: 's-mesh-hidden', project: 'dsh-assistant', state: 'RUNNING' }, // 折叠不在 DOM，保留 Mesh
+    ],
+    domScan,
+  })
+  assert.deepEqual(
+    fused.map((t) => [t.sessionId, t.state]),
+    [
+      ['s-dom-wait', 'WAITING'],
+      ['s-mesh-hidden', 'RUNNING'],
+      ['s-dom-1', 'RUNNING'],
+    ],
+  )
+
+  // 4) PetReducer 多轮复用：远端会话完成一轮回到 IDLE 后，第二轮再次运行必须重新进入 WORKING；而本机事件流会话绝不被覆盖
+  let clock = 2_000_000
+  const reducer = new PetReducer({ focusDwellMs: 0, now: () => clock })
+  // 先跑一个真实本机事件流会话并回到 IDLE
+  reducer.handle({ header: { id: 's-local-win' } }, { type: 'turn/start' })
+  reducer.handle({ header: { id: 's-local-win' } }, { type: 'turn/end', data: { reason: { kind: 'aborted' } } })
+  assert.equal(reducer.focus()?.state, PetState.IDLE)
+
+  // 远端会话第 1 轮运行 -> 完成 -> 回到 IDLE
+  reducer.syncRemoteTasks([{ sessionId: 's-mac-multi', project: 'dao-ai', state: 'RUNNING' }], { viewedSessionId: null })
+  assert.equal(reducer.focus()?.state, PetState.WORKING)
+  clock += 4_000
+  reducer.syncRemoteTasks([], { viewedSessionId: null })
+  clock += 3_000
+  reducer.tick(clock)
+  assert.equal(reducer.focus()?.state, PetState.IDLE)
+
+  // 远端会话第 2 轮再次运行（此前曾因 projects.has(sid) 误锁死！）+ 尝试混入本机会话 s-local-win
+  clock += 1_000
+  const mRound2 = reducer.syncRemoteTasks([
+    { sessionId: 's-mac-multi', project: 'dao-ai', state: 'RUNNING' },
+    { sessionId: 's-local-win', project: 'local-proj', state: 'RUNNING' },
+  ], { viewedSessionId: null })
+  const round2State = [...mRound2].reverse().find((m) => m.kind === PetMessageKind.STATE)
+  assert.equal(round2State?.state, PetState.WORKING, '同一远端会话第 2 轮运行时必须能重新进入 WORKING')
+  assert.equal(reducer.roster().filter((r) => r.active).length, 1, '本机实时事件流托管过的会话不得被远端快照覆盖')
+})
+
 

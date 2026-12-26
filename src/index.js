@@ -70,6 +70,7 @@ export async function apply(ctx, config = {}) {
         createSession: (opts) => workbench.core?.createAssistantSession?.(opts),
         quickReply: (opts) => workbench.core?.quickReplyAssistantSession?.(opts),
       },
+      onRemoteTasksSynced: (status) => { workbench.recordPetRemoteSync?.(status) },
       isIgnoredSession: (session) => {
         const sid = session?.header?.id ?? session?.id
         if (sid && workbench.core?.isAnalysisSession?.(String(sid))) return true
