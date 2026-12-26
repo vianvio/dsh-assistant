@@ -133,6 +133,9 @@ export function createWorkbenchHandler(getCore, { archiveDir, logger = console }
       if (method === 'GET' && route === '/assistant-sessions') {
         return json(res, 200, await core.listAssistantSessions({ refresh: url.searchParams.get('refresh') === '1' }))
       }
+      if (method === 'POST' && route === '/assistant-sessions/remote-sync') {
+        return json(res, 200, core.syncRemoteAssistantSessions(await body().catch(() => ({}))))
+      }
       if (method === 'POST' && (route === '/assistant-sessions' || route === '/assistant-session/create')) {
         return json(res, 201, await core.createAssistantSession(await body().catch(() => ({}))))
       }

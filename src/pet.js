@@ -122,6 +122,9 @@ export function mountPet({
         blank: Boolean(item.blank),
         active: Boolean(item.active),
         recent: Boolean(item.recent),
+        remoteMachine: Boolean(item.remoteMachine),
+        ...(item.machineName ? { machineName: String(item.machineName).slice(0, 60) } : {}),
+        ...(item.platformLabel ? { platformLabel: String(item.platformLabel).slice(0, 32) } : {}),
       }))
     return {
       activeSessionId: typeof raw.activeSessionId === 'string' && raw.activeSessionId.trim()
@@ -262,7 +265,7 @@ export function mountPet({
     return clean.length > max ? `${clean.slice(0, max - 1)}…` : clean
   }
 
-  const handleOpenAssistantSession = async (requestedId = '', { preferRecent = false, silentUnavailable = false } = {}) => {
+  const handleOpenAssistantSession = async (requestedId = '', { preferRecent = false, silentUnavailable = false, forceOpenTab = false } = {}) => {
     try {
       let snap = normalizeAssistantSessions(assistant?.getSessions?.()) ?? assistantSessions
       let targetId = String(requestedId || '').trim()
@@ -295,6 +298,8 @@ export function mountPet({
         sessionId: targetId,
         assistantSession: true,
         blank: Boolean(meta?.blank),
+        ...(meta?.remoteMachine ? { remoteMachine: true } : {}),
+        ...(forceOpenTab ? { forceOpenTab: true } : {}),
       })
       if (!raise()) logger.debug?.('dsh-assistant: 当前环境没有可抬起的 DSH 窗口')
     } catch (error) {
@@ -446,7 +451,7 @@ export function mountPet({
       // 单击宠物：触发「戳一下」动画，同时打开小助理最近会话窗口
       send(interactionMessage('poke', { seed: Date.now(), lines: activeSkin?.lines }))
       if (assistant) {
-        void handleOpenAssistantSession('', { preferRecent: true, silentUnavailable: true })
+        void handleOpenAssistantSession('', { preferRecent: true, silentUnavailable: true, forceOpenTab: true })
       }
       return
     }

@@ -18,7 +18,9 @@ import { fileURLToPath } from 'node:url'
 
 import { createMemoryStore } from '../src/workbench-memory-store.js'
 import { createWorkbenchCore } from '../src/workbench-core.js'
+import { createWorkbenchHandler, WORKBENCH_ENDPOINT } from '../src/workbench-endpoint.js'
 import { createCapture } from '../src/workbench-capture.js'
+import { createServer } from 'node:http'
 import { createWorkspacePickerAdapter, isDefaultExcludedWorkspacePath } from '../src/workbench-workspace-picker.js'
 import {
   HIDDEN_ANALYSIS_DIR_NAME,
@@ -38,7 +40,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url))
 const repoRoot = resolve(__dirname, '..')
 const silentLogger = { debug() {}, info() {}, warn() {}, error() {} }
 
-function loadClientModule() {
+function loadClientModule(extraWindow = {}) {
   const source = readFileSync(resolve(repoRoot, 'src/client.js'), 'utf8')
   const react = {
     Fragment: Symbol.for('react.fragment'),
@@ -53,15 +55,18 @@ function loadClientModule() {
     addEventListener: () => {},
     removeEventListener: () => {},
     focus: () => {},
+    ...extraWindow,
   }
   new Function('window', 'document', 'require', source)(windowObj, undefined, (id) => {
     if (id === 'react') return react
     throw new Error(`unexpected require: ${id}`)
   })
-  return loaded.factory((id) => {
+  const mod = loaded.factory((id) => {
     if (id === 'react') return react
     throw new Error(`unexpected require: ${id}`)
   })
+  mod.__window = windowObj
+  return mod
 }
 
 test('跨平台路径工具：混合 Mac/Windows 路径标准化、包含判断与 worktree/内部目录识别', () => {
@@ -463,3 +468,213 @@ test('工作区选择器过滤与客户端侧边栏 CSS 精准隐藏（含星河
   assert.ok(rulesMixedUngrouped.selectors.includes('[data-row-key="session:s-ungrouped-asst"]'))
   assert.equal(rulesMixedUngrouped.selectors.includes('[data-row-key="session:s-ungrouped-real"]'), false)
 })
+
+test('星河启智跨设备会话发现（Windows 侧发现 Mac 默认路径与自定义别名对话）、remote-sync 回传与直开跨端会话', async () => {
+  const clientMod = loadClientModule()
+  const {
+    workbenchBridge,
+    fetchSciverseMeshCatalog,
+    matchSciverseUnifiedCatalog,
+    openSciverseOrLocalSession,
+  } = clientMod.__test
+
+  // 1) 模拟星河启智桌面端 window.sciverseNativeMesh 分块流式返回（Windows 机 1000000041 视角看 Mac 机 1000000020）
+  const enc = new TextEncoder()
+  const streams = new Map()
+  let nextReq = 1
+  const makeStreamResp = (payload) => {
+    const requestId = `req-${nextReq++}`
+    const bytes = enc.encode(JSON.stringify(payload))
+    const mid = Math.ceil(bytes.length / 2)
+    streams.set(requestId, [bytes.slice(0, mid), bytes.slice(mid)])
+    return Promise.resolve({ requestId, status: 200, contentType: 'application/json' })
+  }
+
+  const fakeEnv = {
+    sciverseProduct: {
+      async meshMembershipStatus() {
+        return { leftMesh: false, machineId: '1000000041' }
+      },
+    },
+    sciverseNativeMesh: {
+      listMachines: () => makeStreamResp({
+        items: [
+          { id: '1000000020', name: 'ViandeMacBook-Pro.local', os: 'Darwin', status: 'ONLINE' },
+          { id: '1000000041', name: 'WIN-6M7RSFKGFKI', os: 'Windows_NT', status: 'ONLINE' },
+        ],
+      }),
+      listProjects: () => makeStreamResp({
+        items: [
+          { id: 'project-mac-asst', name: '.assistant-workspace', projectType: 'LOCAL', machineId: '1000000020' },
+          { id: 'project-mac-custom', name: 'mac-special-chat', projectType: 'LOCAL', machineId: '1000000020' },
+          { id: 'project-mac-biz', name: 'dsh-assistant', projectType: 'LOCAL', machineId: '1000000020' },
+          { id: 'project-mac-wt', name: 'tk_b1c1c10bd523', projectType: 'LOCAL', machineId: '1000000020' },
+          { id: 'project-win-asst', name: '.assistant-workspace', projectType: 'LOCAL', machineId: '1000000041' },
+        ],
+      }),
+      listSessions: () => makeStreamResp({
+        items: [
+          {
+            id: 'session-mac-default-1',
+            title: 'Mac 日常小助理',
+            projectId: 'project-mac-asst',
+            machineId: '1000000020',
+            projectType: 'LOCAL',
+            state: 'IDLE',
+            blank: false,
+            updatedAt: '2026-12-26T06:10:00.000Z',
+          },
+          {
+            id: 'session-mac-custom-1',
+            title: 'Mac 别名小助理',
+            projectId: 'project-mac-custom',
+            machineId: '1000000020',
+            projectType: 'LOCAL',
+            state: 'IDLE',
+            blank: false,
+            updatedAt: '2026-12-26T05:50:00.000Z',
+          },
+          {
+            id: 'session-mac-biz-1',
+            title: '业务代码调试',
+            projectId: 'project-mac-biz',
+            machineId: '1000000020',
+            projectType: 'LOCAL',
+            state: 'IDLE',
+            blank: false,
+            updatedAt: '2026-12-26T06:20:00.000Z',
+          },
+          {
+            id: 'session-win-local-blank',
+            title: '小助理',
+            projectId: 'project-win-asst',
+            machineId: '1000000041',
+            projectType: 'LOCAL',
+            state: 'IDLE',
+            blank: true,
+            updatedAt: '2026-12-26T06:30:00.000Z',
+          },
+        ],
+      }),
+      async read(reqId) {
+        const q = streams.get(reqId)
+        if (!q || q.length === 0) return { done: true }
+        return { done: false, bytes: q.shift() }
+      },
+      async cancel(reqId) {
+        streams.delete(reqId)
+      },
+    },
+  }
+
+  const catalog = await fetchSciverseMeshCatalog(fakeEnv)
+  assert.equal(catalog.localMachineId, '1000000041')
+  assert.equal(catalog.projects.length, 5)
+  assert.equal(catalog.sessions.length, 4)
+
+  const matched = matchSciverseUnifiedCatalog({
+    ...catalog,
+    localSessionIds: new Set(['session-win-local-blank']),
+    policy: {
+      unifyDefaultAssistantPaths: true,
+      explicitAliasPaths: ['/Users/vian/mac-special-chat'],
+      assistantPaths: ['C:\\Users\\Administrator\\sciverse\\profiles\\desktop\\dsh-assistant\\.assistant-workspace', '/Users/vian/mac-special-chat'],
+      hiddenProjectIds: [],
+    },
+  })
+
+  assert.deepEqual(
+    matched.remoteSessions.map((s) => s.sessionId),
+    ['session-mac-default-1', 'session-mac-custom-1'],
+    'Windows 应同时发现 Mac 默认 .assistant-workspace 与别名路径下的跨端对话，并过滤业务与本机会话',
+  )
+  assert.equal(matched.remoteSessions[0].platformLabel, 'macOS')
+  assert.equal(matched.remoteSessions[0].machineName, 'ViandeMacBook-Pro.local')
+  assert.equal(matched.remoteSessions[0].remoteMachine, true)
+  assert.ok(matched.hiddenProjectIds.includes('project-mac-asst'))
+  assert.ok(matched.hiddenProjectIds.includes('project-mac-custom'))
+  assert.ok(matched.hiddenProjectIds.includes('project-mac-wt'))
+  assert.equal(matched.hiddenProjectIds.includes('project-mac-biz'), false)
+
+  // 2) 通过 HTTP POST /assistant-sessions/remote-sync 回传后端：合并到统一快照，且 Mac 非空对话成为 recentSessionId
+  const tmp = mkdtempSync(join(tmpdir(), 'dsh-remote-sync-'))
+  const winDefaultDir = join(tmp, HIDDEN_ASSISTANT_DIR_NAME)
+  const store = createMemoryStore({ filePath: ':memory:', logger: silentLogger })
+  const localCreated = []
+  const core = createWorkbenchCore({
+    ctx: {
+      sessionController: {
+        async create({ cwd } = {}) {
+          const sid = 'session-win-local-blank'
+          localCreated.push({ sid, cwd })
+          return { sessionId: sid }
+        },
+        async rename() {},
+      },
+      sessionQuery: {
+        async listSessions() {
+          return localCreated.map((x) => ({ header: { id: x.sid, cwd: x.cwd, createdAt: Date.now() }, blank: true }))
+        },
+      },
+    },
+    store,
+    defaultAssistantWorkspace: winDefaultDir,
+    orchestrator: false,
+    dailyTodo: false,
+    rsi: false,
+    sandbox: false,
+    cloudSync: false,
+    logger: silentLogger,
+  })
+  const handler = createWorkbenchHandler(() => core, { logger: silentLogger })
+  const server = createServer((req, res) => { void handler(req, res) })
+  try {
+    await core.ensureDedicatedSession()
+    await new Promise((r) => server.listen(0, '127.0.0.1', r))
+    const { port } = server.address()
+    const syncRes = await fetch(`http://127.0.0.1:${port}${WORKBENCH_ENDPOINT}/assistant-sessions/remote-sync`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sessions: matched.remoteSessions,
+        hiddenProjectIds: matched.hiddenProjectIds,
+      }),
+    })
+    assert.equal(syncRes.status, 200)
+    const syncedSnap = await syncRes.json()
+    assert.equal(syncedSnap.sessions.length, 3, '应合并 Windows 本机 1 条 + Mac 跨端 2 条')
+    assert.equal(syncedSnap.recentSessionId, 'session-mac-default-1', '最近活跃非空 Mac 对话应优于 Windows 空白会话成为 recentSessionId')
+    assert.ok(syncedSnap.hiddenWorkspacePolicy.hiddenProjectIds.includes('project-mac-asst'))
+
+    // 3) 客户端打开远端 Mac 会话应调用 window.__SCIVERSE_OPEN_SESSION__ 并切回对话视图；打开本机空白会话（戳一下 forceOpenTab）直开对话不进插件面板
+    const scvOpened = []
+    const localOpened = []
+    const panelCalls = []
+    clientMod.__window.__SCIVERSE_OPEN_SESSION__ = (payload) => { scvOpened.push(payload); return Promise.resolve() }
+    workbenchBridge.setRemoteAssistantSessions(matched.remoteSessions, matched.hiddenProjectIds)
+    const fakeCtx = {
+      get: (name) => {
+        if (name === 'uiWorkspace') return { openSession: (id) => localOpened.push(id) }
+        if (name === 'layout') return { selectPanel: (id) => panelCalls.push(id) }
+        if (name === 'sessions') return { list: { getSnapshot: () => ({ byId: { 'session-win-local-blank': { id: 'session-win-local-blank', blank: true } } }) } }
+        return null
+      },
+    }
+    // 打开远端 Mac 会话
+    openSciverseOrLocalSession(fakeCtx, { sessionId: 'session-mac-default-1', remoteMachine: true }, { allowWorkbenchFallback: false })
+    assert.equal(scvOpened.length, 1)
+    assert.equal(scvOpened[0].id, 'session-mac-default-1')
+    assert.equal(scvOpened[0].local, false)
+    assert.deepEqual(panelCalls, [null], '打开远端对话应将主区切回对话视图（selectPanel(null)）')
+
+    // 戳一下宠物打开本机空白会话（allowWorkbenchFallback=false）：应直接打开会话而非跳转插件界面
+    openSciverseOrLocalSession(fakeCtx, { sessionId: 'session-win-local-blank', blank: true }, { allowWorkbenchFallback: false })
+    assert.deepEqual(localOpened, ['session-win-local-blank'])
+    assert.equal(panelCalls.includes('dsh-assistant'), false, '宠物戳一下不应跳进小助理插件界面')
+  } finally {
+    await new Promise((r) => server.close(r))
+    store.close()
+    rmSync(tmp, { recursive: true, force: true })
+  }
+})
+

@@ -221,6 +221,10 @@ export function createWorkbenchCore({
     return { paths: [...paths], sessionIds: [...sessionIds], ticketIds: [...ticketIds] }
   }
 
+  let remoteAssistantSessions = []
+  let remoteHiddenProjectIds = []
+  let lastRemoteSyncSignature = ''
+
   /**
    * 构造应从工作区列表中隐藏的目录、项目 ID 与会话 ID 策略（同步下发给客户端用于侧边栏与选择器精准过滤）。
    * 包含：小助理默认/自定义/跨端等价会话目录、后台分析/代办隔离目录以及全部工单 worktree 目录。
@@ -294,8 +298,9 @@ export function createWorkbenchCore({
 
     return {
       assistantPaths,
+      explicitAliasPaths: aliases,
       hiddenPaths,
-      hiddenProjectIds: [...projectIds],
+      hiddenProjectIds: [...new Set([...projectIds, ...remoteHiddenProjectIds])],
       hiddenSessionIds: [...sessionIds],
       hiddenTicketIds: ticketInfo.ticketIds,
       hiddenDirSegments: [HIDDEN_ASSISTANT_DIR_NAME, HIDDEN_ANALYSIS_DIR_NAME, HIDDEN_ROUTINE_DIR_NAME],
@@ -2208,8 +2213,9 @@ export function createWorkbenchCore({
   function assistantSessionsSnapshot() {
     const currentBind = store.binding()
     const archivedIds = archivedSessionIdSet()
+    const dismissedIds = getDismissedAssistantSessionIds()
     const stored = store.listAssistantSessions?.() ?? []
-    const items = stored
+    const localItems = stored
       .filter((item) => item?.sessionId && !archivedIds.has(String(item.sessionId)) && !isAnalysisSession(item.sessionId) && !isRoutineSession(item.sessionId))
       .map((item) => {
         const rt = assistantRuntime.get(item.sessionId) ?? null
@@ -2237,6 +2243,7 @@ export function createWorkbenchCore({
           cwd: itemCwd,
           platformLabel: itemCwd ? describePathPlatform(itemCwd) : '',
           remotePath: Boolean(itemCwd && !isLocalPrimary),
+          remoteMachine: false,
           dedicated: item.dedicated !== false,
           createdAt: item.createdAt,
           updatedAt: isoTimestampMax(item.updatedAt, rt?.updatedAt, lastMessageAt) || item.updatedAt,
@@ -2250,6 +2257,24 @@ export function createWorkbenchCore({
           recent: false,
         }
       })
+    const localIdSet = new Set(localItems.map((item) => item.sessionId))
+    const remoteItems = remoteAssistantSessions
+      .filter((item) => (
+        item?.sessionId
+        && !localIdSet.has(item.sessionId)
+        && !archivedIds.has(item.sessionId)
+        && !dismissedIds.has(item.sessionId)
+        && !isAnalysisSession(item.sessionId)
+        && !isRoutineSession(item.sessionId)
+      ))
+      .map((item) => ({
+        ...item,
+        remotePath: true,
+        remoteMachine: true,
+        active: Boolean(currentBind?.sessionId && currentBind.sessionId === item.sessionId),
+        recent: false,
+      }))
+    const items = [...localItems, ...remoteItems]
     const activeSessionId = currentBind?.sessionId && items.some((item) => item.sessionId === currentBind.sessionId)
       ? currentBind.sessionId
       : (items[0]?.sessionId ?? null)
@@ -2267,6 +2292,71 @@ export function createWorkbenchCore({
     }
   }
 
+  /**
+   * 接收客户端通过星河启智跨端通道发现的他机统一小助理会话（只读合并至统一会话快照与宠物菜单，不污染本机 SQLite）。
+   */
+  function syncRemoteAssistantSessions(input = {}) {
+    const rawSessions = Array.isArray(input)
+      ? input
+      : (Array.isArray(input?.sessions) ? input.sessions : [])
+    const rawHiddenProjects = Array.isArray(input?.hiddenProjectIds) ? input.hiddenProjectIds : []
+    const seen = new Set()
+    const sanitized = []
+    for (const raw of rawSessions) {
+      const sid = String(raw?.sessionId ?? raw?.id ?? '').trim()
+      if (!sid || sid.length > 160 || seen.has(sid)) continue
+      seen.add(sid)
+      const cwd = typeof raw?.cwd === 'string' && raw.cwd.trim() ? raw.cwd.trim().slice(0, 500) : null
+      const platformLabel = String(raw?.platformLabel ?? (cwd ? describePathPlatform(cwd) : '')).trim().slice(0, 32)
+      const machineName = String(raw?.machineName ?? '').trim().slice(0, 80)
+      const createdAt = isoTimestampMax(raw?.createdAt) || iso()
+      const updatedAt = isoTimestampMax(raw?.updatedAt, raw?.lastMessageAt, createdAt) || createdAt
+      const blank = raw?.blank === true
+      const lastMessageAt = blank ? null : (isoTimestampMax(raw?.lastMessageAt, raw?.updatedAt, raw?.createdAt) || updatedAt)
+      const stateStr = String(raw?.state ?? '').toUpperCase()
+      const busy = Boolean(raw?.busy || stateStr === 'RUNNING')
+      const status = raw?.status === 'waiting' ? 'waiting' : (busy ? 'working' : 'idle')
+      sanitized.push({
+        sessionId: sid,
+        title: String(raw?.title ?? '小助理').trim().slice(0, 80) || '小助理',
+        cwd,
+        machineId: String(raw?.machineId ?? '').trim().slice(0, 64),
+        machineName,
+        platformLabel,
+        projectId: String(raw?.projectId ?? '').trim().slice(0, 120),
+        projectType: String(raw?.projectType ?? 'LOCAL').trim().slice(0, 24),
+        workspaceKey: String(raw?.workspaceKey ?? '').trim().slice(0, 160),
+        remotePath: true,
+        remoteMachine: true,
+        dedicated: true,
+        createdAt,
+        updatedAt,
+        lastMessageAt,
+        lastUserMessageAt: null,
+        lastAssistantMessageAt: null,
+        status,
+        busy,
+        blank,
+        ...(raw?.sciverseSession && typeof raw.sciverseSession === 'object' ? { sciverseSession: raw.sciverseSession } : {}),
+      })
+      if (sanitized.length >= 60) break
+    }
+    sanitized.sort((a, b) => (Date.parse(b.lastMessageAt || b.updatedAt || '') || 0) - (Date.parse(a.lastMessageAt || a.updatedAt || '') || 0))
+    const nextHiddenIds = [...new Set(rawHiddenProjects.map((id) => String(id ?? '').trim()).filter(Boolean))].slice(0, 120)
+    const sig = JSON.stringify({
+      sessions: sanitized.map((s) => [s.sessionId, s.title, s.status, s.busy, s.blank, s.updatedAt, s.machineId, s.platformLabel]),
+      hidden: nextHiddenIds,
+    })
+    if (sig !== lastRemoteSyncSignature) {
+      lastRemoteSyncSignature = sig
+      remoteAssistantSessions = sanitized
+      remoteHiddenProjectIds = nextHiddenIds
+      emitAssistantSessionsChanged()
+      notify({ kind: 'assistant_sessions_changed' })
+    }
+    return assistantSessionsSnapshot()
+  }
+
   function emitAssistantSessionsChanged({ force = false } = {}) {
     if (typeof onAssistantSessionsChanged !== 'function') return
     try {
@@ -2282,6 +2372,9 @@ export function createWorkbenchCore({
           blank: item.blank,
           active: item.active,
           recent: item.recent,
+          remoteMachine: Boolean(item.remoteMachine),
+          machineName: item.machineName || '',
+          platformLabel: item.platformLabel || '',
           lastMessageAt: item.lastMessageAt,
         })),
       }
@@ -3072,10 +3165,16 @@ export function createWorkbenchCore({
     const sid = string(sessionIdInput, '会话 ID', 160)
     const stored = store.listAssistantSessions?.() ?? []
     const remaining = stored.filter((item) => item.sessionId !== sid)
-    if (remaining.length === stored.length) {
+    const wasRemote = remoteAssistantSessions.some((item) => item.sessionId === sid)
+    if (remaining.length === stored.length && !wasRemote) {
       throw workbenchError('SESSION_NOT_FOUND', '未找到对应的小助理会话', 404)
     }
-    store.saveAssistantSessions?.(remaining)
+    if (remaining.length !== stored.length) {
+      store.saveAssistantSessions?.(remaining)
+    }
+    if (wasRemote) {
+      remoteAssistantSessions = remoteAssistantSessions.filter((item) => item.sessionId !== sid)
+    }
     assistantRuntime.delete(sid)
     markAssistantSessionDismissed(sid)
     if (archive) {
@@ -3127,10 +3226,15 @@ export function createWorkbenchCore({
     }
 
     const explicitId = typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : null
-    const targetId = explicitId || snap.recentSessionId || snap.activeSessionId
-    const target = snap.sessions.find((item) => item.sessionId === targetId) ?? null
+    const localSessions = snap.sessions.filter((item) => !item.remoteMachine)
+    const localRecentId = pickMostRecentAssistantSessionId(localSessions, snap.activeSessionId)
+    const targetId = explicitId || localRecentId || localSessions[0]?.sessionId || snap.activeSessionId
+    const target = (explicitId ? snap.sessions : localSessions).find((item) => item.sessionId === targetId) ?? null
     if (!target) {
       throw workbenchError('SESSION_NOT_FOUND', '未找到可回复的小助理会话', 404)
+    }
+    if (target.remoteMachine) {
+      throw workbenchError('SESSION_REMOTE', '跨设备远端会话暂不支持本地后台快捷回复，请直接打开对话继续', 400)
     }
     if (isSessionArchived(target.sessionId)) {
       throw workbenchError('SESSION_ARCHIVED', '目标小助理会话已归档，无法触发自动回复', 409)
@@ -5613,6 +5717,7 @@ export function createWorkbenchCore({
     ensureDedicatedSession,
     assistantSessionsSnapshot,
     listAssistantSessions,
+    syncRemoteAssistantSessions,
     createAssistantSession,
     selectAssistantSession,
     renameAssistantSession,

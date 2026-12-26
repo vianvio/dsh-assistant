@@ -37,6 +37,9 @@ window.__ModuleLoader__.load({
       let sessionId = null
       let sessionCwd = null
       let assistantSessions = []
+      let remoteAssistantSessions = []
+      let remoteHiddenProjectIds = []
+      let remoteSyncSig = ''
       let references = []
       let pickerActive = false
       let railOpen = true
@@ -63,6 +66,26 @@ window.__ModuleLoader__.load({
           try { fn(payload) } catch (err) { console.warn('[dsh-assistant] bridge listener error:', err) }
         }
       }
+      const mergeUnifiedAssistantSessions = () => {
+        if (!remoteAssistantSessions.length) return assistantSessions
+        const byId = new Map()
+        const out = []
+        for (const item of assistantSessions) {
+          if (!item?.sessionId) continue
+          const remoteMatch = remoteAssistantSessions.find((r) => r.sessionId === item.sessionId)
+          const merged = remoteMatch && item.remoteMachine
+            ? { ...remoteMatch, ...item, sciverseSession: item.sciverseSession ?? remoteMatch.sciverseSession }
+            : item
+          byId.set(item.sessionId, merged)
+          out.push(merged)
+        }
+        for (const remote of remoteAssistantSessions) {
+          if (!remote?.sessionId || byId.has(remote.sessionId)) continue
+          byId.set(remote.sessionId, remote)
+          out.push(remote)
+        }
+        return out
+      }
       return {
         getSessionId: () => sessionId,
         setSessionId(next) {
@@ -78,10 +101,37 @@ window.__ModuleLoader__.load({
           sessionCwd = val
           emit('sessionCwd', sessionCwd)
         },
-        getAssistantSessions: () => assistantSessions,
+        getAssistantSessions: () => mergeUnifiedAssistantSessions(),
         setAssistantSessions(next) {
           assistantSessions = Array.isArray(next) ? next : []
-          emit('assistantSessions', assistantSessions)
+          emit('assistantSessions', mergeUnifiedAssistantSessions())
+        },
+        getRemoteAssistantSessions: () => remoteAssistantSessions,
+        getRemoteAssistantSession(sid) {
+          if (!sid) return null
+          const clean = String(sid)
+          return remoteAssistantSessions.find((item) => item?.sessionId === clean)
+            ?? assistantSessions.find((item) => item?.sessionId === clean && item?.remoteMachine)
+            ?? null
+        },
+        getRemoteHiddenProjectIds: () => remoteHiddenProjectIds,
+        setRemoteAssistantSessions(nextSessions, nextHiddenProjectIds = []) {
+          const sessionsList = Array.isArray(nextSessions) ? nextSessions : []
+          const hiddenList = Array.isArray(nextHiddenProjectIds) ? nextHiddenProjectIds : []
+          let sig = ''
+          try {
+            sig = JSON.stringify({
+              s: sessionsList.map((x) => [x.sessionId, x.title, x.status, x.busy, x.blank, x.updatedAt, x.machineId]),
+              h: hiddenList,
+            })
+          } catch (err) { void err }
+          if (sig && sig === remoteSyncSig) return false
+          remoteSyncSig = sig
+          remoteAssistantSessions = sessionsList
+          remoteHiddenProjectIds = hiddenList
+          emit('assistantSessions', mergeUnifiedAssistantSessions())
+          emit('hiddenWorkspacePolicy', hiddenWorkspacePolicy)
+          return true
         },
         getHiddenWorkspacePolicy: () => hiddenWorkspacePolicy,
         setHiddenWorkspacePolicy(next) {
@@ -1140,6 +1190,17 @@ window.__ModuleLoader__.load({
                 flex: 'none',
               },
             }, statusTag) : null,
+            item.remoteMachine && item.platformLabel ? React.createElement('span', {
+              title: item.machineName ? `${item.platformLabel} · ${item.machineName}` : (item.cwd || item.platformLabel),
+              style: {
+                fontSize: 9.5,
+                padding: '0 4px',
+                borderRadius: 4,
+                background: palette.subtleBg,
+                color: 'var(--dsw-alias-label-tertiary, inherit)',
+                flex: 'none',
+              },
+            }, item.platformLabel) : null,
             sessions.length > 1 && typeof onRemove === 'function' ? React.createElement('button', {
               type: 'button',
               'data-wb-assistant-close': item.sessionId,
@@ -1327,6 +1388,420 @@ window.__ModuleLoader__.load({
       return false
     }
 
+    function pathBasenameClient(raw) {
+      const s = String(raw || '').trim().replace(/[\\/]+$/u, '')
+      if (!s) return ''
+      const parts = s.split(/[\\/]/u).filter(Boolean)
+      return parts[parts.length - 1] || ''
+    }
+
+    function detectClientPathOs(raw) {
+      const s = String(raw || '').trim()
+      if (!s) return ''
+      if (/^[a-zA-Z]:[\\/]|^\\\\|^\/\//u.test(s)) return 'Windows'
+      if (/^\/Users\//u.test(s)) return 'macOS'
+      if (/^\/(?:home|root)\//u.test(s)) return 'Linux'
+      return s.startsWith('/') ? 'POSIX' : ''
+    }
+
+    function platformLabelFromMachine(machine, fallbackPath = '') {
+      const os = String(machine?.os || '').trim().toLowerCase()
+      if (os.includes('darwin') || os.includes('mac')) return 'macOS'
+      if (/^win(?:32|64|dows|$|[_\s-])/u.test(os)) return 'Windows'
+      if (os.includes('linux')) return 'Linux'
+      const name = String(machine?.name || '').toLowerCase()
+      if (name.includes('macbook') || name.includes('imac') || name.endsWith('.local')) return 'macOS'
+      if (name.startsWith('win-')) return 'Windows'
+      return detectClientPathOs(fallbackPath)
+    }
+
+    function toClientIso(val) {
+      if (typeof val === 'number' && Number.isFinite(val) && val > 0) return new Date(val).toISOString()
+      if (typeof val === 'string' && val.trim()) {
+        const trimmed = val.trim()
+        const normalized = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/u.test(trimmed)
+          ? `${trimmed.replace(' ', 'T')}+08:00`
+          : trimmed
+        const ms = Date.parse(normalized)
+        if (Number.isFinite(ms) && ms > 0) return new Date(ms).toISOString()
+      }
+      return null
+    }
+
+    function matchSciverseUnifiedCatalog({ machines = [], projects = [], sessions = [], localMachineId = '', localSessionIds = null, policy = null } = {}) {
+      const machineList = Array.isArray(machines) ? machines : []
+      const projectList = Array.isArray(projects) ? projects : []
+      const sessionList = Array.isArray(sessions) ? sessions : []
+      const localSidSet = localSessionIds instanceof Set
+        ? localSessionIds
+        : (Array.isArray(localSessionIds) ? new Set(localSessionIds.map((x) => String(x))) : null)
+      const machineById = new Map()
+      let resolvedLocalId = String(localMachineId || '').trim()
+      for (const m of machineList) {
+        if (!m || m.id === undefined || m.id === null) continue
+        const id = String(m.id)
+        machineById.set(id, m)
+        if (!resolvedLocalId && (m.currentDevice === true || m.isCurrent === true)) resolvedLocalId = id
+      }
+
+      const unifyDefaults = policy?.unifyDefaultAssistantPaths !== false
+      const assistantPaths = Array.isArray(policy?.assistantPaths) ? policy.assistantPaths : []
+      const explicitAliases = Array.isArray(policy?.explicitAliasPaths) ? policy.explicitAliasPaths : []
+      const hiddenProjectIdSet = new Set((Array.isArray(policy?.hiddenProjectIds) ? policy.hiddenProjectIds : []).map((x) => String(x)))
+      const parsedAliases = explicitAliases
+        .map((raw) => {
+          const base = pathBasenameClient(raw)
+          if (!base) return null
+          return {
+            raw,
+            isWin: detectClientPathOs(raw) === 'Windows',
+            base,
+            baseLower: base.toLowerCase(),
+          }
+        })
+        .filter(Boolean)
+
+      const projectById = new Map()
+      const matchedAssistantProjectIds = new Set()
+      const hiddenProjectIds = new Set()
+
+      for (const proj of projectList) {
+        if (!proj || proj.id === undefined || proj.id === null) continue
+        const pid = String(proj.id)
+        projectById.set(pid, proj)
+        if (proj.cloudProjectId) projectById.set(String(proj.cloudProjectId), proj)
+
+        const projPath = String(proj.path || proj.localPath || proj.directory || '').trim()
+        const projName = String(proj.name || '').trim()
+        const projNameLower = projName.toLowerCase()
+        const projMachineId = proj.machineId !== undefined && proj.machineId !== null ? String(proj.machineId) : ''
+        const machine = projMachineId ? machineById.get(projMachineId) : null
+        const machineOs = String(machine?.os || '').toLowerCase()
+
+        let isAssistantProj = false
+        if (projPath) {
+          if (unifyDefaults && /(?:^|[\\/])\.assistant-workspace(?:[\\/]|$)/i.test(projPath)) isAssistantProj = true
+          else if (assistantPaths.some((ap) => ap && isClientPathInside(projPath, ap))) isAssistantProj = true
+        }
+        if (!isAssistantProj && unifyDefaults && projNameLower === '.assistant-workspace') {
+          isAssistantProj = true
+        }
+        if (!isAssistantProj && (hiddenProjectIdSet.has(pid) || (proj.cloudProjectId && hiddenProjectIdSet.has(String(proj.cloudProjectId))))) {
+          isAssistantProj = true
+        }
+        if (!isAssistantProj && projName && parsedAliases.length > 0 && (!resolvedLocalId || !projMachineId || projMachineId !== resolvedLocalId)) {
+          for (const alias of parsedAliases) {
+            if (machineOs) {
+              const machineIsWin = !machineOs.includes('darwin') && /^win(?:32|64|dows|$|[_\s-])/u.test(machineOs)
+              if (alias.isWin !== machineIsWin) continue
+            }
+            if (alias.isWin ? projNameLower === alias.baseLower : projName === alias.base) {
+              isAssistantProj = true
+              break
+            }
+          }
+        }
+
+        if (isAssistantProj) {
+          matchedAssistantProjectIds.add(pid)
+          if (proj.cloudProjectId) matchedAssistantProjectIds.add(String(proj.cloudProjectId))
+          hiddenProjectIds.add(pid)
+          if (proj.cloudProjectId) hiddenProjectIds.add(String(proj.cloudProjectId))
+        } else if (
+          isUnambiguousHiddenWorkspaceLabel(projName, policy)
+          || (projPath && isPathHiddenByPolicy(projPath, policy))
+        ) {
+          hiddenProjectIds.add(pid)
+          if (proj.cloudProjectId) hiddenProjectIds.add(String(proj.cloudProjectId))
+        }
+      }
+
+      const remoteSessions = []
+      const seenSessionIds = new Set()
+      for (const s of sessionList) {
+        if (!s || typeof s.id !== 'string' || !s.id.trim()) continue
+        const sid = s.id.trim()
+        if (seenSessionIds.has(sid)) continue
+        const pid = s.projectId !== undefined && s.projectId !== null ? String(s.projectId) : ''
+        const wid = s.workspaceId !== undefined && s.workspaceId !== null ? String(s.workspaceId) : ''
+        const proj = (pid && projectById.get(pid)) || (wid && projectById.get(wid)) || null
+        const machineId = String(s.machineId || s.activeMachineId || proj?.machineId || '').trim()
+        const isKnownLocalSession = Boolean(
+          s.local === true
+          || (localSidSet && localSidSet.has(sid))
+          || (resolvedLocalId && machineId && machineId === resolvedLocalId),
+        )
+        const isRemoteMachine = !isKnownLocalSession && Boolean(
+          s.local === false
+          || (resolvedLocalId && machineId && machineId !== resolvedLocalId)
+          || (localSidSet && !localSidSet.has(sid) && Boolean(machineId)),
+        )
+        const wsKey = String(s.workspaceKey || proj?.name || '').trim()
+        const cwd = String(s.cwd || proj?.path || proj?.localPath || '').trim()
+
+        const isAssistantMatch = Boolean(
+          (pid && matchedAssistantProjectIds.has(pid))
+          || (wid && matchedAssistantProjectIds.has(wid))
+          || (unifyDefaults && wsKey.toLowerCase() === '.assistant-workspace')
+          || (cwd && isAssistantWorkspaceCwd(cwd)),
+        )
+        if (!isAssistantMatch || !isRemoteMachine) continue
+
+        seenSessionIds.add(sid)
+        const machine = machineId ? machineById.get(machineId) : null
+        const platformLabel = platformLabelFromMachine(machine, cwd)
+        const createdAt = toClientIso(s.createdAt) || toClientIso(s.updatedAt) || new Date().toISOString()
+        const updatedAt = toClientIso(s.updatedAt) || createdAt
+        const blank = s.blank === true
+        const stateStr = String(s.state || 'IDLE').toUpperCase()
+        const busy = stateStr === 'RUNNING'
+        const rawTitle = (!s.untitled && typeof s.title === 'string' && s.title.trim() && s.title.trim() !== sid)
+          ? s.title.trim()
+          : '小助理'
+        remoteSessions.push({
+          sessionId: sid,
+          title: rawTitle,
+          cwd: cwd || wsKey || '.assistant-workspace',
+          machineId,
+          machineName: String(machine?.name || '').trim(),
+          platformLabel,
+          projectId: pid || (proj?.id ? String(proj.id) : ''),
+          projectType: String(s.projectType || proj?.projectType || 'LOCAL'),
+          workspaceKey: wsKey || '.assistant-workspace',
+          remotePath: true,
+          remoteMachine: true,
+          dedicated: true,
+          createdAt,
+          updatedAt,
+          lastMessageAt: blank ? null : updatedAt,
+          state: stateStr,
+          status: busy ? 'working' : 'idle',
+          busy,
+          blank,
+          sciverseSession: {
+            ...s,
+            id: sid,
+            local: false,
+            ...(pid || proj?.id ? { projectId: pid || String(proj.id) } : {}),
+            ...(machineId ? { machineId } : {}),
+            ...(wsKey ? { workspaceKey: wsKey } : {}),
+          },
+        })
+      }
+
+      remoteSessions.sort((a, b) => (Date.parse(b.lastMessageAt || b.updatedAt || '') || 0) - (Date.parse(a.lastMessageAt || a.updatedAt || '') || 0))
+      return {
+        localMachineId: resolvedLocalId,
+        remoteSessions,
+        hiddenProjectIds: [...hiddenProjectIds],
+      }
+    }
+
+    async function readSciverseNativeMeshJson(mesh, invokePromise, { timeoutMs = 12_000 } = {}) {
+      let reqId = null
+      let done = false
+      let timer = null
+      try {
+        const head = await Promise.race([
+          Promise.resolve(invokePromise),
+          new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new Error('sciverse native mesh timeout')), timeoutMs)
+          }),
+        ])
+        if (!head || typeof head !== 'object') return null
+        reqId = head.requestId ?? null
+        if (typeof head.status === 'number' && (head.status < 200 || head.status >= 300)) {
+          return null
+        }
+        if (!reqId || typeof mesh?.read !== 'function') return null
+        const chunks = []
+        let totalBytes = 0
+        for (let i = 0; i < 2000; i += 1) {
+          const chunk = await mesh.read(reqId)
+          if (!chunk || chunk.error) return null
+          if (chunk.done) {
+            done = true
+            break
+          }
+          if (chunk.bytes) {
+            const arr = chunk.bytes instanceof Uint8Array ? chunk.bytes : new Uint8Array(chunk.bytes)
+            totalBytes += arr.byteLength
+            if (totalBytes > 4 * 1024 * 1024) return null
+            chunks.push(arr)
+          }
+        }
+        const merged = new Uint8Array(totalBytes)
+        let offset = 0
+        for (const c of chunks) {
+          merged.set(c, offset)
+          offset += c.byteLength
+        }
+        const text = typeof TextDecoder === 'function' ? new TextDecoder('utf-8').decode(merged) : ''
+        return text ? JSON.parse(text) : null
+      } catch (err) {
+        void err
+        return null
+      } finally {
+        if (timer) clearTimeout(timer)
+        if (reqId && !done && typeof mesh?.cancel === 'function') {
+          try { void Promise.resolve(mesh.cancel(reqId)).catch(() => {}) } catch (err) { void err }
+        }
+      }
+    }
+
+    async function collectSciversePagedItems(fetchPage, maxPages = 8) {
+      const out = []
+      const seenCursors = new Set()
+      let after
+      for (let i = 0; i < maxPages; i += 1) {
+        const page = await fetchPage(after)
+        if (!page || !Array.isArray(page.items)) break
+        out.push(...page.items)
+        const next = page.nextCursor
+        if (next === undefined || next === null || next === '') break
+        const key = String(next)
+        if (seenCursors.has(key)) break
+        seenCursors.add(key)
+        after = key
+      }
+      return out
+    }
+
+    async function fetchSciverseMeshCatalog(env = typeof window !== 'undefined' ? window : null) {
+      if (!env || typeof env !== 'object') return null
+      const mesh = env.sciverseNativeMesh
+      const meshReq = typeof env.sciverseMeshRequest === 'function' ? env.sciverseMeshRequest : null
+      const scvSessions = env.sciverseSessions
+
+      if (mesh && typeof mesh.listSessions === 'function' && typeof mesh.read === 'function') {
+        const [machines, projects, sessionsPayload, membership] = await Promise.all([
+          typeof mesh.listMachines === 'function'
+            ? collectSciversePagedItems((after) => readSciverseNativeMeshJson(mesh, mesh.listMachines(after)))
+            : Promise.resolve([]),
+          typeof mesh.listProjects === 'function'
+            ? collectSciversePagedItems((after) => readSciverseNativeMeshJson(mesh, mesh.listProjects(undefined, after)))
+            : Promise.resolve([]),
+          readSciverseNativeMeshJson(mesh, mesh.listSessions()),
+          typeof env.sciverseProduct?.meshMembershipStatus === 'function'
+            ? Promise.resolve(env.sciverseProduct.meshMembershipStatus()).catch(() => null)
+            : Promise.resolve(null),
+        ])
+        const sessions = Array.isArray(sessionsPayload?.items) ? sessionsPayload.items : []
+        const localMachineId = membership && !membership.leftMesh && membership.machineId != null
+          ? String(membership.machineId)
+          : ''
+        return { machines, projects, sessions, localMachineId }
+      }
+
+      if (meshReq) {
+        const readReqJson = async (path) => {
+          try {
+            const res = await meshReq(path, { method: 'GET' })
+            if (!res?.ok) return null
+            return await res.json().catch(() => null)
+          } catch (err) {
+            void err
+            return null
+          }
+        }
+        const [machines, projects, sessionsPayload, membership] = await Promise.all([
+          collectSciversePagedItems((after) => readReqJson('/v1/machines?limit=100' + (after ? '&after=' + encodeURIComponent(after) : ''))),
+          collectSciversePagedItems((after) => readReqJson('/v1/projects?limit=100' + (after ? '&after=' + encodeURIComponent(after) : ''))),
+          readReqJson('/v1/sessions'),
+          typeof env.sciverseProduct?.meshMembershipStatus === 'function'
+            ? Promise.resolve(env.sciverseProduct.meshMembershipStatus()).catch(() => null)
+            : Promise.resolve(null),
+        ])
+        const sessions = Array.isArray(sessionsPayload?.items) ? sessionsPayload.items : []
+        const localMachineId = membership && !membership.leftMesh && membership.machineId != null
+          ? String(membership.machineId)
+          : ''
+        return { machines, projects, sessions, localMachineId }
+      }
+
+      if (scvSessions && typeof scvSessions.list === 'function') {
+        const readResJson = async (promise) => {
+          try {
+            const res = await promise
+            if (!res?.ok) return null
+            return await res.json().catch(() => null)
+          } catch (err) {
+            void err
+            return null
+          }
+        }
+        const [machines, projects, listed] = await Promise.all([
+          typeof scvSessions.listMachines === 'function'
+            ? collectSciversePagedItems((after) => readResJson(scvSessions.listMachines(after)))
+            : Promise.resolve([]),
+          typeof scvSessions.listProjects === 'function'
+            ? collectSciversePagedItems((after) => readResJson(scvSessions.listProjects(undefined, after)))
+            : Promise.resolve([]),
+          Promise.resolve(scvSessions.list()).catch(() => null),
+        ])
+        const sessions = Array.isArray(listed?.items) ? listed.items : []
+        return { machines, projects, sessions }
+      }
+
+      return null
+    }
+
+    let pendingSciverseRemoteRefresh = null
+    let lastSciverseRemoteRefreshAt = 0
+    let activeClientCtx = null
+    function refreshSciverseRemoteSessions({ force = false, ctx = activeClientCtx } = {}) {
+      const env = typeof window !== 'undefined' ? window : null
+      if (!env || (!env.sciverseNativeMesh && typeof env.sciverseMeshRequest !== 'function' && !env.sciverseSessions)) {
+        return Promise.resolve(null)
+      }
+      const nowMs = Date.now()
+      if (!force && nowMs - lastSciverseRemoteRefreshAt < 10_000 && pendingSciverseRemoteRefresh === null) {
+        return Promise.resolve(null)
+      }
+      if (pendingSciverseRemoteRefresh) return pendingSciverseRemoteRefresh
+      pendingSciverseRemoteRefresh = (async () => {
+        try {
+          const catalog = await fetchSciverseMeshCatalog(env)
+          if (!catalog) return null
+          lastSciverseRemoteRefreshAt = Date.now()
+          const policy = workbenchBridge.getHiddenWorkspacePolicy()
+          const localById = readClientService(ctx, 'sessions')?.list?.getSnapshot?.()?.byId ?? null
+          const localSessionIds = localById && typeof localById === 'object' ? new Set(Object.keys(localById)) : null
+          const matched = matchSciverseUnifiedCatalog({
+            machines: catalog.machines,
+            projects: catalog.projects,
+            sessions: catalog.sessions,
+            localMachineId: catalog.localMachineId || '',
+            localSessionIds,
+            policy,
+          })
+          const changed = workbenchBridge.setRemoteAssistantSessions(matched.remoteSessions, matched.hiddenProjectIds)
+          if (changed || force) {
+            const res = await fetch(`${WORKBENCH_API}/assistant-sessions/remote-sync`, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({
+                sessions: matched.remoteSessions,
+                hiddenProjectIds: matched.hiddenProjectIds,
+              }),
+              cache: 'no-store',
+            }).catch(() => null)
+            if (res?.ok) {
+              const data = await res.json().catch(() => null)
+              if (data) applyAssistantSessionsPayload(data)
+            }
+          }
+          return matched
+        } catch (err) {
+          void err
+          return null
+        } finally {
+          pendingSciverseRemoteRefresh = null
+        }
+      })()
+      return pendingSciverseRemoteRefresh
+    }
+
     function mergeLiveAssistantSessions(sessions, liveById, fallbackId = null, fallbackBlank = false) {
       const list = Array.isArray(sessions) && sessions.length > 0
         ? sessions
@@ -1383,7 +1858,9 @@ window.__ModuleLoader__.load({
         .then(async (res) => {
           if (!res.ok) return null
           const data = await res.json().catch(() => null)
-          return applyAssistantSessionsPayload(data)
+          const applied = applyAssistantSessionsPayload(data)
+          if (refresh) void refreshSciverseRemoteSessions({ force: true })
+          return applied
         })
         .catch(() => null)
         .finally(() => { pendingAssistantSessionsRefresh = null })
@@ -1436,29 +1913,74 @@ window.__ModuleLoader__.load({
       return applyAssistantSessionsPayload(data)
     }
 
-    function openAssistantSessionTarget(ctx, item, { preferStandalone = true } = {}) {
-      const sid = typeof item === 'string' ? item : item?.sessionId
-      if (!sid) return
+    function openSciverseOrLocalSession(ctx, itemOrId, { allowWorkbenchFallback = false } = {}) {
+      const sid = typeof itemOrId === 'string' ? itemOrId : itemOrId?.sessionId
+      if (!sid) return false
       const openSession = resolveSessionOpener(ctx)
       const layout = readClientService(ctx, 'layout')
       const liveById = readClientService(ctx, 'sessions')?.list?.getSnapshot?.()?.byId ?? null
       const live = liveById?.[sid]
-      const isBlank = live ? live.blank === true : Boolean(typeof item === 'object' && item?.blank === true)
-      workbenchBridge.setSessionId(sid)
-      void selectAssistantSessionApi(sid).catch(() => {})
-      if (preferStandalone && !isBlank && typeof openSession === 'function') {
+      const knownItem = (typeof itemOrId === 'object' && itemOrId?.sciverseSession ? itemOrId : null)
+        ?? workbenchBridge.getRemoteAssistantSession(sid)
+        ?? workbenchBridge.getAssistantSessions().find((s) => s?.sessionId === sid)
+        ?? (typeof itemOrId === 'object' ? itemOrId : null)
+      const isRemote = Boolean(
+        knownItem?.remoteMachine
+        || (typeof itemOrId === 'object' && itemOrId?.remoteMachine === true)
+        || (knownItem?.sciverseSession && !live),
+      )
+
+      if (isRemote) {
+        const scvOpen = typeof window !== 'undefined' ? window.__SCIVERSE_OPEN_SESSION__ : null
+        if (typeof scvOpen === 'function') {
+          const payload = knownItem?.sciverseSession ?? { id: sid, local: false }
+          try { layout?.selectPanel?.(null) } catch (err) { void err }
+          void Promise.resolve(scvOpen(payload)).catch((err) => {
+            console.warn('[dsh-assistant] 通过星河启智打开跨端会话失败:', sid, err)
+          })
+          window.focus?.()
+          return true
+        }
+      }
+
+      const isBlank = live ? live.blank === true : Boolean(knownItem?.blank === true)
+      if (allowWorkbenchFallback && isBlank && typeof layout?.selectPanel === 'function') {
+        workbenchBridge.setSessionId(sid)
+        workbenchBridge.setRailOpen(true)
+        layout.selectPanel('dsh-assistant')
+        void selectAssistantSessionApi(sid).catch(() => {})
+        window.focus?.()
+        return true
+      }
+      if (typeof openSession === 'function') {
         openSession(sid)
         window.focus?.()
-        return
+        return true
       }
       if (typeof layout?.selectPanel === 'function') {
+        workbenchBridge.setSessionId(sid)
         workbenchBridge.setRailOpen(true)
         layout.selectPanel('dsh-assistant')
         window.focus?.()
+        return true
+      }
+      return false
+    }
+
+    function openAssistantSessionTarget(ctx, item, { preferStandalone = true } = {}) {
+      const sid = typeof item === 'string' ? item : item?.sessionId
+      if (!sid) return
+      const liveById = readClientService(ctx, 'sessions')?.list?.getSnapshot?.()?.byId ?? null
+      const live = liveById?.[sid]
+      const remoteMeta = (typeof item === 'object' && item?.remoteMachine ? item : null)
+        ?? workbenchBridge.getRemoteAssistantSession(sid)
+      if (remoteMeta?.remoteMachine || (remoteMeta?.sciverseSession && !live)) {
+        openSciverseOrLocalSession(ctx, remoteMeta, { allowWorkbenchFallback: false })
         return
       }
-      openSession?.(sid)
-      window.focus?.()
+      workbenchBridge.setSessionId(sid)
+      void selectAssistantSessionApi(sid).catch(() => {})
+      openSciverseOrLocalSession(ctx, item, { allowWorkbenchFallback: !preferStandalone || Boolean(live ? live.blank === true : item?.blank === true) })
     }
 
     function AssistantSessionsPopover({
@@ -1698,7 +2220,7 @@ window.__ModuleLoader__.load({
                         },
                       }, '最近') : null,
                       item.remotePath && item.platformLabel ? React.createElement('span', {
-                        title: item.cwd || item.platformLabel,
+                        title: item.machineName ? `${item.platformLabel} · ${item.machineName}` : (item.cwd || item.platformLabel),
                         style: {
                           fontSize: 10,
                           padding: '0 4px',
@@ -1817,7 +2339,15 @@ window.__ModuleLoader__.load({
       const handleRename = async (sid, title) => {
         if (busyAction) return
         setBusyAction(true)
-        try { await renameAssistantSessionApi(sid, title) }
+        try {
+          const remoteMeta = workbenchBridge.getRemoteAssistantSession(sid)
+          if (remoteMeta?.remoteMachine && typeof window !== 'undefined' && typeof window.__SCIVERSE_TASK_ACTION__ === 'function') {
+            await window.__SCIVERSE_TASK_ACTION__(remoteMeta.sciverseSession, 'rename', title)
+            await refreshSciverseRemoteSessions({ force: true })
+          } else {
+            await renameAssistantSessionApi(sid, title)
+          }
+        }
         catch (err) { console.warn('[dsh-assistant] 重命名小助理对话失败:', err) }
         finally { setBusyAction(false) }
       }
@@ -3595,28 +4125,13 @@ window.__ModuleLoader__.load({
                 if (command.assistantSession === true) {
                   void refreshAssistantSessions()
                 }
-                if (command.assistantSession === true && command.forceOpenTab !== true) {
-                  const listSnap = readClientService(ctx, 'sessions')?.list?.getSnapshot?.()
-                  const summary = listSnap?.byId?.[command.sessionId]
-                  const isBlank = summary ? summary.blank === true : command.blank === true
-                  const layout = readClientService(ctx, 'layout')
-                  if (isBlank && typeof layout?.selectPanel === 'function') {
-                    workbenchBridge.setSessionId(command.sessionId)
-                    workbenchBridge.setRailOpen(true)
-                    layout.selectPanel('dsh-assistant')
-                    void fetch(`${WORKBENCH_API}/assistant-session/select`, {
-                      method: 'POST',
-                      headers: { 'content-type': 'application/json' },
-                      body: JSON.stringify({ sessionId: command.sessionId }),
-                      cache: 'no-store',
-                    }).catch(() => {})
-                    window.focus?.()
-                    continue
-                  }
-                }
-                openSession(command.sessionId)
-                // 顺手把窗口带到前台：用户点宠物的意图就是"我要看它"
-                window.focus?.()
+                openSciverseOrLocalSession(ctx, {
+                  sessionId: command.sessionId,
+                  blank: command.blank === true,
+                  remoteMachine: command.remoteMachine === true,
+                }, {
+                  allowWorkbenchFallback: command.assistantSession === true && command.forceOpenTab !== true && command.remoteMachine !== true,
+                })
               } catch (cause) {
                 // 会话可能已经没了（比如刚被删/销毁）：记一笔就好，别把它当成通信故障
                 console.warn('[dsh-assistant] 打开会话失败:', command.sessionId, cause)
@@ -3826,6 +4341,11 @@ window.__ModuleLoader__.load({
 
       const selectAssistantConversation = async (targetSessionId) => {
         if (!targetSessionId || targetSessionId === dedicatedId || sessionBusyAction) return
+        const remoteMeta = workbenchBridge.getRemoteAssistantSession(targetSessionId)
+        if (remoteMeta?.remoteMachine) {
+          openSciverseOrLocalSession(ctx, remoteMeta, { allowWorkbenchFallback: false })
+          return
+        }
         setSessionBusyAction(true)
         setRailError('')
         try {
@@ -3874,6 +4394,7 @@ window.__ModuleLoader__.load({
             const data = await res.json().catch(() => ({}))
             if (!active) return
             applyEnsureResult(data)
+            void refreshSciverseRemoteSessions({ force: false })
           })
           .catch((err) => {
             if (active) setRailError(err instanceof Error ? err.message : String(err))
@@ -4345,11 +4866,12 @@ window.__ModuleLoader__.load({
             .filter(Boolean),
         )
         const domHidden = scanRemoteDomHiddenRows(policy, knownLocalWsIds)
+        const sciverseHiddenIds = workbenchBridge.getRemoteHiddenProjectIds()
         const rules = computeHiddenSidebarRules({
           workspaces,
           sessionsById,
           policy,
-          domHiddenWorkspaceKeys: domHidden.keys,
+          domHiddenWorkspaceKeys: [...domHidden.keys, ...sciverseHiddenIds],
           domHiddenSessionIds: domHidden.sids,
         })
         if (rules.css !== lastCss) {
@@ -4402,7 +4924,9 @@ window.__ModuleLoader__.load({
 
       recompute()
       // 启动时主动拉取一次会话隐藏策略，无需等用户打开小助理面板才生效
-      void refreshAssistantSessions()
+      void refreshAssistantSessions().then(() => {
+        if (!disposed) void refreshSciverseRemoteSessions({ force: true })
+      })
 
       const dispose = () => {
         disposed = true
@@ -4414,7 +4938,68 @@ window.__ModuleLoader__.load({
       ctx.effect?.(() => dispose, 'dsh-assistant: sidebar hidden workspaces')
     }
 
+    /**
+     * 在星河启智桌面/Web 宿主中持续发现跨端（Mac / Windows 等）统一小助理会话，
+     * 并将结果同步至本地 Bridge 与后端宠物/工作台，实现跨端会话统一展示与一键直开。
+     */
+    function installSciverseRemoteSessionSync(ctx) {
+      const env = typeof window !== 'undefined' ? window : null
+      if (!env || (!env.sciverseNativeMesh && typeof env.sciverseMeshRequest !== 'function' && !env.sciverseSessions)) {
+        return
+      }
+      let disposed = false
+      let lastPolicyKey = ''
+      const trigger = (force = false) => {
+        if (disposed) return
+        void refreshSciverseRemoteSessions({ force })
+      }
+
+      // 策略变更（如用户在高级配置中修改了跨端等价路径）时立即重新扫描跨端项目
+      const unsubPolicy = workbenchBridge.subscribe('hiddenWorkspacePolicy', (pol) => {
+        if (disposed || !pol) return
+        const key = JSON.stringify({
+          a: pol.explicitAliasPaths ?? [],
+          u: pol.unifyDefaultAssistantPaths !== false,
+        })
+        if (key === lastPolicyKey) return
+        lastPolicyKey = key
+        trigger(true)
+      })
+
+      // 启动后 4 秒补拉一次（等待星河启智账号/算力网鉴权就绪），随后每 60 秒低频刷新
+      const bootTimer = setTimeout(() => trigger(true), 4000)
+      const bootRetryTimer = setTimeout(() => {
+        if (!disposed && workbenchBridge.getRemoteAssistantSessions().length === 0) trigger(true)
+      }, 12_000)
+      const pollTimer = setInterval(() => {
+        if (typeof document === 'undefined' || document.visibilityState !== 'hidden') {
+          trigger(false)
+        }
+      }, 60_000)
+
+      const onFocus = () => trigger(false)
+      const onVisible = () => {
+        if (typeof document !== 'undefined' && document.visibilityState === 'visible') trigger(false)
+      }
+      try { window.addEventListener?.('focus', onFocus) } catch (err) { void err }
+      try { document?.addEventListener?.('visibilitychange', onVisible) } catch (err) { void err }
+
+      trigger(true)
+
+      const dispose = () => {
+        disposed = true
+        clearTimeout(bootTimer)
+        clearTimeout(bootRetryTimer)
+        clearInterval(pollTimer)
+        try { unsubPolicy?.() } catch (err) { void err }
+        try { window.removeEventListener?.('focus', onFocus) } catch (err) { void err }
+        try { document?.removeEventListener?.('visibilitychange', onVisible) } catch (err) { void err }
+      }
+      ctx.effect?.(() => dispose, 'dsh-assistant: sciverse cross-device sessions')
+    }
+
     function apply(ctx) {
+      activeClientCtx = ctx
       const openSessionFromCard = resolveSessionOpener(ctx)
       // 注册工作台主视图（含嵌入式专属对话子槽位 dsh-assistant.chat）
       const slotRegistrations = [
@@ -4467,6 +5052,8 @@ window.__ModuleLoader__.load({
       watchActiveSession(ctx)
       // ②b 隐藏侧边栏中的小助理会话目录与工单 worktree 目录
       installSidebarWorkspaceFilter(ctx)
+      // ②c 同步星河启智跨端小助理会话（Mac / Windows 统一列表与一键打开）
+      installSciverseRemoteSessionSync(ctx)
 
       // ③ 命令通道：接收"打开某个会话"（点宠物上的完成通知时由宿主派发）。
       //    不在这里等某个具体的服务：接口两代不同，命令到来时再解析（见 resolveSessionOpener）。
@@ -4507,6 +5094,9 @@ window.__ModuleLoader__.load({
         isAssistantWorkspaceCwd,
         isWorkspaceHiddenByPolicy,
         computeHiddenSidebarRules,
+        matchSciverseUnifiedCatalog,
+        fetchSciverseMeshCatalog,
+        openSciverseOrLocalSession,
       },
     }
     return module.exports
