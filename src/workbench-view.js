@@ -909,6 +909,9 @@ export function mountWorkbench(element, options = {}) {
       if (liveAssistantCwd) {
         bridge?.setSessionCwd?.(liveAssistantCwd)
       }
+      if (snap?.capabilities?.hiddenWorkspacePolicy && typeof snap.capabilities.hiddenWorkspacePolicy === 'object') {
+        bridge?.setHiddenWorkspacePolicy?.(snap.capabilities.hiddenWorkspacePolicy)
+      }
       const serverDensity = snap?.settings?.uiDensity === 'compact' ? 'compact' : 'comfortable'
       if (prevRev === undefined || state.density !== serverDensity) {
         state.density = serverDensity
@@ -9934,6 +9937,8 @@ export function mountWorkbench(element, options = {}) {
       model: textOf(cur.model),
       reasoningEffort: cur.reasoningEffort === undefined || cur.reasoningEffort === null ? 'max' : textOf(cur.reasoningEffort),
       assistantWorkspacePath: textOf(cur.assistantWorkspacePath),
+      assistantSessionAliasPaths: arr(cur.assistantSessionAliasPaths).join('\n'),
+      assistantUnifyDefaultPaths: cur.assistantUnifyDefaultPaths !== false,
       sessionEnabled: cur.sessionEnabled === true,
       workspacePaths: arr(cur.workspacePaths).join('\n'),
       recordingEnabled: cur.recordingEnabled === true,
@@ -10005,6 +10010,7 @@ export function mountWorkbench(element, options = {}) {
       remoteAsrProbing: false,
     }
     state.modal = { kind: 'settings', saving: false, error: '', baseline: settingsPayload(state.settingsDraft) }
+    state.settingsUnifiedSessionsOpen = arr(cur.assistantSessionAliasPaths).length > 0
     renderModal({ resetScroll: true })
     if (initialTab === 'daily') focusDailySettings()
     if (state.settingsDraft.remoteAsrEnabled && state.settingsDraft.remoteAsrTransport === 'dsh_host_mcp' && hasDshMcpChannel()) {
@@ -10665,6 +10671,8 @@ export function mountWorkbench(element, options = {}) {
       model: d.model.trim(),
       reasoningEffort: textOf(d.reasoningEffort),
       assistantWorkspacePath: textOf(d.assistantWorkspacePath),
+      assistantSessionAliasPaths: String(d.assistantSessionAliasPaths ?? '').split('\n').map((s) => s.trim()).filter(Boolean),
+      assistantUnifyDefaultPaths: d.assistantUnifyDefaultPaths !== false,
       sessionEnabled: d.sessionEnabled,
       workspacePaths: d.workspacePaths.split('\n').map((s) => s.trim()).filter(Boolean),
       recordingEnabled: d.recordingEnabled,
@@ -10816,6 +10824,8 @@ export function mountWorkbench(element, options = {}) {
       if (save) save.disabled = Boolean(m.saving || (!dirty && settings().onboardingCompleted))
       const resetDefault = overlayEl.querySelector?.('[data-assistant-reset-default]')
       if (resetDefault) resetDefault.disabled = Boolean(!textOf(d.assistantWorkspacePath) || m.saving)
+      const clearAliases = overlayEl.querySelector?.('[data-assistant-clear-aliases]')
+      if (clearAliases) clearAliases.disabled = Boolean(!String(d.assistantSessionAliasPaths ?? '').split('\n').some((s) => s.trim()) || m.saving)
     }
   }
 
@@ -11125,6 +11135,113 @@ export function mountWorkbench(element, options = {}) {
           class: 'wb-hint',
           text: '小助理对话与 AGENTS.md 将落在该目录，并自动排除出业务记忆采集；保存后自动切换专属会话。星河启智下建议使用干净目录或正常绑定的本地项目目录。',
         }),
+        (() => {
+          const aliasLines = String(d.assistantSessionAliasPaths ?? '').split('\n').map((s) => s.trim()).filter(Boolean)
+          const unifiedCount = arr(state.snapshot?.assistantSessions).length
+          const unifiedOpen = Boolean(state.settingsUnifiedSessionsOpen)
+          const aliasAddSlot = (mountWorkspacePicker && unifiedOpen) ? el('div', { style: { display: 'inline-flex' } }) : null
+          if (aliasAddSlot) {
+            pendingModalMounts.push(() => {
+              try {
+                const handle = mountWorkspacePicker(aliasAddSlot, {
+                  mode: 'add',
+                  registerWorkspace: false,
+                  placeholder: '添加本机目录',
+                  ariaLabel: '添加跨端等价小助理目录',
+                  onChange: (pickedPath) => {
+                    const clean = textOf(pickedPath).replace(/[\\/]+$/u, '')
+                    if (!clean) return
+                    const curList = String(d.assistantSessionAliasPaths ?? '').split('\n').map((s) => s.trim()).filter(Boolean)
+                    if (!curList.includes(clean)) {
+                      d.assistantSessionAliasPaths = [...curList, clean].join('\n')
+                      state.settingsUnifiedSessionsOpen = true
+                      renderModal()
+                      syncSettingsStatus()
+                    }
+                  },
+                })
+                if (handle) mountedPickers.push(handle)
+              } catch (err) {
+                void err
+              }
+            })
+          }
+          return el('details', {
+            class: 'wb-disclosure wb-settings-advanced',
+            open: unifiedOpen,
+            dataset: { assistantUnifiedAdvanced: 'true' },
+            onToggle: (e) => {
+              const nextOpen = Boolean(e.target?.open)
+              if (state.settingsUnifiedSessionsOpen !== nextOpen) {
+                state.settingsUnifiedSessionsOpen = nextOpen
+                if (nextOpen && mountWorkspacePicker) renderModal()
+              }
+            },
+          },
+            el('summary', { class: 'wb-settings-advanced-summary' },
+              el('span', { text: '高级配置：跨端统一会话映射' }),
+              el('span', {
+                class: `wb-pill${aliasLines.length > 0 || d.assistantUnifyDefaultPaths ? ' is-verified' : ''}`,
+                text: aliasLines.length > 0
+                  ? `已映射 ${aliasLines.length} 条`
+                  : (d.assistantUnifyDefaultPaths ? '自动统一默认路径' : '未启用'),
+              }),
+              svgIcon(ICONS.chevronRight, 13),
+            ),
+            el('div', { class: 'wb-disclosure-body' },
+              toggleRow(
+                '自动统一各端默认 .assistant-workspace 会话',
+                d.assistantUnifyDefaultPaths !== false,
+                (v) => {
+                  d.assistantUnifyDefaultPaths = v
+                  renderModal()
+                  syncSettingsStatus()
+                },
+                { focusKey: 'set-assistant-unify-default' },
+              ),
+              el('label', { class: 'wb-field' },
+                el('span', { class: 'wb-field-label', text: '跨端等价会话路径（每行一条，支持混填 macOS / Windows 绝对路径）' }),
+                el('textarea', {
+                  class: 'wb-textarea is-mono',
+                  rows: '3',
+                  value: d.assistantSessionAliasPaths,
+                  placeholder: '例如：\n/Users/vian/sciverse/profiles/desktop/dsh-assistant/.assistant-workspace\nC:\\Users\\Administrator\\sciverse\\profiles\\desktop\\dsh-assistant\\.assistant-workspace',
+                  dataset: { focusKey: 'set-assistant-alias-paths' },
+                  attrs: { 'aria-label': '跨端等价会话路径' },
+                  onInput: (e) => {
+                    d.assistantSessionAliasPaths = e.target.value
+                  },
+                }),
+              ),
+              el('div', { class: 'wb-action-row', style: { justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' } },
+                el('div', { class: 'wb-action-row', style: { gap: '6px' } },
+                  aliasAddSlot,
+                  el('button', {
+                    class: 'wb-btn is-subtle is-sm',
+                    type: 'button',
+                    dataset: { assistantClearAliases: 'true' },
+                    disabled: aliasLines.length === 0 || m.saving,
+                    text: '清空映射',
+                    onClick: () => {
+                      d.assistantSessionAliasPaths = ''
+                      state.settingsUnifiedSessionsOpen = true
+                      renderModal()
+                      syncSettingsStatus()
+                    },
+                  }),
+                ),
+                el('span', {
+                  class: 'wb-hint',
+                  text: `当前统一列表共 ${unifiedCount} 个小助理会话`,
+                }),
+              ),
+              el('p', {
+                class: 'wb-hint',
+                text: '将 Mac 与 Windows 不同会话目录（含星河启智跨端同步会话）抽象为同一个小助理会话列表，可直接切换续聊；新建会话仍落在本机生效目录。小助理会话目录、后台分析目录与工单 worktree 目录会自动从工作区列表隐藏，且不影响跨端同步。',
+              }),
+            ),
+          )
+        })(),
         showRepairDetached ? el('div', { class: 'wb-banner is-danger' },
           el('span', { text: '检测到目录在星河启智中处于已解绑（detached）状态，直接对话会触发 PROJECT_NOT_FOUND。' }),
           el('button', {

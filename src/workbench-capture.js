@@ -33,7 +33,10 @@ import {
   HIDDEN_ASSISTANT_DIR_NAME,
   HIDDEN_ROUTINE_DIR_NAME,
   basenameForDisplay,
+  isCrossPlatformPathInside,
+  isHiddenWorktreePath,
   isPathInside,
+  normalizeAssistantAliasPaths,
   normalizePathForCompare,
 } from './workbench-path-utils.js'
 import { ANALYSIS_SESSION_META_KEY } from './workbench-session-llm.js'
@@ -130,6 +133,7 @@ export function createCapture({
   defaultAssistantWorkspace = '',
   analysisWorkspaceDir = '',
   routineWorkspaceDir = '',
+  worktreeBaseDir = '',
   onEpisodeEnqueued = () => {},
   onCaptured = () => {},
   logger = console,
@@ -344,8 +348,10 @@ export function createCapture({
       owned: ownedSessionIds(),
       assistantDir: resolveAssistantWorkspace(),
       defaultAssistantDir: resolveDefaultAssistantWorkspace(),
+      aliasAssistantDirs: normalizeAssistantAliasPaths(cfg.assistantSessionAliasPaths),
       analysisDir: resolveAnalysisWorkspace(),
       routineDir: resolveRoutineWorkspace(),
+      worktreeBaseDir: worktreeBaseDir ? normalizePathForCompare(worktreeBaseDir, pathOpts) : '',
       workspaceList,
       cwdCache: new Map(),
       pathOpts,
@@ -391,6 +397,14 @@ export function createCapture({
     }
     if (cwd && (basenameForDisplay(cwd) === HIDDEN_ASSISTANT_DIR_NAME || cwd.includes(`/${HIDDEN_ASSISTANT_DIR_NAME}/`))) {
       return { ok: false, reason: 'assistant_workspace' }
+    }
+    const aliasAssistantDirs = elCtx ? elCtx.aliasAssistantDirs : normalizeAssistantAliasPaths(cfg.assistantSessionAliasPaths)
+    if (rawCwd && aliasAssistantDirs.some((alias) => isCrossPlatformPathInside(rawCwd, alias))) {
+      return { ok: false, reason: 'assistant_workspace' }
+    }
+    const effectiveWorktreeBase = elCtx ? elCtx.worktreeBaseDir : worktreeBaseDir
+    if (rawCwd && isHiddenWorktreePath(rawCwd, effectiveWorktreeBase)) {
+      return { ok: false, reason: 'ticket_worktree' }
     }
     const analysisDir = elCtx ? elCtx.analysisDir : resolveAnalysisWorkspace()
     if (analysisDir && isPathInside(cwd, analysisDir, compareOpts)) {

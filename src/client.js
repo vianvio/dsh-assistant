@@ -42,11 +42,14 @@ window.__ModuleLoader__.load({
       let railOpen = true
       let ticketsSnapshot = null
       let pendingNavigate = null
+      let hiddenWorkspacePolicy = null
+      let hiddenWorkspacePolicySig = ''
       const pendingTokens = []
       const listeners = {
         session: new Set(),
         sessionCwd: new Set(),
         assistantSessions: new Set(),
+        hiddenWorkspacePolicy: new Set(),
         refs: new Set(),
         picker: new Set(),
         rail: new Set(),
@@ -79,6 +82,16 @@ window.__ModuleLoader__.load({
         setAssistantSessions(next) {
           assistantSessions = Array.isArray(next) ? next : []
           emit('assistantSessions', assistantSessions)
+        },
+        getHiddenWorkspacePolicy: () => hiddenWorkspacePolicy,
+        setHiddenWorkspacePolicy(next) {
+          const val = next && typeof next === 'object' ? next : null
+          let sig = ''
+          try { sig = val ? JSON.stringify(val) : '' } catch (err) { void err }
+          if (sig === hiddenWorkspacePolicySig && Boolean(val) === Boolean(hiddenWorkspacePolicy)) return
+          hiddenWorkspacePolicy = val
+          hiddenWorkspacePolicySig = sig
+          emit('hiddenWorkspacePolicy', hiddenWorkspacePolicy)
         },
         getReferences: () => references,
         pushReference(ref) {
@@ -1154,18 +1167,164 @@ window.__ModuleLoader__.load({
     }
 
     function normalizeClientPath(raw) {
-      const s = String(raw || '').trim().replace(/\\/g, '/').replace(/\/+$/u, '')
-      return /^[a-z]:/i.test(s) ? s.toLowerCase() : s
+      let s = String(raw || '').trim()
+      if (!s) return ''
+      s = s.replace(/\\/g, '/').replace(/\/+/g, '/')
+      if (/^[a-zA-Z]:\/?$/u.test(s)) return `${s[0].toLowerCase()}:/`
+      if (s.length > 1) s = s.replace(/\/+$/u, '')
+      return /^[a-zA-Z]:/u.test(s) ? s.toLowerCase() : s
+    }
+
+    function isClientPathInside(candidate, root) {
+      const c = normalizeClientPath(candidate)
+      const r = normalizeClientPath(root)
+      if (!c || !r) return false
+      if (c === r) return true
+      return r.endsWith('/') ? c.startsWith(r) : c.startsWith(`${r}/`)
+    }
+
+    function isClientHiddenWorktreePath(rawPath, worktreeBaseDir = '') {
+      const c = normalizeClientPath(rawPath)
+      if (!c) return false
+      if (worktreeBaseDir && isClientPathInside(c, worktreeBaseDir)) return true
+      return /(?:^|\/)(?:\.dsh-worktrees|dsh-assistant\/worktrees)(?:\/|$)/i.test(c)
+    }
+
+    function isPathHiddenByPolicy(rawPath, policy = null) {
+      const raw = String(rawPath || '').trim()
+      if (!raw) return false
+      const norm = normalizeClientPath(raw)
+      if (!norm) return false
+      if (/(?:^|\/)\.(?:assistant-workspace|analysis-workspace|routine-workspace)(?:\/|$)/i.test(norm)) return true
+      if (isClientHiddenWorktreePath(norm, policy?.worktreeBaseDir || '')) return true
+      const hiddenPaths = Array.isArray(policy?.hiddenPaths) ? policy.hiddenPaths : []
+      for (const hp of hiddenPaths) {
+        if (hp && isClientPathInside(norm, hp)) return true
+      }
+      const activeCwd = workbenchBridge.getSessionCwd()
+      if (activeCwd && isClientPathInside(norm, activeCwd)) return true
+      return false
+    }
+
+    function isWorkspaceHiddenByPolicy(ws, policy = null) {
+      if (!ws || typeof ws !== 'object') return false
+      if (ws.path && isPathHiddenByPolicy(ws.path, policy)) return true
+      const hiddenProjectIds = Array.isArray(policy?.hiddenProjectIds) ? policy.hiddenProjectIds : []
+      if (hiddenProjectIds.length > 0) {
+        const idSet = new Set(hiddenProjectIds.map((x) => String(x)))
+        const candidates = [ws.workspaceId, ws.id, ws.projectId, ws.cloudProjectId, ws.cloud?.projectId]
+        for (const id of candidates) {
+          if (id && idSet.has(String(id))) return true
+        }
+      }
+      return false
+    }
+
+    function isUnambiguousHiddenWorkspaceLabel(label, policy = null) {
+      const clean = String(label || '').trim()
+      if (!clean) return false
+      const lower = clean.toLowerCase()
+      if (lower === '.assistant-workspace' || lower === '.analysis-workspace' || lower === '.routine-workspace') return true
+      if (/^tk_[a-f0-9]{8,24}$/i.test(clean)) return true
+      const ticketIds = Array.isArray(policy?.hiddenTicketIds) ? policy.hiddenTicketIds : []
+      if (ticketIds.some((id) => String(id || '').trim().toLowerCase() === lower)) return true
+      return false
+    }
+
+    function escapeCssAttrValue(raw) {
+      return String(raw ?? '').replace(/\\/g, '\\\\').replace(/"/g, '\\"')
+    }
+
+    function computeHiddenSidebarRules({ workspaces = [], sessionsById = null, policy = null, domHiddenWorkspaceKeys = [], domHiddenSessionIds = [] } = {}) {
+      const wsItems = Array.isArray(workspaces) ? workspaces : []
+      const byId = sessionsById && typeof sessionsById === 'object' ? sessionsById : {}
+      const hiddenWorkspaceIds = new Set()
+      const hiddenSessionIds = new Set()
+      const attachedSessionIds = new Set()
+      const hiddenAttachedSessionIds = new Set()
+
+      for (const pid of (Array.isArray(policy?.hiddenProjectIds) ? policy.hiddenProjectIds : [])) {
+        if (pid) hiddenWorkspaceIds.add(String(pid))
+      }
+      for (const key of (Array.isArray(domHiddenWorkspaceKeys) ? domHiddenWorkspaceKeys : [])) {
+        if (key) hiddenWorkspaceIds.add(String(key))
+      }
+      for (const sid of (Array.isArray(domHiddenSessionIds) ? domHiddenSessionIds : [])) {
+        if (sid) hiddenSessionIds.add(String(sid))
+      }
+      for (const sid of (Array.isArray(policy?.hiddenSessionIds) ? policy.hiddenSessionIds : [])) {
+        if (sid) hiddenSessionIds.add(String(sid))
+      }
+
+      for (const ws of wsItems) {
+        const sids = Array.isArray(ws?.sessionIds) ? ws.sessionIds : []
+        for (const sid of sids) {
+          if (sid) attachedSessionIds.add(String(sid))
+        }
+        if (isWorkspaceHiddenByPolicy(ws, policy)) {
+          if (ws?.workspaceId) hiddenWorkspaceIds.add(String(ws.workspaceId))
+          if (ws?.id) hiddenWorkspaceIds.add(String(ws.id))
+          if (ws?.cloudProjectId) hiddenWorkspaceIds.add(String(ws.cloudProjectId))
+          for (const sid of sids) {
+            if (sid) {
+              hiddenSessionIds.add(String(sid))
+              hiddenAttachedSessionIds.add(String(sid))
+            }
+          }
+        }
+      }
+
+      for (const [sid, summary] of Object.entries(byId)) {
+        if (!sid) continue
+        if (hiddenAttachedSessionIds.has(sid) || hiddenSessionIds.has(sid)) {
+          hiddenSessionIds.add(sid)
+          continue
+        }
+        if (summary?.cwd && isPathHiddenByPolicy(summary.cwd, policy)) {
+          hiddenSessionIds.add(sid)
+        }
+      }
+
+      const ungroupedIds = Object.keys(byId).filter((sid) => !attachedSessionIds.has(sid))
+      const hideUngrouped = ungroupedIds.length > 0 && ungroupedIds.every((sid) => hiddenSessionIds.has(sid))
+
+      const selectors = []
+      for (const wsId of hiddenWorkspaceIds) {
+        const esc = escapeCssAttrValue(wsId)
+        selectors.push(`[data-row-key="workspace:${esc}"]`)
+        selectors.push(`[data-row-key="overflow:${esc}"]`)
+      }
+      if (hideUngrouped) {
+        selectors.push('[data-row-key="workspace:"]')
+        selectors.push('[data-row-key="overflow:"]')
+      }
+      for (const sid of hiddenSessionIds) {
+        const esc = escapeCssAttrValue(sid)
+        selectors.push(`[data-row-key="session:${esc}"]`)
+      }
+
+      const css = selectors.length > 0 ? `${selectors.join(',\n')} {\n  display: none !important;\n}` : ''
+      return {
+        selectors,
+        hiddenWorkspaceIds: [...hiddenWorkspaceIds],
+        hiddenSessionIds: [...hiddenSessionIds],
+        hideUngrouped,
+        css,
+      }
     }
 
     function isAssistantWorkspaceCwd(cwd) {
       const raw = String(cwd || '').trim()
       if (!raw) return false
-      if (/(?:^|[\\/])\.assistant-workspace(?:[\\/]|$)/u.test(raw)) return true
-      const activeCwd = normalizeClientPath(workbenchBridge.getSessionCwd())
-      if (!activeCwd) return false
-      const norm = normalizeClientPath(raw)
-      return norm === activeCwd || norm.startsWith(`${activeCwd}/`)
+      const policy = workbenchBridge.getHiddenWorkspacePolicy()
+      if (policy?.unifyDefaultAssistantPaths !== false && /(?:^|[\\/])\.assistant-workspace(?:[\\/]|$)/i.test(raw)) return true
+      const activeCwd = workbenchBridge.getSessionCwd()
+      if (activeCwd && isClientPathInside(raw, activeCwd)) return true
+      const assistantPaths = Array.isArray(policy?.assistantPaths) ? policy.assistantPaths : []
+      for (const ap of assistantPaths) {
+        if (ap && isClientPathInside(raw, ap)) return true
+      }
+      return false
     }
 
     function mergeLiveAssistantSessions(sessions, liveById, fallbackId = null, fallbackBlank = false) {
@@ -1206,6 +1365,9 @@ window.__ModuleLoader__.load({
       if (!data || typeof data !== 'object') return data
       if (Array.isArray(data.sessions)) {
         workbenchBridge.setAssistantSessions(data.sessions)
+      }
+      if (data.hiddenWorkspacePolicy && typeof data.hiddenWorkspacePolicy === 'object') {
+        workbenchBridge.setHiddenWorkspacePolicy(data.hiddenWorkspacePolicy)
       }
       const sid = data?.binding?.sessionId ?? data?.activeSessionId ?? null
       const cwd = data?.binding?.cwd ?? null
@@ -1535,6 +1697,17 @@ window.__ModuleLoader__.load({
                           flex: 'none',
                         },
                       }, '最近') : null,
+                      item.remotePath && item.platformLabel ? React.createElement('span', {
+                        title: item.cwd || item.platformLabel,
+                        style: {
+                          fontSize: 10,
+                          padding: '0 4px',
+                          borderRadius: 4,
+                          background: palette.subtleBg,
+                          color: 'var(--dsw-alias-label-tertiary, inherit)',
+                          flex: 'none',
+                        },
+                      }, item.platformLabel) : null,
                     ),
                   (statusText || timeText) ? React.createElement('div', {
                     style: {
@@ -3614,6 +3787,9 @@ window.__ModuleLoader__.load({
           setAssistantSessions(data.sessions)
           workbenchBridge.setAssistantSessions(data.sessions)
         }
+        if (data?.hiddenWorkspacePolicy && typeof data.hiddenWorkspacePolicy === 'object') {
+          workbenchBridge.setHiddenWorkspacePolicy(data.hiddenWorkspacePolicy)
+        }
         if (cwd) {
           setDedicatedCwd(cwd)
           workbenchBridge.setSessionCwd(cwd)
@@ -3806,9 +3982,9 @@ window.__ModuleLoader__.load({
         let stop
         setError('')
         Promise.all([
-          import('/plugins/dsh-assistant/workbench-assets/workbench-view.js?v=0.5.2-win-model-1&attempt=' + attempt),
+          import('/plugins/dsh-assistant/workbench-assets/workbench-view.js?v=0.5.3-unified-sessions-1&attempt=' + attempt),
           import('/plugins/dsh-assistant/workbench-assets/workbench-model-picker.js?v=0.5.2-win-model-1'),
-          import('/plugins/dsh-assistant/workbench-assets/workbench-workspace-picker.js?v=0.5.1-dsh030'),
+          import('/plugins/dsh-assistant/workbench-assets/workbench-workspace-picker.js?v=0.5.3-unified-sessions-1'),
         ])
           .then(async ([view, picker, wsPicker]) => {
             if (disposed || !element.current) return
@@ -3879,6 +4055,8 @@ window.__ModuleLoader__.load({
               locale,
               renderFactorySlot: typeof slotHelpersRef.current.renderFactorySlot === 'function' ? boundRenderFactorySlot : undefined,
               getWorkspaces: () => readClientService(ctx, 'workspaces'),
+              excludeWorkspace: (ws) => isWorkspaceHiddenByPolicy(ws, workbenchBridge.getHiddenWorkspacePolicy()),
+              subscribeExclude: (fn) => workbenchBridge.subscribe('hiddenWorkspacePolicy', fn),
             })
             const conn = readClientService(ctx, 'connection')
             const rpcTransport = conn?.rpc
@@ -4106,6 +4284,136 @@ window.__ModuleLoader__.load({
         React.createElement('path', { d: 'M12 3.5l1.5 5 5 1.5-5 1.5-1.5 5-1.5-5-5-1.5 5-1.5 1.5-5Z M18.5 15.5l.7 2.3 2.3.7-2.3.7-.7 2.3-.7-2.3-2.3-.7 2.3-.7.7-2.3Z' }))
     }
 
+    /**
+     * 在 DSH 与星河启智左侧工作区列表中精准隐藏小助理会话目录、后台隔离目录与工单 worktree 目录。
+     * 仅做视图层非破坏式隐藏，完全保留星河启智跨端同步与底层会话日志。
+     */
+    function installSidebarWorkspaceFilter(ctx) {
+      if (typeof document === 'undefined' || !document.head) return
+      const STYLE_ID = 'dsh-assistant-hidden-workspaces'
+      let styleEl = document.getElementById(STYLE_ID)
+      if (!styleEl) {
+        styleEl = document.createElement('style')
+        styleEl.id = STYLE_ID
+        document.head.appendChild(styleEl)
+      }
+
+      let disposed = false
+      let lastCss = ''
+      let scheduled = false
+
+      const scanRemoteDomHiddenRows = (policy, knownLocalWsIds) => {
+        const keys = []
+        const sids = []
+        try {
+          const rows = document.querySelectorAll('[data-row-key^="workspace:"]')
+          for (const row of rows) {
+            const rowKey = row.getAttribute('data-row-key') || ''
+            const wsKey = rowKey.slice('workspace:'.length)
+            if (!wsKey || knownLocalWsIds.has(wsKey)) continue
+            const labelText = String(row.querySelector?.('[class*="title"]')?.textContent ?? row.textContent ?? '').trim()
+            if (!isUnambiguousHiddenWorkspaceLabel(labelText, policy)) continue
+            keys.push(wsKey)
+            let sibling = row.nextElementSibling
+            while (sibling) {
+              const sk = sibling.getAttribute?.('data-row-key') || ''
+              if (sk.startsWith('workspace:')) break
+              if (sk.startsWith('session:')) {
+                const sid = sk.slice('session:'.length)
+                if (sid) sids.push(sid)
+              }
+              sibling = sibling.nextElementSibling
+            }
+          }
+        } catch (err) {
+          void err
+        }
+        return { keys, sids }
+      }
+
+      const recompute = () => {
+        if (disposed) return
+        scheduled = false
+        const wsSvc = readClientService(ctx, 'workspaces')
+        const wsStore = workspaceListStore(wsSvc)
+        const workspaces = wsStore?.getSnapshot?.()?.items ?? []
+        const sessionsById = readClientService(ctx, 'sessions')?.list?.getSnapshot?.()?.byId ?? null
+        const policy = workbenchBridge.getHiddenWorkspacePolicy()
+        const knownLocalWsIds = new Set(
+          (Array.isArray(workspaces) ? workspaces : [])
+            .map((w) => String(w?.workspaceId ?? w?.id ?? ''))
+            .filter(Boolean),
+        )
+        const domHidden = scanRemoteDomHiddenRows(policy, knownLocalWsIds)
+        const rules = computeHiddenSidebarRules({
+          workspaces,
+          sessionsById,
+          policy,
+          domHiddenWorkspaceKeys: domHidden.keys,
+          domHiddenSessionIds: domHidden.sids,
+        })
+        if (rules.css !== lastCss) {
+          lastCss = rules.css
+          styleEl.textContent = lastCss
+        }
+      }
+
+      const schedule = () => {
+        if (disposed || scheduled) return
+        scheduled = true
+        if (typeof queueMicrotask === 'function') queueMicrotask(recompute)
+        else setTimeout(recompute, 0)
+      }
+
+      const cleanups = []
+      const wsStore = workspaceListStore(readClientService(ctx, 'workspaces'))
+      if (typeof wsStore?.subscribe === 'function') {
+        try {
+          const unsubWs = wsStore.subscribe(schedule)
+          if (typeof unsubWs === 'function') cleanups.push(unsubWs)
+        } catch (err) { void err }
+      }
+      const sessList = readClientService(ctx, 'sessions')?.list
+      if (typeof sessList?.subscribe === 'function') {
+        try {
+          const unsubSess = sessList.subscribe(schedule)
+          if (typeof unsubSess === 'function') cleanups.push(unsubSess)
+        } catch (err) { void err }
+      }
+      cleanups.push(workbenchBridge.subscribe('hiddenWorkspacePolicy', schedule))
+      cleanups.push(workbenchBridge.subscribe('sessionCwd', schedule))
+      cleanups.push(workbenchBridge.subscribe('assistantSessions', schedule))
+
+      if (typeof MutationObserver === 'function' && document.body) {
+        try {
+          const observer = new MutationObserver((mutations) => {
+            for (const m of mutations) {
+              if (m.target === styleEl) continue
+              if (m.addedNodes?.length) {
+                schedule()
+                return
+              }
+            }
+          })
+          observer.observe(document.body, { childList: true, subtree: true })
+          cleanups.push(() => observer.disconnect())
+        } catch (err) { void err }
+      }
+
+      recompute()
+      // 启动时主动拉取一次会话隐藏策略，无需等用户打开小助理面板才生效
+      void refreshAssistantSessions()
+
+      const dispose = () => {
+        disposed = true
+        for (const fn of cleanups) {
+          try { fn() } catch (err) { void err }
+        }
+        try { styleEl?.remove?.() } catch (err) { void err }
+      }
+      ctx.effect?.(() => dispose, 'dsh-assistant: sidebar hidden workspaces')
+    }
+
     function apply(ctx) {
       const openSessionFromCard = resolveSessionOpener(ctx)
       // 注册工作台主视图（含嵌入式专属对话子槽位 dsh-assistant.chat）
@@ -4157,6 +4465,8 @@ window.__ModuleLoader__.load({
 
       // ② 会话切换与窗口焦点上报（管理完成通知）
       watchActiveSession(ctx)
+      // ②b 隐藏侧边栏中的小助理会话目录与工单 worktree 目录
+      installSidebarWorkspaceFilter(ctx)
 
       // ③ 命令通道：接收"打开某个会话"（点宠物上的完成通知时由宿主派发）。
       //    不在这里等某个具体的服务：接口两代不同，命令到来时再解析（见 resolveSessionOpener）。
@@ -4192,6 +4502,11 @@ window.__ModuleLoader__.load({
         AssistantConversationHeaderSwitcher,
         AssistantSidebarSessionsTrigger,
         mergeLiveAssistantSessions,
+        normalizeClientPath,
+        isClientPathInside,
+        isAssistantWorkspaceCwd,
+        isWorkspaceHiddenByPolicy,
+        computeHiddenSidebarRules,
       },
     }
     return module.exports

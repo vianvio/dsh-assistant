@@ -121,6 +121,7 @@ export function mountWorkbench(ctx, logger = console, options = {}) {
           defaultAssistantWorkspace,
           analysisWorkspaceDir,
           routineWorkspaceDir,
+          worktreeBaseDir,
           logger,
           onCaptured: (ev) => {
             localCore?.notify?.(ev)

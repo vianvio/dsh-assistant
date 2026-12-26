@@ -54,6 +54,7 @@ import {
   basenameForDisplay,
   expandUserPath,
   isPathInside,
+  normalizeAssistantAliasPaths,
   normalizePathForCompare,
   systemTimeZone,
 } from './workbench-path-utils.js'
@@ -119,6 +120,8 @@ export const DEFAULT_SETTINGS = Object.freeze({
   dailyTokenBudget: 0,
   uiDensity: 'comfortable',
   assistantWorkspacePath: '', // 留空使用默认隐藏专属目录（.assistant-workspace）；填绝对路径可自定义小助理默认会话目录
+  assistantSessionAliasPaths: [], // 高级配置：跨端统一会话等价路径列表（支持混填 macOS/Windows 路径，抽象为统一小助理会话）
+  assistantUnifyDefaultPaths: true, // 高级配置：自动将各端默认 .assistant-workspace 路径下的跨端同步会话合并为统一小助理会话
   workspacePaths: [],
   onboardingCompleted: false, // 初次使用引导（选择分析模型与数据源）是否已完成
   sessionEnabled: false,
@@ -1838,6 +1841,8 @@ export function createMemoryStore({ filePath = ':memory:', logger = console, now
       ...DEFAULT_SETTINGS,
       ...stored,
       assistantWorkspacePath: expandUserPath(stored.assistantWorkspacePath ?? ''),
+      assistantSessionAliasPaths: normalizeAssistantAliasPaths(stored.assistantSessionAliasPaths),
+      assistantUnifyDefaultPaths: stored.assistantUnifyDefaultPaths !== false,
       recordingEnabled: Boolean(audioSources.dingtalkDws.enabled),
       asrBackendMode: audioSources.remoteAsr.mode,
       remoteAsrBaseUrl: audioSources.remoteAsr.baseUrl,
@@ -1860,6 +1865,8 @@ export function createMemoryStore({ filePath = ':memory:', logger = console, now
       const flatRemoteAliases = extractFlatRemoteAsrAliases(sanitizedPatch)
       const next = { ...DEFAULT_SETTINGS, ...current, ...sanitizedPatch }
       next.assistantWorkspacePath = expandUserPath(next.assistantWorkspacePath ?? '')
+      next.assistantSessionAliasPaths = normalizeAssistantAliasPaths(next.assistantSessionAliasPaths)
+      next.assistantUnifyDefaultPaths = next.assistantUnifyDefaultPaths !== false
       if (sanitizedPatch.syncPolicies) {
         next.syncPolicies = {
           sessions: { ...DEFAULT_SETTINGS.syncPolicies.sessions, ...(current.syncPolicies?.sessions ?? {}), ...(sanitizedPatch.syncPolicies.sessions ?? {}) },

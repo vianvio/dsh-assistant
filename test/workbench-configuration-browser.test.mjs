@@ -310,3 +310,32 @@ test('设置弹窗分析模型页：内置原生分组下拉可直接选模型�
   assert.deepEqual(exceptions, [])
 })
 
+test('设置弹窗工作区页：高级配置可配置跨端等价小助理路径并持久化生效', browserOptions, async (t) => {
+  const { evaluate, until, store, exceptions } = await openWorkbench(t, {
+    settings: {
+      assistantWorkspacePath: '',
+      assistantSessionAliasPaths: [],
+      assistantUnifyDefaultPaths: true,
+    },
+  })
+  await evaluate(`find('[aria-label="打开设置"], [title="设置"], [data-wb-open-settings]')?.click() || [...root.querySelectorAll('button')].find(b => b.getAttribute('aria-label')?.includes('设置') || b.title?.includes('设置'))?.click()`)
+  await until("!!find('[data-assistant-unified-advanced]')")
+  await evaluate(`find('[data-assistant-unified-advanced] summary').click()`)
+  await until("!!find('[data-focus-key=\"set-assistant-alias-paths\"]')")
+  await evaluate(`(() => {
+    const ta = find('[data-focus-key="set-assistant-alias-paths"]')
+    ta.value = '/Users/vian/sciverse/profiles/desktop/dsh-assistant/.assistant-workspace\\nC:\\\\Users\\\\Administrator\\\\sciverse\\\\profiles\\\\desktop\\\\dsh-assistant\\\\.assistant-workspace'
+    ta.dispatchEvent(new Event('input', { bubbles: true }))
+  })()`)
+  assert.equal(await evaluate("find('[data-settings-save]').disabled"), false)
+  await evaluate(`find('[data-settings-save]').click()`)
+  await until("!find('.wb-dialog.is-settings')")
+  assert.deepEqual(store.settings().assistantSessionAliasPaths, [
+    '/Users/vian/sciverse/profiles/desktop/dsh-assistant/.assistant-workspace',
+    'C:\\Users\\Administrator\\sciverse\\profiles\\desktop\\dsh-assistant\\.assistant-workspace',
+  ])
+  assert.equal(store.settings().assistantUnifyDefaultPaths, true)
+  assert.deepEqual(exceptions, [])
+})
+
+

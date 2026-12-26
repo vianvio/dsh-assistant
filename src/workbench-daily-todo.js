@@ -46,7 +46,10 @@ import {
   HIDDEN_ASSISTANT_DIR_NAME,
   HIDDEN_ROUTINE_DIR_NAME,
   basenameForDisplay,
+  isCrossPlatformPathInside,
+  isHiddenWorktreePath,
   isPathInside,
+  normalizeAssistantAliasPaths,
   normalizePathForCompare,
   systemTimeZone,
 } from './workbench-path-utils.js'
@@ -1073,6 +1076,13 @@ export function createDailyTodoEngine({
     if (assistantDir && isPathInside(normCwd, assistantDir, pathOpts)) return { ok: false, reason: 'assistant_workspace' }
     if (normCwd && (basenameForDisplay(normCwd) === HIDDEN_ASSISTANT_DIR_NAME || normCwd.includes(`/${HIDDEN_ASSISTANT_DIR_NAME}/`))) {
       return { ok: false, reason: 'assistant_workspace' }
+    }
+    const aliasPaths = normalizeAssistantAliasPaths(settingsNow()?.assistantSessionAliasPaths)
+    if (cwd && aliasPaths.some((alias) => isCrossPlatformPathInside(cwd, alias))) {
+      return { ok: false, reason: 'assistant_workspace' }
+    }
+    if (cwd && isHiddenWorktreePath(cwd)) {
+      return { ok: false, reason: 'ticket_worktree' }
     }
 
     const analysisDir = normalizePathForCompare(

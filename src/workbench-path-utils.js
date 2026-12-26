@@ -19,6 +19,119 @@ import { join, posix, win32 } from 'node:path'
 export const HIDDEN_ASSISTANT_DIR_NAME = '.assistant-workspace'
 export const HIDDEN_ANALYSIS_DIR_NAME = '.analysis-workspace'
 export const HIDDEN_ROUTINE_DIR_NAME = '.routine-workspace'
+export const HIDDEN_INTERNAL_DIR_NAMES = Object.freeze([
+  HIDDEN_ASSISTANT_DIR_NAME,
+  HIDDEN_ANALYSIS_DIR_NAME,
+  HIDDEN_ROUTINE_DIR_NAME,
+])
+
+/** 推断路径字符串的操作系统风格（用于跨端映射，允许在 macOS 上校验 Windows 路径，反之亦然）。 */
+export function detectPathPlatform(rawPath) {
+  const s = String(rawPath ?? '').trim()
+  if (!s) return null
+  if (/^[a-zA-Z]:[\\/]/u.test(s) || /^\\\\[^\\]+\\[^\\]+/u.test(s) || /^\/\/[^/]+\/[^/]+/u.test(s)) {
+    return 'win32'
+  }
+  if (s.startsWith('/')) return 'posix'
+  return null
+}
+
+/** 跨平台绝对路径校验：接受 POSIX (`/Users/...`) 或 Windows (`C:\...` / `D:/...` / `\\host\share`) 绝对路径。 */
+export function isAnyAbsolutePath(rawPath) {
+  const s = String(rawPath ?? '').trim()
+  if (!s || /[\x00-\x1f]/u.test(s)) return false
+  return detectPathPlatform(s) !== null
+}
+
+/**
+ * 跨平台归一化路径（纯字符串，不触碰文件系统）：
+ *  - Windows 路径：统一为正斜杠、去除末尾分隔符（保留 `c:/`）、全量小写折叠；
+ *  - POSIX 路径：`posix.normalize`、去除末尾分隔符（保留 `/`）、保持大小写。
+ */
+export function normalizeCrossPlatformPath(rawPath) {
+  const raw = String(rawPath ?? '').trim()
+  if (!raw) return ''
+  const detected = detectPathPlatform(raw)
+  if (detected === 'win32') {
+    const normalized = win32.normalize(raw.replace(/\//g, '\\'))
+    const slashed = normalized.replace(/\\/g, '/')
+    const stripped = /^[a-zA-Z]:\/$/.test(slashed) ? slashed : slashed.replace(/\/+$/u, '')
+    return stripped.toLowerCase()
+  }
+  const normalized = posix.normalize(raw.replace(/\\/g, '/'))
+  return normalized.length > 1 ? normalized.replace(/\/+$/u, '') : normalized
+}
+
+/** 跨平台判断 candidate 是否等于或位于 root 目录之内（POSIX 与 Windows 路径互不相交）。 */
+export function isCrossPlatformPathInside(candidate, root) {
+  const pC = detectPathPlatform(candidate)
+  const pR = detectPathPlatform(root)
+  if (pC && pR && pC !== pR) return false
+  const c = normalizeCrossPlatformPath(candidate)
+  const r = normalizeCrossPlatformPath(root)
+  if (!c || !r) return false
+  if (c === r) return true
+  if (r.endsWith('/')) return c.startsWith(r)
+  return c.startsWith(`${r}/`)
+}
+
+/** 归一化跨端等价小助理路径列表（去重、去空、本机 `~` 展开，保留异端原始风格路径）。 */
+export function normalizeAssistantAliasPaths(rawList, { platform = process.platform, homeDir = homedir() } = {}) {
+  const items = Array.isArray(rawList)
+    ? rawList
+    : (typeof rawList === 'string' ? rawList.split(/\r?\n/u) : [])
+  const seen = new Set()
+  const out = []
+  for (const item of items) {
+    const trimmed = String(item ?? '').trim()
+    if (!trimmed) continue
+    let cleaned = trimmed
+    if (trimmed === '~' || trimmed.startsWith('~/') || (platform === 'win32' && trimmed.startsWith('~\\'))) {
+      cleaned = expandUserPath(trimmed, { platform, homeDir })
+    } else if (detectPathPlatform(trimmed) === 'win32') {
+      const normalized = win32.normalize(trimmed.replace(/\//g, '\\'))
+      cleaned = /^[a-zA-Z]:[\\/]+$/u.test(normalized)
+        ? `${normalized.slice(0, 2)}\\`
+        : normalized.replace(/[\\/]+$/u, '')
+    } else if (detectPathPlatform(trimmed) === 'posix') {
+      const normalized = posix.normalize(trimmed.replace(/\\/g, '/'))
+      cleaned = normalized.length > 1 ? normalized.replace(/\/+$/u, '') : normalized
+    }
+    const key = normalizeCrossPlatformPath(cleaned)
+    if (!key || seen.has(key)) continue
+    seen.add(key)
+    out.push(cleaned)
+  }
+  return out
+}
+
+/** 判断路径是否属于小助理工单 worktree 隔离目录（含本机与跨端路径）。 */
+export function isHiddenWorktreePath(rawPath, worktreeBaseDir = '') {
+  const norm = normalizeCrossPlatformPath(rawPath)
+  if (!norm) return false
+  if (worktreeBaseDir && isCrossPlatformPathInside(norm, worktreeBaseDir)) return true
+  if (/(?:^|\/)dsh-assistant\/worktrees(?:\/|$)/iu.test(norm)) return true
+  return false
+}
+
+/** 判断路径是否属于任意固定隐藏目录（.assistant-workspace / .analysis-workspace / .routine-workspace）。 */
+export function hasHiddenInternalDirSegment(rawPath) {
+  const norm = normalizeCrossPlatformPath(rawPath)
+  if (!norm) return false
+  return HIDDEN_INTERNAL_DIR_NAMES.some((seg) => (
+    norm.endsWith(`/${seg}`) || norm.includes(`/${seg}/`) || norm === seg
+  ))
+}
+
+/** 识别路径对应的平台标签（用于跨端统一会话 UI 徽章展示）。 */
+export function describePathPlatform(rawPath) {
+  const s = String(rawPath ?? '').trim()
+  if (!s) return ''
+  if (detectPathPlatform(s) === 'win32') return 'Windows'
+  if (/^\/Users\//u.test(s)) return 'macOS'
+  if (/^\/(?:home|root)\//u.test(s)) return 'Linux'
+  return detectPathPlatform(s) === 'posix' ? 'POSIX' : ''
+}
 
 export function systemTimeZone() {
   try {

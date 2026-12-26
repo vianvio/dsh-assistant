@@ -38,6 +38,14 @@ export function workspacePathLabel(raw) {
   return parts[parts.length - 1] || norm
 }
 
+export function isDefaultExcludedWorkspacePath(raw) {
+  const s = String(raw ?? '').trim().replace(/\\/g, '/')
+  if (!s) return false
+  if (/(?:^|\/)\.(?:assistant-workspace|analysis-workspace|routine-workspace)(?:\/|$)/i.test(s)) return true
+  if (/(?:^|\/)(?:\.dsh-worktrees|dsh-assistant\/worktrees)(?:\/|$)/i.test(s)) return true
+  return false
+}
+
 /** Locate the native WorkspacePicker component without calling its conversation inject. */
 export function registeredWorkspacePicker(slots) {
   const entries = slots?.entries?.(WORKSPACE_PICKER_SLOT) ?? []
@@ -55,11 +63,29 @@ export function createWorkspacePickerAdapter({
   getWorkspaces,
   slots,
   registerWorkspace = true,
+  excludeWorkspace = null,
+  subscribeExclude = null,
   logger = console,
 } = {}) {
   const pickedPaths = new Map()
+  let cachedRawSnap = null
+  let cachedVisibleKey = ''
+  let cachedFilteredSnap = EMPTY_SNAPSHOT
 
-  function readSnapshot() {
+  function isExcludedItem(ws) {
+    if (!ws) return false
+    if (isDefaultExcludedWorkspacePath(ws?.path)) return true
+    if (typeof excludeWorkspace === 'function') {
+      try {
+        if (excludeWorkspace(ws)) return true
+      } catch (err) {
+        logger.warn?.('dsh-assistant: 过滤工作区条目跳过: ' + (err?.message ?? err))
+      }
+    }
+    return false
+  }
+
+  function readRawSnapshot() {
     try {
       const snap = getWorkspaces?.()?.list?.getSnapshot?.()
       if (snap && Array.isArray(snap.items)) return snap
@@ -69,20 +95,53 @@ export function createWorkspacePickerAdapter({
     return EMPTY_SNAPSHOT
   }
 
+  function readSnapshot() {
+    const snap = readRawSnapshot()
+    if (!snap.items.length) return snap
+    const filteredItems = snap.items.filter((ws) => !isExcludedItem(ws))
+    if (filteredItems.length === snap.items.length) {
+      cachedRawSnap = snap
+      cachedVisibleKey = ''
+      cachedFilteredSnap = snap
+      return snap
+    }
+    const visibleKey = filteredItems.map((ws) => String(ws?.workspaceId ?? ws?.path ?? '')).join('\0')
+    if (cachedRawSnap === snap && cachedVisibleKey === visibleKey && cachedFilteredSnap) {
+      return cachedFilteredSnap
+    }
+    cachedRawSnap = snap
+    cachedVisibleKey = visibleKey
+    cachedFilteredSnap = { ...snap, items: filteredItems }
+    return cachedFilteredSnap
+  }
+
   function subscribeWorkspaces(listener) {
+    const cleanups = []
     try {
       const unsub = getWorkspaces?.()?.list?.subscribe?.(listener)
-      return typeof unsub === 'function' ? unsub : () => {}
+      if (typeof unsub === 'function') cleanups.push(unsub)
     } catch (err) {
       logger.warn?.('dsh-assistant: 订阅工作区列表失败: ' + (err?.message ?? err))
-      return () => {}
+    }
+    if (typeof subscribeExclude === 'function') {
+      try {
+        const unsubEx = subscribeExclude(listener)
+        if (typeof unsubEx === 'function') cleanups.push(unsubEx)
+      } catch (err) {
+        logger.warn?.('dsh-assistant: 订阅工作区隐藏策略失败: ' + (err?.message ?? err))
+      }
+    }
+    return () => {
+      for (const fn of cleanups) {
+        try { fn() } catch (err) { void err }
+      }
     }
   }
 
   function findByPath(rawPath) {
     const target = normalizeWorkspacePath(rawPath)
     if (!target) return null
-    return readSnapshot().items.find((w) => normalizeWorkspacePath(w?.path) === target) ?? null
+    return readRawSnapshot().items.find((w) => normalizeWorkspacePath(w?.path) === target) ?? null
   }
 
   function resolvePickedPath(workspaceId) {
@@ -90,7 +149,7 @@ export function createWorkspacePickerAdapter({
       const path = pickedPaths.get(workspaceId)
       return { path, workspace: findByPath(path) }
     }
-    const ws = readSnapshot().items.find((w) => w?.workspaceId === workspaceId) ?? null
+    const ws = readRawSnapshot().items.find((w) => w?.workspaceId === workspaceId) ?? null
     if (ws?.path) return { path: normalizeWorkspacePath(ws.path), workspace: ws }
     if (typeof workspaceId === 'string' && workspaceId.startsWith(SYNTHETIC_PREFIX)) {
       const path = normalizeWorkspacePath(workspaceId.slice(SYNTHETIC_PREFIX.length))
@@ -157,6 +216,8 @@ export function createWorkbenchWorkspacePicker({
   locale,
   getWorkspaces,
   renderFactorySlot,
+  excludeWorkspace = null,
+  subscribeExclude = null,
   logger = console,
 }) {
   const { useCallback, useEffect, useRef, useState, useSyncExternalStore } = React
@@ -240,7 +301,14 @@ export function createWorkbenchWorkspacePicker({
     mount.dataset.workbenchWorkspacePicker = mode
     node.append(mount)
 
-    const adapter = createWorkspacePickerAdapter({ getWorkspaces, slots, registerWorkspace, logger })
+    const adapter = createWorkspacePickerAdapter({
+      getWorkspaces,
+      slots,
+      registerWorkspace,
+      excludeWorkspace: typeof options.excludeWorkspace === 'function' ? options.excludeWorkspace : excludeWorkspace,
+      subscribeExclude: typeof options.subscribeExclude === 'function' ? options.subscribeExclude : subscribeExclude,
+      logger,
+    })
     const rawBind = locale?.bind?.('workspace')
     const t = (key, params) => {
       if (typeof rawBind === 'function') {

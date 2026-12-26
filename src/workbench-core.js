@@ -30,13 +30,21 @@ import {
   HIDDEN_ASSISTANT_DIR_NAME,
   HIDDEN_ROUTINE_DIR_NAME,
   basenameForDisplay,
+  describePathPlatform,
+  detectPathPlatform,
   ensureHiddenAssistantDir,
   expandUserPath,
+  hasHiddenInternalDirSegment,
   healDetachedSciverseProjectMetadata,
   inspectSciverseProjectMetadata,
   isAbsoluteUserPath,
+  isAnyAbsolutePath,
   isBlockedAssistantDir,
+  isCrossPlatformPathInside,
+  isHiddenWorktreePath,
   isPathInside,
+  normalizeAssistantAliasPaths,
+  normalizeCrossPlatformPath,
   normalizePathForCompare,
 } from './workbench-path-utils.js'
 import {
@@ -145,6 +153,206 @@ export function createWorkbenchCore({
     || (store.filePath && store.filePath !== ':memory:' ? join(dirname(store.filePath), HIDDEN_ROUTINE_DIR_NAME) : '')
     || (defaultAssistantWorkspace ? join(dirname(defaultAssistantWorkspace), HIDDEN_ROUTINE_DIR_NAME) : ''),
   ).trim()
+  const resolveWorktreeBaseDir = () => String(
+    worktreeBaseDir
+    || (store.filePath && store.filePath !== ':memory:' ? join(dirname(store.filePath), 'worktrees') : '')
+    || (defaultAssistantWorkspace ? join(dirname(defaultAssistantWorkspace), 'worktrees') : ''),
+  ).trim()
+
+  function resolveUnifiedAssistantConfig() {
+    const cfg = store.settings?.() ?? {}
+    const primary = resolveAssistantWorkspace()
+    const aliases = normalizeAssistantAliasPaths(cfg.assistantSessionAliasPaths)
+    const unifyDefaults = cfg.assistantUnifyDefaultPaths !== false
+    return { primary, aliases, unifyDefaults }
+  }
+
+  /**
+   * 判断任意会话目录（支持 Mac/Windows 跨端同步路径）是否归属统一「小助理」会话空间：
+   *  1. 命中本机当前生效的小助理路径；
+   *  2. 命中高级配置中的跨端等价路径（assistantSessionAliasPaths）；
+   *  3. 开启 assistantUnifyDefaultPaths 时，命中任意端的默认 .assistant-workspace 目录。
+   */
+  function isUnifiedAssistantCwd(rawCwd) {
+    const raw = String(rawCwd ?? '').trim()
+    if (!raw) return false
+    const normCross = normalizeCrossPlatformPath(raw)
+    if (!normCross) return false
+    if (
+      normCross.endsWith(`/${HIDDEN_ANALYSIS_DIR_NAME}`)
+      || normCross.includes(`/${HIDDEN_ANALYSIS_DIR_NAME}/`)
+      || normCross.endsWith(`/${HIDDEN_ROUTINE_DIR_NAME}`)
+      || normCross.includes(`/${HIDDEN_ROUTINE_DIR_NAME}/`)
+      || isHiddenWorktreePath(raw, resolveWorktreeBaseDir())
+    ) {
+      return false
+    }
+    const { primary, aliases, unifyDefaults } = resolveUnifiedAssistantConfig()
+    if (primary && isCrossPlatformPathInside(raw, primary)) return true
+    if (aliases.some((alias) => isCrossPlatformPathInside(raw, alias))) return true
+    if (unifyDefaults && (normCross.endsWith(`/${HIDDEN_ASSISTANT_DIR_NAME}`) || normCross.includes(`/${HIDDEN_ASSISTANT_DIR_NAME}/`))) {
+      return true
+    }
+    return false
+  }
+
+  function collectIsolatedTicketWorktrees() {
+    const paths = new Set()
+    const sessionIds = new Set()
+    const ticketIds = new Set()
+    try {
+      const tickets = store.listOrchTickets?.({ limit: 400 }) ?? []
+      for (const tk of tickets) {
+        const eff = String(tk?.effectiveCwd ?? '').trim()
+        const root = String(tk?.workspaceRoot ?? '').trim()
+        const isIsolated = tk?.isolationMode === 'worktree'
+          || (eff && isHiddenWorktreePath(eff, resolveWorktreeBaseDir()))
+        if (isIsolated && eff && (!root || normalizeCrossPlatformPath(eff) !== normalizeCrossPlatformPath(root))) {
+          paths.add(eff)
+          if (tk?.activeSessionId) sessionIds.add(String(tk.activeSessionId))
+          if (tk?.ticketId) ticketIds.add(String(tk.ticketId))
+          const dirBase = basenameForDisplay(eff)
+          if (dirBase) ticketIds.add(dirBase)
+        }
+      }
+    } catch (err) {
+      logger?.debug?.(`dsh-assistant: 收集隔离工单目录跳过: ${err?.message ?? err}`)
+    }
+    return { paths: [...paths], sessionIds: [...sessionIds], ticketIds: [...ticketIds] }
+  }
+
+  /**
+   * 构造应从工作区列表中隐藏的目录、项目 ID 与会话 ID 策略（同步下发给客户端用于侧边栏与选择器精准过滤）。
+   * 包含：小助理默认/自定义/跨端等价会话目录、后台分析/代办隔离目录以及全部工单 worktree 目录。
+   */
+  function buildHiddenWorkspacePolicy() {
+    const cfg = store.settings?.() ?? {}
+    const primary = resolveAssistantWorkspace()
+    const defaultDir = resolveDefaultAssistantWorkspace()
+    const aliases = normalizeAssistantAliasPaths(cfg.assistantSessionAliasPaths)
+    const analysisDir = resolveAnalysisWorkspace()
+    const routineDir = resolveRoutineWorkspace()
+    const wtBase = resolveWorktreeBaseDir()
+    const ticketInfo = collectIsolatedTicketWorktrees()
+
+    const assistantSeen = new Set()
+    const assistantPaths = []
+    const addAssistantPath = (p) => {
+      const clean = String(p ?? '').trim()
+      if (!clean) return
+      const key = normalizeCrossPlatformPath(clean)
+      if (!key || assistantSeen.has(key)) return
+      assistantSeen.add(key)
+      assistantPaths.push(clean)
+    }
+    addAssistantPath(defaultDir)
+    addAssistantPath(primary)
+    for (const a of aliases) addAssistantPath(a)
+
+    const pathSeen = new Set()
+    const hiddenPaths = []
+    const addPath = (p) => {
+      const clean = String(p ?? '').trim()
+      if (!clean) return
+      const key = normalizeCrossPlatformPath(clean)
+      if (!key || pathSeen.has(key)) return
+      pathSeen.add(key)
+      hiddenPaths.push(clean)
+    }
+    for (const ap of assistantPaths) addPath(ap)
+    addPath(analysisDir)
+    addPath(routineDir)
+    addPath(wtBase)
+    for (const p of ticketInfo.paths) addPath(p)
+
+    const projectIds = new Set()
+    for (const dir of [...assistantPaths, ...ticketInfo.paths]) {
+      if (!dir) continue
+      const detected = detectPathPlatform(dir)
+      if ((detected === 'win32') !== (process.platform === 'win32')) continue
+      try {
+        const scv = inspectSciverseProjectMetadata(dir)
+        if (scv?.cloudProjectId) projectIds.add(String(scv.cloudProjectId))
+        if (scv?.localId) projectIds.add(String(scv.localId))
+      } catch (err) {
+        logger?.debug?.(`dsh-assistant: 探测隐藏目录星河项目元数据跳过（${dir}）: ${err?.message ?? err}`)
+      }
+    }
+
+    const sessionIds = new Set()
+    const bind = store.binding?.()
+    if (bind?.sessionId) sessionIds.add(String(bind.sessionId))
+    for (const item of store.listAssistantSessions?.() ?? []) {
+      if (item?.sessionId) sessionIds.add(String(item.sessionId))
+    }
+    const analysisMeta = store.getMeta?.(ANALYSIS_SESSION_META_KEY, null)
+    if (analysisMeta?.sessionId) sessionIds.add(String(analysisMeta.sessionId))
+    for (const rsid of store.listRoutineSessionIds?.() ?? []) {
+      if (rsid) sessionIds.add(String(rsid))
+    }
+    for (const tsid of ticketInfo.sessionIds) sessionIds.add(tsid)
+
+    return {
+      assistantPaths,
+      hiddenPaths,
+      hiddenProjectIds: [...projectIds],
+      hiddenSessionIds: [...sessionIds],
+      hiddenTicketIds: ticketInfo.ticketIds,
+      hiddenDirSegments: [HIDDEN_ASSISTANT_DIR_NAME, HIDDEN_ANALYSIS_DIR_NAME, HIDDEN_ROUTINE_DIR_NAME],
+      worktreeBaseDir: wtBase,
+      unifyDefaultAssistantPaths: cfg.assistantUnifyDefaultPaths !== false,
+    }
+  }
+
+  /**
+   * 清理不慎进入宿主 workspaceRegistry 的内部目录与工单 worktree 目录（仅移除工作区列表注册，DSH 契约保留全部会话日志）。
+   * 严禁删除存在有效星河启智云同步绑定的小助理目录，以免中断跨端同步（云同步目录改由前端侧边栏视图层隐藏）。
+   */
+  async function pruneInternalWorkspacesFromRegistry() {
+    const wsRegistry = getWorkspaceRegistry()
+    if (!wsRegistry || typeof wsRegistry.list !== 'function' || typeof wsRegistry.delete !== 'function') return 0
+    let list = []
+    try {
+      list = wsRegistry.list() ?? []
+    } catch (err) {
+      logger?.debug?.(`dsh-assistant: 读取 workspaceRegistry 列表跳过: ${err?.message ?? err}`)
+      return 0
+    }
+    const analysisDir = resolveAnalysisWorkspace()
+    const routineDir = resolveRoutineWorkspace()
+    const wtBase = resolveWorktreeBaseDir()
+    const defaultDir = resolveDefaultAssistantWorkspace()
+    let removed = 0
+    for (const ws of list) {
+      const wsId = ws?.workspaceId ?? ws?.id
+      const wsPath = String(ws?.path ?? '').trim()
+      if (!wsId || !wsPath) continue
+      const isWorktree = isHiddenWorktreePath(wsPath, wtBase)
+      const isInternalBg = (analysisDir && isCrossPlatformPathInside(wsPath, analysisDir))
+        || (routineDir && isCrossPlatformPathInside(wsPath, routineDir))
+        || normalizeCrossPlatformPath(wsPath).endsWith(`/${HIDDEN_ANALYSIS_DIR_NAME}`)
+        || normalizeCrossPlatformPath(wsPath).endsWith(`/${HIDDEN_ROUTINE_DIR_NAME}`)
+      const isDefaultAssistant = (defaultDir && isCrossPlatformPathInside(wsPath, defaultDir))
+        || normalizeCrossPlatformPath(wsPath).endsWith(`/${HIDDEN_ASSISTANT_DIR_NAME}`)
+      let shouldDelete = isWorktree || isInternalBg
+      if (!shouldDelete && isDefaultAssistant) {
+        const scv = inspectSciverseProjectMetadata(wsPath)
+        // 仅当默认隐藏目录无有效云同步绑定时从 workspaceRegistry 移除；有云同步绑定时保留注册仅在侧栏 UI 隐藏
+        if (!scv.present || scv.detached) shouldDelete = true
+      }
+      if (!shouldDelete) continue
+      try {
+        const deleted = await wsRegistry.delete(wsId)
+        if (deleted) {
+          removed += 1
+          logger?.info?.(`dsh-assistant: 已从工作区列表移除内部/工单目录注册（保留会话日志）: ${wsPath}`)
+        }
+      } catch (err) {
+        logger?.debug?.(`dsh-assistant: 移除内部工作区注册失败（${wsPath}）: ${err?.message ?? err}`)
+      }
+    }
+    return removed
+  }
   let liveAssistantDirHealth = assistantDirHealth ?? null
   function probeAssistantWorkspaceHealth({ healDetachedSciverse = false } = {}) {
     const dir = resolveAssistantWorkspace()
@@ -1844,8 +2052,7 @@ export function createWorkbenchCore({
         if (isAnalysisSession(id) || isRoutineSession(id)) return false
         if (h.isSeeded !== true) return false
         if (normTargetCwd) {
-          const normCwd = h.cwd ? normalizePathForCompare(h.cwd, pathOpts) : ''
-          if (!normCwd || !isPathInside(normCwd, normTargetCwd, pathOpts)) return false
+          if (!h.cwd || !isUnifiedAssistantCwd(h.cwd)) return false
         }
         const createdAt = Number(h.createdAt ?? 0)
         if (Number.isFinite(existingCreatedAt) && existingCreatedAt > 0 && Number.isFinite(createdAt) && createdAt > 0 && createdAt < existingCreatedAt) {
@@ -1880,6 +2087,29 @@ export function createWorkbenchCore({
   const assistantRuntime = new Map()
   const recentQuickReplies = new Map()
   let lastAssistantSessionsSignature = ''
+  const DISMISSED_ASSISTANT_SESSIONS_META_KEY = 'dismissed_assistant_session_ids'
+
+  function getDismissedAssistantSessionIds() {
+    const raw = store.getMeta?.(DISMISSED_ASSISTANT_SESSIONS_META_KEY, [])
+    return new Set(Array.isArray(raw) ? raw.map((id) => String(id)).filter(Boolean) : [])
+  }
+
+  function markAssistantSessionDismissed(sid) {
+    const clean = String(sid ?? '').trim()
+    if (!clean) return
+    const list = [...getDismissedAssistantSessionIds()].filter((id) => id !== clean)
+    list.push(clean)
+    store.setMeta?.(DISMISSED_ASSISTANT_SESSIONS_META_KEY, list.slice(-200))
+  }
+
+  function clearAssistantSessionDismissed(sid) {
+    const clean = String(sid ?? '').trim()
+    if (!clean) return
+    const set = getDismissedAssistantSessionIds()
+    if (!set.has(clean)) return
+    set.delete(clean)
+    store.setMeta?.(DISMISSED_ASSISTANT_SESSIONS_META_KEY, [...set])
+  }
 
   function isoTimestampMax(...values) {
     let best = null
@@ -1998,10 +2228,15 @@ export function createWorkbenchCore({
           ? Boolean(rt.blank)
           : !lastMessageAt
         const title = String(rt?.title || item.title || '小助理').trim().slice(0, 80) || '小助理'
+        const primaryDir = resolveAssistantWorkspace()
+        const itemCwd = item.cwd ?? null
+        const isLocalPrimary = Boolean(itemCwd && primaryDir && isCrossPlatformPathInside(itemCwd, primaryDir))
         return {
           sessionId: item.sessionId,
           title,
-          cwd: item.cwd ?? null,
+          cwd: itemCwd,
+          platformLabel: itemCwd ? describePathPlatform(itemCwd) : '',
+          remotePath: Boolean(itemCwd && !isLocalPrimary),
           dedicated: item.dedicated !== false,
           createdAt: item.createdAt,
           updatedAt: isoTimestampMax(item.updatedAt, rt?.updatedAt, lastMessageAt) || item.updatedAt,
@@ -2027,6 +2262,8 @@ export function createWorkbenchCore({
       recentSessionId,
       binding: currentBind,
       sessions: items,
+      unifiedAssistantPaths: resolveUnifiedAssistantConfig(),
+      hiddenWorkspacePolicy: buildHiddenWorkspacePolicy(),
     }
   }
 
@@ -2061,7 +2298,19 @@ export function createWorkbenchCore({
     if (!session || !event || typeof event.type !== 'string') return
     if (isSubagent(session)) return
     const sid = resolveEventSessionId(session)
-    if (!sid || !isAssistantSession(sid)) return
+    if (!sid || isAnalysisSession(sid) || isRoutineSession(sid)) return
+    if (!isAssistantSession(sid)) {
+      const evCwd = String(session?.header?.cwd ?? session?.cwd ?? '').trim()
+      if (!evCwd || !isUnifiedAssistantCwd(evCwd) || isSessionArchived(sid) || getDismissedAssistantSessionIds().has(sid)) return
+      const evTitle = String(session?.title ?? session?.header?.title ?? '').trim() || nextAssistantSessionTitle(store.listAssistantSessions?.() ?? [])
+      upsertStoredAssistantSession({
+        sessionId: sid,
+        title: evTitle,
+        cwd: evCwd,
+        dedicated: true,
+        updatedAt: iso(),
+      })
+    }
 
     const prev = assistantRuntime.get(sid) ?? {
       status: 'idle',
@@ -2183,7 +2432,6 @@ export function createWorkbenchCore({
 
   async function hydrateAssistantSessions({ refreshTitles = false, probeMessages = false } = {}) {
     const currentList = store.listAssistantSessions?.() ?? []
-    if (currentList.length === 0) return assistantSessionsSnapshot()
     const q = service('sessionQuery')
     if (!q || typeof q.listSessions !== 'function') return assistantSessionsSnapshot()
     let allSessions = null
@@ -2203,6 +2451,7 @@ export function createWorkbenchCore({
 
     const archivedIds = archivedSessionIdSet()
     const nextList = []
+    const seenIds = new Set()
     let dirty = false
 
     for (const item of currentList) {
@@ -2216,6 +2465,7 @@ export function createWorkbenchCore({
         dirty = true
         continue
       }
+      seenIds.add(String(item.sessionId))
       const h = rec.header ?? rec
       const rt = assistantRuntime.get(item.sessionId) ?? {
         status: 'idle',
@@ -2292,6 +2542,67 @@ export function createWorkbenchCore({
       })
     }
 
+    // 跨端统一会话发现：扫描当前宿主可见会话中命中统一小助理路径（含跨端别名路径与各端默认 .assistant-workspace）的会话并自动归并
+    const dismissedIds = getDismissedAssistantSessionIds()
+    const discoveredCandidates = allSessions
+      .filter((rec) => {
+        const h = rec?.header ?? rec
+        const sid = String(h?.id ?? '')
+        if (!sid || seenIds.has(sid) || dismissedIds.has(sid)) return false
+        if (h?.origin === 'subagent') return false
+        if (archivedIds.has(sid)) return false
+        if (isAnalysisSession(sid) || isRoutineSession(sid)) return false
+        return Boolean(h?.cwd && isUnifiedAssistantCwd(h.cwd))
+      })
+      .sort((a, b) => {
+        const ha = a?.header ?? a
+        const hb = b?.header ?? b
+        const ta = Math.max(Number(ha?.updatedAt ?? 0), Number(ha?.createdAt ?? 0))
+        const tb = Math.max(Number(hb?.updatedAt ?? 0), Number(hb?.createdAt ?? 0))
+        return tb - ta
+      })
+      .slice(0, 24)
+
+    for (const rec of discoveredCandidates) {
+      const h = rec?.header ?? rec
+      const sid = String(h.id)
+      seenIds.add(sid)
+      let title = (typeof rec.title === 'string' && rec.title.trim())
+        || (typeof h.title === 'string' && h.title.trim())
+        || ''
+      if (!title && refreshTitles && typeof q.readSession === 'function') {
+        title = (await readSessionTitleBestEffort(q, sid)) || ''
+      }
+      if (!title) title = nextAssistantSessionTitle(nextList)
+      const createdMs = Number(h.createdAt)
+      const updatedMs = Number(h.updatedAt)
+      const createdAt = Number.isFinite(createdMs) && createdMs > 0 ? new Date(createdMs).toISOString() : iso()
+      const updatedAt = Number.isFinite(updatedMs) && updatedMs > 0 ? new Date(updatedMs).toISOString() : createdAt
+      const blank = typeof rec.blank === 'boolean' ? rec.blank : (typeof h.blank === 'boolean' ? h.blank : false)
+      assistantRuntime.set(sid, {
+        status: 'idle',
+        busy: false,
+        blank,
+        lastMessageAt: null,
+        lastUserMessageAt: null,
+        lastAssistantMessageAt: null,
+        title,
+        updatedAt,
+      })
+      nextList.push({
+        sessionId: sid,
+        title,
+        cwd: h.cwd || null,
+        dedicated: true,
+        createdAt,
+        updatedAt,
+        lastMessageAt: null,
+        lastUserMessageAt: null,
+        lastAssistantMessageAt: null,
+      })
+      dirty = true
+    }
+
     if (stopped) return assistantSessionsSnapshot()
     if (dirty && store.saveAssistantSessions) {
       store.saveAssistantSessions(nextList)
@@ -2326,7 +2637,7 @@ export function createWorkbenchCore({
    * 若仅被误归档且无替代会话，自动取消归档以完整保留上下文；只有在彻底无法恢复时才新建会话。
    * 所有专属会话均位于固定隐藏目录，加载小助理专属 AGENTS.md，且在采集门控中永久排除，未确认的对话内容绝不回流到 L2。
    */
-  async function ensureDedicatedSession({ forceRecreate = false } = {}) {
+  async function ensureDedicatedSession({ forceRecreate = false, preferTargetCwd = false } = {}) {
     if (ensuringDedicatedSession) return ensuringDedicatedSession
     ensuringDedicatedSession = (async () => {
       if (resolveAssistantWorkspace()) probeAssistantWorkspaceHealth()
@@ -2341,9 +2652,13 @@ export function createWorkbenchCore({
       const targetCwd = resolveAssistantWorkspace()
       const pathOpts = { resolveReal: false, logger }
       const normTargetCwd = targetCwd ? normalizePathForCompare(targetCwd, pathOpts) : ''
-      const normExistingCwd = existing?.cwd ? normalizePathForCompare(existing.cwd, pathOpts) : ''
-      const inAssistantDir = !normTargetCwd || (Boolean(normExistingCwd) && isPathInside(normExistingCwd, normTargetCwd, pathOpts))
+      const matchesExactTarget = (cwd) => Boolean(normTargetCwd && cwd && normalizePathForCompare(cwd, pathOpts) === normTargetCwd)
+      const inAssistantDir = !normTargetCwd
+        || (preferTargetCwd
+          ? matchesExactTarget(existing?.cwd)
+          : (Boolean(existing?.cwd) && isUnifiedAssistantCwd(existing.cwd)))
       const archivedIds = archivedSessionIdSet()
+      const dismissedIds = getDismissedAssistantSessionIds()
       let allSessions = null
       let existingRecord = null
       let alive = false
@@ -2358,11 +2673,52 @@ export function createWorkbenchCore({
           if (archivedIds.has(item.sessionId)) return false
           if (liveIds && !liveIds.has(item.sessionId)) return false
           if (normTargetCwd) {
-            const normCwd = item.cwd ? normalizePathForCompare(item.cwd, pathOpts) : ''
-            if (!normCwd || !isPathInside(normCwd, normTargetCwd, pathOpts)) return false
+            if (!item.cwd || !isUnifiedAssistantCwd(item.cwd)) return false
           }
           return true
         })
+        // 同时吸纳统一小助理路径（含跨端等价路径）下尚未登记的同步会话
+        if (Array.isArray(sessionsList)) {
+          const keptIds = new Set(kept.map((item) => String(item.sessionId)))
+          const discovered = sessionsList
+            .filter((r) => {
+              const h = r?.header ?? r
+              const sid = String(h?.id ?? '')
+              if (!sid || keptIds.has(sid) || removeSet.has(sid) || dismissedIds.has(sid)) return false
+              if (h?.origin === 'subagent' || archivedIds.has(sid)) return false
+              if (isAnalysisSession(sid) || isRoutineSession(sid)) return false
+              return Boolean(h?.cwd && isUnifiedAssistantCwd(h.cwd))
+            })
+            .sort((a, b) => {
+              const ha = a?.header ?? a
+              const hb = b?.header ?? b
+              return Math.max(Number(hb?.updatedAt ?? 0), Number(hb?.createdAt ?? 0))
+                - Math.max(Number(ha?.updatedAt ?? 0), Number(ha?.createdAt ?? 0))
+            })
+          for (const rec of discovered) {
+            const h = rec?.header ?? rec
+            const sid = String(h.id)
+            const title = (typeof rec.title === 'string' && rec.title.trim())
+              || (typeof h.title === 'string' && h.title.trim())
+              || nextAssistantSessionTitle(kept)
+            const createdMs = Number(h.createdAt)
+            const updatedMs = Number(h.updatedAt)
+            const createdAt = Number.isFinite(createdMs) && createdMs > 0 ? new Date(createdMs).toISOString() : iso()
+            const updatedAt = Number.isFinite(updatedMs) && updatedMs > 0 ? new Date(updatedMs).toISOString() : createdAt
+            kept.push({
+              sessionId: sid,
+              title,
+              cwd: h.cwd || null,
+              dedicated: true,
+              createdAt,
+              updatedAt,
+              lastMessageAt: null,
+              lastUserMessageAt: null,
+              lastAssistantMessageAt: null,
+            })
+            keptIds.add(sid)
+          }
+        }
         store.saveAssistantSessions?.(kept)
         return kept
       }
@@ -2491,12 +2847,45 @@ export function createWorkbenchCore({
         }
       }
 
+      // 若当前无绑定（如新端首次启动）或原绑定不在统一路径下，且并非 forceRecreate，先扫描宿主是否已有跨端同步过来的统一小助理会话可直接承接
+      if (!forceRecreate && q && typeof q.listSessions === 'function') {
+        if (!Array.isArray(allSessions)) {
+          try {
+            allSessions = await q.listSessions()
+          } catch (err) {
+            logger?.debug?.(`dsh-assistant: 扫描跨端统一小助理会话跳过: ${err?.message ?? err}`)
+          }
+        }
+        if (Array.isArray(allSessions)) {
+          const removeIfNotUnified = existing?.sessionId && !isUnifiedAssistantCwd(existing.cwd) ? [existing.sessionId] : []
+          const unifiedSurviving = pruneTrackedSessions(allSessions, removeIfNotUnified)
+          const adoptPool = preferTargetCwd && normTargetCwd
+            ? unifiedSurviving.filter((item) => matchesExactTarget(item.cwd))
+            : unifiedSurviving
+          if (adoptPool.length > 0) {
+            const adopted = adoptPool[0]
+            const latestRev = store.bindingRevision?.() ?? store.binding()?.revision ?? existing?.revision ?? 0
+            const saved = store.setBinding(
+              { sessionId: adopted.sessionId, title: adopted.title || '小助理', cwd: adopted.cwd || targetCwd || null, dedicated: true },
+              latestRev,
+            )
+            const nextBinding = saved?.binding ?? store.binding()
+            emitAssistantSessionsChanged({ force: true })
+            notify()
+            logger?.info?.(`dsh-assistant: 已承接统一小助理会话 ${adopted.sessionId}（${adopted.cwd || '默认'}）`)
+            const snap = assistantSessionsSnapshot()
+            return { ...snap, binding: nextBinding, created: false, repaired: Boolean(existing?.sessionId), adopted: true, unavailable: false }
+          }
+        }
+      }
+
       if (targetCwd) {
         try { await mkdir(targetCwd, { recursive: true }) } catch (err) { logger?.warn?.(`dsh-assistant: 创建隐藏目录失败: ${err?.message ?? err}`) }
       }
       const created = await ctrl.create(targetCwd ? { cwd: targetCwd } : {})
       if (!created?.sessionId) throw workbenchError('SESSION_CREATE_FAILED', '自动创建专属「小助理」会话失败', 502)
-      const survivingForTitle = pruneTrackedSessions(allSessions, existing?.sessionId && !inAssistantDir ? [existing.sessionId] : [])
+      const removeIfNotUnified = existing?.sessionId && !isUnifiedAssistantCwd(existing.cwd) ? [existing.sessionId] : []
+      const survivingForTitle = pruneTrackedSessions(allSessions, removeIfNotUnified)
       const title = nextAssistantSessionTitle(survivingForTitle)
       try { await ctrl.rename?.({ sessionId: created.sessionId, title }) } catch (err) { logger?.debug?.(`dsh-assistant: 重命名专属会话失败: ${err?.message ?? err}`) }
       const latestRev = store.bindingRevision?.() ?? store.binding()?.revision ?? existing?.revision ?? 0
@@ -2505,12 +2894,13 @@ export function createWorkbenchCore({
         latestRev,
       )
       const nextBinding = saved?.binding ?? store.binding()
+      clearAssistantSessionDismissed(created.sessionId)
       upsertStoredAssistantSession({
         sessionId: created.sessionId,
         title,
         cwd: targetCwd || null,
         dedicated: true,
-      }, { removeIds: existing?.sessionId && !inAssistantDir ? [existing.sessionId] : [] })
+      }, { removeIds: removeIfNotUnified })
       assistantRuntime.set(created.sessionId, {
         status: 'idle',
         busy: false,
@@ -2554,6 +2944,7 @@ export function createWorkbenchCore({
     if (!created?.sessionId) throw workbenchError('SESSION_CREATE_FAILED', '新建小助理对话失败', 502)
     try { await ctrl.rename?.({ sessionId: created.sessionId, title }) } catch (err) { logger?.debug?.(`dsh-assistant: 重命名小助理会话失败: ${err?.message ?? err}`) }
     const stamp = iso()
+    clearAssistantSessionDismissed(created.sessionId)
     upsertStoredAssistantSession({
       sessionId: created.sessionId,
       title,
@@ -2604,6 +2995,7 @@ export function createWorkbenchCore({
     if (isSessionArchived(sid)) {
       throw workbenchError('SESSION_ARCHIVED', '该小助理会话已归档，无法切换', 409)
     }
+    clearAssistantSessionDismissed(sid)
     const stored = store.listAssistantSessions?.() ?? []
     let target = stored.find((item) => item.sessionId === sid) ?? null
     const q = service('sessionQuery')
@@ -2615,10 +3007,7 @@ export function createWorkbenchCore({
         const h = rec.header ?? rec
         if (!target) {
           const targetCwd = resolveAssistantWorkspace()
-          const pathOpts = { resolveReal: false, logger }
-          const normTargetCwd = targetCwd ? normalizePathForCompare(targetCwd, pathOpts) : ''
-          const normCwd = h.cwd ? normalizePathForCompare(h.cwd, pathOpts) : ''
-          if (normTargetCwd && (!normCwd || !isPathInside(normCwd, normTargetCwd, pathOpts))) {
+          if (targetCwd && (!h.cwd || !isUnifiedAssistantCwd(h.cwd))) {
             throw workbenchError('SESSION_NOT_FOUND', '该会话不属于小助理专属对话', 404)
           }
           const resolvedTitle = (typeof rec.title === 'string' && rec.title.trim())
@@ -2688,6 +3077,7 @@ export function createWorkbenchCore({
     }
     store.saveAssistantSessions?.(remaining)
     assistantRuntime.delete(sid)
+    markAssistantSessionDismissed(sid)
     if (archive) {
       try {
         await getWorkspaceRegistry()?.archiveSession?.(sid)
@@ -3701,6 +4091,11 @@ export function createWorkbenchCore({
       worktreeBaseDir: worktreeBaseDir || (store.filePath && store.filePath !== ':memory:' ? join(dirname(store.filePath), 'worktrees') : ''),
       onChanged: (ticket) => {
         dailyTodo?.onTicketChanged?.(ticket)
+        if (ticket?.isolationMode === 'worktree' || isHiddenWorktreePath(ticket?.effectiveCwd, resolveWorktreeBaseDir())) {
+          void pruneInternalWorkspacesFromRegistry().catch((err) => {
+            logger?.debug?.(`dsh-assistant: 工单 worktree 创建后清理工作区列表跳过: ${err?.message ?? err}`)
+          })
+        }
         notify()
       },
       onPetNotice,
@@ -3827,6 +4222,10 @@ export function createWorkbenchCore({
         assistantWorkspacePath: resolveAssistantWorkspace(),
         defaultAssistantWorkspacePath: resolveDefaultAssistantWorkspace(),
         assistantWorkspaceCustom: isCustomAssistantWorkspace(),
+        assistantSessionAliasPaths: normalizeAssistantAliasPaths(store.settings().assistantSessionAliasPaths),
+        assistantUnifyDefaultPaths: store.settings().assistantUnifyDefaultPaths !== false,
+        worktreeBaseDir: resolveWorktreeBaseDir(),
+        hiddenWorkspacePolicy: buildHiddenWorkspacePolicy(),
         analysisWorkspacePath: resolveAnalysisWorkspace(),
         routineWorkspacePath: resolveRoutineWorkspace(),
         analysisSession: telemetry?.analysisSessionStatus?.() ?? null,
@@ -3949,6 +4348,9 @@ export function createWorkbenchCore({
     emitAssistantSessionsChanged({ force: true })
     void hydrateAssistantSessions({ refreshTitles: true, probeMessages: true }).catch((err) => {
       logger?.debug?.(`dsh-assistant: 启动同步小助理多会话状态跳过: ${err?.message ?? err}`)
+    })
+    void pruneInternalWorkspacesFromRegistry().catch((err) => {
+      logger?.debug?.(`dsh-assistant: 启动清理内部/工单工作区注册跳过: ${err?.message ?? err}`)
     })
     digester?.start?.()
     orchestrator?.start?.()
@@ -4246,6 +4648,75 @@ export function createWorkbenchCore({
         }
       }
 
+      if ('assistantSessionAliasPaths' in patch) {
+        if (patch.assistantSessionAliasPaths !== null && patch.assistantSessionAliasPaths !== undefined
+          && !Array.isArray(patch.assistantSessionAliasPaths) && typeof patch.assistantSessionAliasPaths !== 'string') {
+          throw workbenchError('INVALID_ASSISTANT_WORKSPACE', '跨端统一会话路径列表必须是路径数组或换行分隔字符串', 400)
+        }
+        const normalizedAliases = normalizeAssistantAliasPaths(patch.assistantSessionAliasPaths ?? [])
+        const analysisDir = resolveAnalysisWorkspace()
+        const routineDir = resolveRoutineWorkspace()
+        const wtBase = resolveWorktreeBaseDir()
+        const effectiveBusinessDirs = Array.isArray(patch.workspacePaths) ? patch.workspacePaths : (prev.workspacePaths ?? [])
+        const expandedBusinessDirs = effectiveBusinessDirs.map((p) => expandUserPath(p ?? '')).filter(Boolean)
+        for (const aliasPath of normalizedAliases) {
+          if (!isAnyAbsolutePath(aliasPath)) {
+            throw workbenchError('INVALID_ASSISTANT_WORKSPACE', `等价会话路径必须是绝对路径：${aliasPath}`, 400)
+          }
+          const aliasPlatform = detectPathPlatform(aliasPath) ?? process.platform
+          if (isBlockedAssistantDir(aliasPath, { platform: aliasPlatform })) {
+            throw workbenchError('INVALID_ASSISTANT_WORKSPACE', `等价会话路径不能指向系统敏感目录或凭据目录：${aliasPath}`, 400)
+          }
+          if (
+            (analysisDir && (isCrossPlatformPathInside(aliasPath, analysisDir) || isCrossPlatformPathInside(analysisDir, aliasPath)))
+            || basenameForDisplay(aliasPath) === HIDDEN_ANALYSIS_DIR_NAME
+            || (routineDir && (isCrossPlatformPathInside(aliasPath, routineDir) || isCrossPlatformPathInside(routineDir, aliasPath)))
+            || basenameForDisplay(aliasPath) === HIDDEN_ROUTINE_DIR_NAME
+            || isHiddenWorktreePath(aliasPath, wtBase)
+          ) {
+            throw workbenchError('INVALID_ASSISTANT_WORKSPACE', `等价会话路径不能与后台隔离目录或工单目录重叠：${aliasPath}`, 400)
+          }
+          const conflictBiz = expandedBusinessDirs.find((bizDir) => (
+            isCrossPlatformPathInside(bizDir, aliasPath) || isCrossPlatformPathInside(aliasPath, bizDir)
+          ))
+          if (conflictBiz) {
+            throw workbenchError('INVALID_ASSISTANT_WORKSPACE', `等价会话路径（${aliasPath}）不能与业务工作区（${conflictBiz}）重合`, 400)
+          }
+        }
+        nextPatch.assistantSessionAliasPaths = normalizedAliases
+      }
+
+      if ('assistantUnifyDefaultPaths' in patch) {
+        nextPatch.assistantUnifyDefaultPaths = patch.assistantUnifyDefaultPaths !== false
+      }
+
+      if (Array.isArray(patch.workspacePaths)) {
+        const effectiveAliases = Array.isArray(nextPatch.assistantSessionAliasPaths)
+          ? nextPatch.assistantSessionAliasPaths
+          : normalizeAssistantAliasPaths(prev.assistantSessionAliasPaths)
+        const wtBase = resolveWorktreeBaseDir()
+        const filteredBiz = []
+        for (const rawBiz of patch.workspacePaths) {
+          const expanded = expandUserPath(rawBiz ?? '')
+          if (!expanded) continue
+          if (isHiddenWorktreePath(expanded, wtBase) || hasHiddenInternalDirSegment(expanded)) {
+            continue
+          }
+          const aliasConflict = effectiveAliases.find((alias) => (
+            isCrossPlatformPathInside(expanded, alias) || isCrossPlatformPathInside(alias, expanded)
+          ))
+          if (aliasConflict) {
+            throw workbenchError(
+              'INVALID_ASSISTANT_WORKSPACE',
+              `业务工作区（${expanded}）不能与跨端统一小助理路径（${aliasConflict}）重合`,
+              400,
+            )
+          }
+          filteredBiz.push(expanded)
+        }
+        nextPatch.workspacePaths = filteredBiz
+      }
+
       // 安全隔离：若传入了远端 H20 Bearer Token、HMAC Secret 或 DSTN Token，写入本机 0600 密钥文件并从 SQLite 补丁中彻底剥离
       const secretPatch = {}
       if ('remoteAsrToken' in patch) secretPatch.apiToken = patch.remoteAsrToken
@@ -4268,6 +4739,9 @@ export function createWorkbenchCore({
       capture?.refreshSettings?.()
       const nextEffectiveAssistantDir = resolveAssistantWorkspace()
       const assistantWorkspaceChanged = normalizePathForCompare(prevEffectiveAssistantDir) !== normalizePathForCompare(nextEffectiveAssistantDir)
+      const unifiedMappingChanged = JSON.stringify(normalizeAssistantAliasPaths(prev.assistantSessionAliasPaths))
+        !== JSON.stringify(normalizeAssistantAliasPaths(next.assistantSessionAliasPaths))
+        || (prev.assistantUnifyDefaultPaths !== false) !== (next.assistantUnifyDefaultPaths !== false)
       if (assistantWorkspaceChanged || 'assistantWorkspacePath' in patch) {
         if (nextEffectiveAssistantDir) probeAssistantWorkspaceHealth({ healDetachedSciverse: Boolean(patch.repairAssistantWorkspaceDetached) })
       }
@@ -4275,10 +4749,21 @@ export function createWorkbenchCore({
       let dedicatedResult = null
       if (assistantWorkspaceChanged && typeof service('sessionController')?.create === 'function') {
         try {
-          dedicatedResult = await ensureDedicatedSession()
+          dedicatedResult = await ensureDedicatedSession({ preferTargetCwd: true })
         } catch (err) {
           logger?.warn?.(`dsh-assistant: 切换小助理会话路径后自动切换专属会话失败（下次打开时自动重建）: ${err?.message ?? err}`)
         }
+      } else if (unifiedMappingChanged) {
+        try {
+          await hydrateAssistantSessions({ refreshTitles: true, probeMessages: false })
+        } catch (err) {
+          logger?.debug?.(`dsh-assistant: 跨端统一会话映射变更后刷新会话列表跳过: ${err?.message ?? err}`)
+        }
+      }
+      if (assistantWorkspaceChanged || unifiedMappingChanged) {
+        void pruneInternalWorkspacesFromRegistry().catch((err) => {
+          logger?.debug?.(`dsh-assistant: 更新设置后清理内部工作区注册跳过: ${err?.message ?? err}`)
+        })
       }
       const modelChanged = (
         String(prev?.provider ?? '') !== String(next?.provider ?? '')
@@ -4304,9 +4789,12 @@ export function createWorkbenchCore({
       return {
         ...next,
         assistantWorkspacePath: next.assistantWorkspacePath ?? '',
+        assistantSessionAliasPaths: next.assistantSessionAliasPaths ?? [],
+        assistantUnifyDefaultPaths: next.assistantUnifyDefaultPaths !== false,
         effectiveAssistantWorkspacePath: nextEffectiveAssistantDir,
         defaultAssistantWorkspacePath: resolveDefaultAssistantWorkspace(),
         assistantWorkspaceHealth: currentAssistantWorkspaceHealth(),
+        hiddenWorkspacePolicy: buildHiddenWorkspacePolicy(),
         ...(dedicatedResult?.binding ? { binding: dedicatedResult.binding } : {}),
         remoteAsrSecrets: inspectRemoteAsrSecrets(resolvedSecretPath, { ignoreEnv: Boolean(remoteAsrSecretPath) }),
       }
@@ -5449,6 +5937,8 @@ export function createWorkbenchCore({
     agentUpdateMaterial,
     agentUpdateStance,
     followup,
+    hiddenWorkspacePolicy: buildHiddenWorkspacePolicy,
+    pruneInternalWorkspacesFromRegistry,
     async models() {
       const llm = service('llm')
       const providers = typeof llm?.listProviders === 'function' ? (llm.listProviders() ?? []) : []
