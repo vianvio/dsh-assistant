@@ -667,10 +667,17 @@ test('星河启智跨设备会话发现（Windows 侧发现 Mac 默认路径与�
     assert.equal(scvOpened[0].local, false)
     assert.deepEqual(panelCalls, [null], '打开远端对话应将主区切回对话视图（selectPanel(null)）')
 
-    // 戳一下宠物打开本机空白会话（allowWorkbenchFallback=false）：应直接打开会话而非跳转插件界面
+    // 戳一下宠物或点完成气泡打开本机空白会话（星河启智下优先 __SCIVERSE_OPEN_SESSION__，不进插件面板）
+    openSciverseOrLocalSession(fakeCtx, { sessionId: 'session-win-local-blank', blank: true }, { allowWorkbenchFallback: false })
+    assert.equal(scvOpened.length, 2)
+    assert.deepEqual(scvOpened[1], { id: 'session-win-local-blank', local: true })
+    assert.equal(panelCalls.includes('dsh-assistant'), false, '宠物戳一下/点气泡不应跳进小助理插件界面')
+
+    // 独立 DSH（无 __SCIVERSE_OPEN_SESSION__）回落 uiWorkspace.openSession
+    delete clientMod.__window.__SCIVERSE_OPEN_SESSION__
     openSciverseOrLocalSession(fakeCtx, { sessionId: 'session-win-local-blank', blank: true }, { allowWorkbenchFallback: false })
     assert.deepEqual(localOpened, ['session-win-local-blank'])
-    assert.equal(panelCalls.includes('dsh-assistant'), false, '宠物戳一下不应跳进小助理插件界面')
+    assert.equal(panelCalls.includes('dsh-assistant'), false)
   } finally {
     await new Promise((r) => server.close(r))
     store.close()

@@ -1952,6 +1952,16 @@ window.__ModuleLoader__.load({
         window.focus?.()
         return true
       }
+      const scvOpenLocal = typeof window !== 'undefined' ? window.__SCIVERSE_OPEN_SESSION__ : null
+      if (typeof scvOpenLocal === 'function') {
+        try { layout?.selectPanel?.(null) } catch (err) { void err }
+        void Promise.resolve(scvOpenLocal(live ? { id: sid, local: true } : sid)).catch((err) => {
+          console.warn('[dsh-assistant] 通过星河启智打开会话失败，回退原生打开:', sid, err)
+          if (typeof openSession === 'function') openSession(sid)
+        })
+        window.focus?.()
+        return true
+      }
       if (typeof openSession === 'function') {
         openSession(sid)
         window.focus?.()

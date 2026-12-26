@@ -1151,6 +1151,36 @@ namespace DshAssistantHelper
         [DllImport("user32.dll")]
         private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
 
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetForegroundWindow();
+
+        [DllImport("user32.dll")]
+        private static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+
+        [DllImport("user32.dll")]
+        private static extern bool BringWindowToTop(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern void SwitchToThisWindow(IntPtr hWnd, bool fAltTab);
+
+        [DllImport("user32.dll")]
+        private static extern bool AllowSetForegroundWindow(int dwProcessId);
+
+        [DllImport("user32.dll")]
+        private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetWindowTextLength(IntPtr hWnd);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+
+        [DllImport("user32.dll")]
+        private static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+
+        [DllImport("kernel32.dll")]
+        private static extern uint GetCurrentThreadId();
+
         private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
 
         [StructLayout(LayoutKind.Sequential)]
@@ -1184,6 +1214,14 @@ namespace DshAssistantHelper
         private const uint TH32CS_SNAPPROCESS = 0x00000002;
         private const int SW_RESTORE = 9;
         private const int SW_SHOW = 5;
+        private const int GWL_EXSTYLE = -20;
+        private const int WS_EX_TOOLWINDOW = 0x00000080;
+        private const int ASFW_ANY = -1;
+        private const uint SWP_NOSIZE = 0x0001;
+        private const uint SWP_NOMOVE = 0x0002;
+        private const uint SWP_SHOWWINDOW = 0x0040;
+        private static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
+        private static readonly IntPtr HWND_NOTOPMOST = new IntPtr(-2);
 
         public static bool ActivateParentHost()
         {
@@ -1205,7 +1243,7 @@ namespace DshAssistantHelper
                     var hwnd = FindMainWindowForPid(pid);
                     if (hwnd != IntPtr.Zero)
                     {
-                        BringToFront(hwnd);
+                        BringToFront(hwnd, pid);
                         return true;
                     }
                 }
@@ -1215,13 +1253,18 @@ namespace DshAssistantHelper
                     try
                     {
                         var name = proc.ProcessName ?? "";
-                        if ((name.IndexOf("sciverse", StringComparison.OrdinalIgnoreCase) >= 0
+                        if (name.IndexOf("sciverse", StringComparison.OrdinalIgnoreCase) >= 0
                             || name.IndexOf("星河启智", StringComparison.OrdinalIgnoreCase) >= 0
                             || name.IndexOf("deepseek", StringComparison.OrdinalIgnoreCase) >= 0)
-                            && proc.MainWindowHandle != IntPtr.Zero)
                         {
-                            BringToFront(proc.MainWindowHandle);
-                            return true;
+                            var hwnd = proc.MainWindowHandle != IntPtr.Zero
+                                ? proc.MainWindowHandle
+                                : FindMainWindowForPid((uint)proc.Id);
+                            if (hwnd != IntPtr.Zero)
+                            {
+                                BringToFront(hwnd, (uint)proc.Id);
+                                return true;
+                            }
                         }
                     }
                     catch { }
@@ -1234,29 +1277,85 @@ namespace DshAssistantHelper
             return false;
         }
 
-        private static void BringToFront(IntPtr hwnd)
+        private static void BringToFront(IntPtr hwnd, uint targetPid)
         {
-            if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
-            else ShowWindow(hwnd, SW_SHOW);
-            SetForegroundWindow(hwnd);
+            if (targetPid > 0) AllowSetForegroundWindow((int)targetPid);
+            AllowSetForegroundWindow(ASFW_ANY);
+
+            var curTid = GetCurrentThreadId();
+            var fgHwnd = GetForegroundWindow();
+            uint fgPid;
+            var fgTid = fgHwnd != IntPtr.Zero ? GetWindowThreadProcessId(fgHwnd, out fgPid) : 0;
+            uint targetWinPid;
+            var targetTid = GetWindowThreadProcessId(hwnd, out targetWinPid);
+
+            var attachedFg = false;
+            var attachedTarget = false;
+            try
+            {
+                if (fgTid != 0 && fgTid != curTid) attachedFg = AttachThreadInput(curTid, fgTid, true);
+                if (targetTid != 0 && targetTid != curTid && targetTid != fgTid) attachedTarget = AttachThreadInput(curTid, targetTid, true);
+
+                if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+                else ShowWindow(hwnd, SW_SHOW);
+
+                // Briefly lift Z-order to TOPMOST then restore NOTOPMOST so Windows 10/11
+                // reliably surfaces the host window above other apps even under foreground lock.
+                SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+                SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+                BringWindowToTop(hwnd);
+                SetForegroundWindow(hwnd);
+                SwitchToThisWindow(hwnd, true);
+            }
+            finally
+            {
+                if (attachedTarget) AttachThreadInput(curTid, targetTid, false);
+                if (attachedFg) AttachThreadInput(curTid, fgTid, false);
+            }
         }
 
         private static IntPtr FindMainWindowForPid(uint targetPid)
         {
-            IntPtr found = IntPtr.Zero;
+            try
+            {
+                using (var proc = Process.GetProcessById((int)targetPid))
+                {
+                    if (proc.MainWindowHandle != IntPtr.Zero) return proc.MainWindowHandle;
+                }
+            }
+            catch { }
+
+            IntPtr visibleBest = IntPtr.Zero;
+            IntPtr visibleAny = IntPtr.Zero;
+            IntPtr hiddenBest = IntPtr.Zero;
             EnumWindows(delegate(IntPtr hWnd, IntPtr lParam)
             {
-                if (!IsWindowVisible(hWnd)) return true;
                 uint pid;
                 GetWindowThreadProcessId(hWnd, out pid);
                 if (pid == targetPid)
                 {
-                    found = hWnd;
-                    return false;
+                    var ex = GetWindowLong(hWnd, GWL_EXSTYLE);
+                    var isTool = (ex & WS_EX_TOOLWINDOW) != 0;
+                    var titleLen = GetWindowTextLength(hWnd);
+                    var clsBuf = new StringBuilder(64);
+                    GetClassName(hWnd, clsBuf, clsBuf.Capacity);
+                    var cls = clsBuf.ToString();
+                    var isAppWindow = cls == "Chrome_WidgetWin_1" || (!isTool && titleLen > 0);
+                    if (IsWindowVisible(hWnd))
+                    {
+                        if (isAppWindow && visibleBest == IntPtr.Zero) visibleBest = hWnd;
+                        else if (!isTool && visibleAny == IntPtr.Zero) visibleAny = hWnd;
+                    }
+                    else if (cls == "Chrome_WidgetWin_1" && titleLen > 0 && hiddenBest == IntPtr.Zero)
+                    {
+                        hiddenBest = hWnd;
+                    }
                 }
                 return true;
             }, IntPtr.Zero);
-            return found;
+            if (visibleBest != IntPtr.Zero) return visibleBest;
+            if (visibleAny != IntPtr.Zero) return visibleAny;
+            return hiddenBest;
         }
 
         private static Dictionary<uint, uint> BuildParentMap()
@@ -1598,6 +1697,7 @@ namespace DshAssistantHelper
                 HorizontalAlignment = HorizontalAlignment.Center,
                 Margin = new Thickness(6, 6, 6, 4),
                 Visibility = Visibility.Collapsed,
+                Cursor = Cursors.Hand,
                 Effect = new DropShadowEffect
                 {
                     Color = Colors.Black,
@@ -1606,6 +1706,7 @@ namespace DshAssistantHelper
                     Opacity = 0.18
                 }
             };
+            _bubbleBorder.MouseLeftButtonDown += OnBubbleMouseDown;
 
             _petImage = new Image
             {
@@ -2196,7 +2297,7 @@ namespace DshAssistantHelper
                     });
                 }
 
-                var row = new DockPanel();
+                var row = new DockPanel { Background = Brushes.Transparent };
                 DockPanel.SetDock(dot, Dock.Left);
                 row.Children.Add(dot);
                 row.Children.Add(textStack);
@@ -2215,13 +2316,33 @@ namespace DshAssistantHelper
                     Cursor = Cursors.Hand,
                     Effect = new DropShadowEffect { Color = Colors.Black, BlurRadius = 10, ShadowDepth = 2, Opacity = 0.2 }
                 };
-                card.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs ev)
+                card.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs ev)
                 {
                     ev.Handled = true;
                     OnNoticeClicked(captured);
                 };
                 _noticeStack.Children.Add(card);
             }
+        }
+
+        private void OnBubbleMouseDown(object sender, MouseButtonEventArgs e)
+        {
+            e.Handled = true;
+            CancelPendingSingleClick();
+            if (_animation.Notices.Count > 0)
+            {
+                OnNoticeClicked(_animation.Notices[0]);
+                return;
+            }
+            WinHostActivator.ActivateParentHost();
+            PetProtocol.Write(new Dictionary<string, object>
+            {
+                { "kind", "interaction" },
+                { "source", "click" },
+                { "action", "poke" },
+                { "zone", "head" },
+                { "clickCount", 1 }
+            });
         }
 
         private void OnNoticeClicked(PetNotice notice)

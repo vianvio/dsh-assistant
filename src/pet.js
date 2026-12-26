@@ -408,7 +408,14 @@ export function mountPet({
           const snap = normalizeAssistantSessions(assistant?.getSessions?.()) ?? assistantSessions
           const matchedAssistant = snap?.sessions?.find((item) => item.sessionId === target) ?? null
           if (matchedAssistant) {
-            enqueueCommand({ kind: 'open-session', sessionId: target, assistantSession: true, blank: Boolean(matchedAssistant.blank) })
+            enqueueCommand({
+              kind: 'open-session',
+              sessionId: target,
+              assistantSession: true,
+              blank: Boolean(matchedAssistant.blank),
+              forceOpenTab: true,
+              ...(matchedAssistant.remoteMachine ? { remoteMachine: true } : {}),
+            })
           } else {
             openSession(target)
           }
