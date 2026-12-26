@@ -235,7 +235,7 @@ test('跨端统一小助理会话：Mac/Win 路径映射、自动发现承接、
     assert.equal(createdSessions.length, 0)
     const winDefaultItem = ensured.sessions.find((s) => s.sessionId === 'ses-win-default')
     assert.equal(winDefaultItem?.platformLabel, 'Windows')
-    assert.equal(winDefaultItem?.remotePath, process.platform !== 'win32')
+    assert.equal(winDefaultItem?.remotePath, true)
     assert.equal(ensured.sessions.some((s) => s.sessionId === 'ses-biz-repo'), false, '业务会话绝不可混入小助理统一列表')
 
     // 3) 配置跨端自定义路径映射（含远端 Windows 路径，本机不存在也应接受）
@@ -257,6 +257,7 @@ test('跨端统一小助理会话：Mac/Win 路径映射、自动发现承接、
     assert.equal(selected.binding.sessionId, 'ses-win-custom')
     const created = await core.createAssistantSession({ title: '本机新对话', select: false })
     assert.equal(created.session.cwd, macDefaultDir)
+    assert.equal(created.session.remotePath, false)
 
     // 5) 移出某个跨端会话后，再次刷新不得复活
     await core.removeAssistantSession('ses-win-custom')
