@@ -224,7 +224,7 @@ test('进程：每次 ready 都会通知宿主补快照（换 helper 用）', as
 function makeFakeHelper({ readDelayMs = 0 } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'pet-fake-helper-'))
   const script = join(dir, 'fake-helper.mjs')
-  const shim = join(dir, 'fake-helper')
+  const shim = process.platform === 'win32' ? process.execPath : join(dir, 'fake-helper')
   const log = join(dir, 'received.jsonl')
 
   writeFileSync(script, `
@@ -255,7 +255,7 @@ setTimeout(() => {
   // 以前这里是 `#!/bin/sh` 的包装脚本，靠内核解释 shebang —— 实测在新写出的文件上
   // 首次 exec 会被系统扫描拖到 4–8 秒，三条用例于是间歇性变成"假 helper 未就绪"，
   // 而那句断言把故障指向了 PetProcess 而不是夹具。现在 exec 的是真二进制，没有这一步。
-  symlinkSync(process.execPath, shim)
+  if (process.platform !== 'win32') symlinkSync(process.execPath, shim)
 
   return {
     shim,
