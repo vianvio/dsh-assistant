@@ -51,7 +51,11 @@ import {
   inspectRemoteAsrSecrets,
   writeRemoteAsrSecrets,
 } from './workbench-remote-asr.js'
-import { ANALYSIS_SESSION_META_KEY, isStatefulSessionProvider } from './workbench-session-llm.js'
+import {
+  ANALYSIS_SESSION_META_KEY,
+  DEFAULT_ANALYSIS_SESSION_TITLE,
+  isStatefulSessionProvider,
+} from './workbench-session-llm.js'
 import { createWorkbenchUserInputAdapter } from './adapters/workbench-user-input-adapter.js'
 import { createRsiEngine } from './workbench-rsi.js'
 import { createOrchestrator } from './workbench-orchestrator.js'
@@ -269,39 +273,59 @@ export function createWorkbenchCore({
     addPath(wtBase)
     for (const p of ticketInfo.paths) addPath(p)
 
-    const projectIds = new Set()
-    for (const dir of [...assistantPaths, ...ticketInfo.paths]) {
-      if (!dir) continue
-      const detected = detectPathPlatform(dir)
-      if ((detected === 'win32') !== (process.platform === 'win32')) continue
-      try {
-        const scv = inspectSciverseProjectMetadata(dir)
-        if (scv?.cloudProjectId) projectIds.add(String(scv.cloudProjectId))
-        if (scv?.localId) projectIds.add(String(scv.localId))
-      } catch (err) {
-        logger?.debug?.(`dsh-assistant: 探测隐藏目录星河项目元数据跳过（${dir}）: ${err?.message ?? err}`)
+    const collectProjectIdsForDirs = (dirs) => {
+      const ids = new Set()
+      for (const dir of dirs) {
+        if (!dir) continue
+        const detected = detectPathPlatform(dir)
+        if ((detected === 'win32') !== (process.platform === 'win32')) continue
+        try {
+          const scv = inspectSciverseProjectMetadata(dir)
+          if (scv?.cloudProjectId) ids.add(String(scv.cloudProjectId))
+          if (scv?.localId) ids.add(String(scv.localId))
+        } catch (err) {
+          logger?.debug?.(`dsh-assistant: 探测隐藏目录星河项目元数据跳过（${dir}）: ${err?.message ?? err}`)
+        }
       }
+      return ids
     }
+    // 仅收集小助理对话目录的项目 ID，严禁混入后台分析/每日代办/工单目录，避免前端误将自动总结目录匹配为小助理对话
+    const assistantProjectIds = collectProjectIdsForDirs(assistantPaths)
+    const internalHiddenProjectIds = collectProjectIdsForDirs([analysisDir, routineDir, ...ticketInfo.paths])
+    const hiddenProjectIds = new Set([...assistantProjectIds, ...internalHiddenProjectIds, ...remoteHiddenProjectIds])
 
     const sessionIds = new Set()
+    const internalSessionIds = new Set()
+    const addInternalSid = (rawId) => {
+      const clean = String(rawId ?? '').trim()
+      if (!clean) return
+      internalSessionIds.add(clean)
+      sessionIds.add(clean)
+    }
     const bind = store.binding?.()
     if (bind?.sessionId) sessionIds.add(String(bind.sessionId))
     for (const item of store.listAssistantSessions?.() ?? []) {
       if (item?.sessionId) sessionIds.add(String(item.sessionId))
     }
     const analysisMeta = store.getMeta?.(ANALYSIS_SESSION_META_KEY, null)
-    if (analysisMeta?.sessionId) sessionIds.add(String(analysisMeta.sessionId))
-    for (const rsid of store.listRoutineSessionIds?.() ?? []) {
-      if (rsid) sessionIds.add(String(rsid))
+    if (analysisMeta?.sessionId) addInternalSid(analysisMeta.sessionId)
+    if (analysisMeta?.retiredSessionId) addInternalSid(analysisMeta.retiredSessionId)
+    for (const rsid of (Array.isArray(analysisMeta?.retiredSessionIds) ? analysisMeta.retiredSessionIds : [])) {
+      addInternalSid(rsid)
     }
-    for (const tsid of ticketInfo.sessionIds) sessionIds.add(tsid)
+    for (const rsid of store.listRoutineSessionIds?.() ?? []) {
+      addInternalSid(rsid)
+    }
+    for (const tsid of ticketInfo.sessionIds) addInternalSid(tsid)
 
     return {
       assistantPaths,
+      assistantProjectIds: [...assistantProjectIds],
       explicitAliasPaths: aliases,
       hiddenPaths,
-      hiddenProjectIds: [...new Set([...projectIds, ...remoteHiddenProjectIds])],
+      hiddenProjectIds: [...hiddenProjectIds],
       hiddenSessionIds: [...sessionIds],
+      internalSessionIds: [...internalSessionIds],
       hiddenTicketIds: ticketInfo.ticketIds,
       hiddenDirSegments: [HIDDEN_ASSISTANT_DIR_NAME, HIDDEN_ANALYSIS_DIR_NAME, HIDDEN_ROUTINE_DIR_NAME],
       worktreeBaseDir: wtBase,
@@ -569,9 +593,13 @@ export function createWorkbenchCore({
   }
 
   function isAnalysisSession(sessionId) {
-    if (!sessionId) return false
+    const sid = String(sessionId ?? '').trim()
+    if (!sid) return false
     const meta = store.getMeta?.(ANALYSIS_SESSION_META_KEY, null)
-    return Boolean(meta?.sessionId && String(meta.sessionId) === String(sessionId))
+    if (!meta || typeof meta !== 'object') return false
+    if (meta.sessionId && String(meta.sessionId) === sid) return true
+    if (meta.retiredSessionId && String(meta.retiredSessionId) === sid) return true
+    return Array.isArray(meta.retiredSessionIds) && meta.retiredSessionIds.some((id) => String(id) === sid)
   }
 
   function isAnalysisWorkspaceCwd(cwd) {
@@ -597,6 +625,40 @@ export function createWorkbenchCore({
     if (routineDir && isPathInside(raw, routineDir, pathOpts)) return true
     const norm = normalizePathForCompare(raw, pathOpts)
     return basenameForDisplay(norm) === HIDDEN_ROUTINE_DIR_NAME || norm.includes(`/${HIDDEN_ROUTINE_DIR_NAME}/`)
+  }
+
+  function isInternalBackgroundSessionTitle(rawTitle) {
+    const t = String(rawTitle ?? '').trim()
+    if (!t) return false
+    if (t === DEFAULT_ANALYSIS_SESSION_TITLE) return true
+    if (/^(?:小助理后台分析|小助理自动总结)(?:\s|[（(·—:-]|$)/u.test(t)) return true
+    if (/^\[每日代办\]\s*/u.test(t)) return true
+    if (/^\[dsh-assistant-routine:/iu.test(t)) return true
+    return false
+  }
+
+  /** 判断候选会话是否属于后台自动总结/分析、每日代办或隔离工单 worktree，严禁纳入「小助理会话」列表。 */
+  function isExcludedInternalAssistantCandidate({ sessionId = '', cwd = '', workspaceKey = '', title = '' } = {}) {
+    const sid = String(sessionId ?? '').trim()
+    if (sid && (isAnalysisSession(sid) || isRoutineSession(sid))) return true
+    const rawCwd = String(cwd ?? '').trim()
+    if (rawCwd && (
+      isAnalysisWorkspaceCwd(rawCwd)
+      || isRoutineWorkspaceCwd(rawCwd)
+      || isHiddenWorktreePath(rawCwd, resolveWorktreeBaseDir())
+    )) {
+      return true
+    }
+    const wsKey = String(workspaceKey ?? '').trim()
+    const wsKeyLower = wsKey.toLowerCase()
+    if (
+      wsKeyLower === HIDDEN_ANALYSIS_DIR_NAME
+      || wsKeyLower === HIDDEN_ROUTINE_DIR_NAME
+      || /^tk_[a-f0-9]{8,24}$/i.test(wsKey)
+    ) {
+      return true
+    }
+    return isInternalBackgroundSessionTitle(title)
   }
 
   function isAssistantSession(sessionId) {
@@ -2054,7 +2116,13 @@ export function createWorkbenchCore({
         if (!id || id === existingId) return false
         if (h.origin === 'subagent') return false
         if (archivedIds.has(id)) return false
-        if (isAnalysisSession(id) || isRoutineSession(id)) return false
+        if (isExcludedInternalAssistantCandidate({
+          sessionId: id,
+          cwd: h.cwd,
+          title: r?.title ?? h?.title ?? '',
+        })) {
+          return false
+        }
         if (h.isSeeded !== true) return false
         if (normTargetCwd) {
           if (!h.cwd || !isUnifiedAssistantCwd(h.cwd)) return false
@@ -2216,7 +2284,11 @@ export function createWorkbenchCore({
     const dismissedIds = getDismissedAssistantSessionIds()
     const stored = store.listAssistantSessions?.() ?? []
     const localItems = stored
-      .filter((item) => item?.sessionId && !archivedIds.has(String(item.sessionId)) && !isAnalysisSession(item.sessionId) && !isRoutineSession(item.sessionId))
+      .filter((item) => (
+        item?.sessionId
+        && !archivedIds.has(String(item.sessionId))
+        && !isExcludedInternalAssistantCandidate(item)
+      ))
       .map((item) => {
         const rt = assistantRuntime.get(item.sessionId) ?? null
         const st = recentStates.get(item.sessionId) ?? null
@@ -2264,8 +2336,7 @@ export function createWorkbenchCore({
         && !localIdSet.has(item.sessionId)
         && !archivedIds.has(item.sessionId)
         && !dismissedIds.has(item.sessionId)
-        && !isAnalysisSession(item.sessionId)
-        && !isRoutineSession(item.sessionId)
+        && !isExcludedInternalAssistantCandidate(item)
       ))
       .map((item) => ({
         ...item,
@@ -2307,6 +2378,16 @@ export function createWorkbenchCore({
       if (!sid || sid.length > 160 || seen.has(sid)) continue
       seen.add(sid)
       const cwd = typeof raw?.cwd === 'string' && raw.cwd.trim() ? raw.cwd.trim().slice(0, 500) : null
+      const workspaceKey = String(raw?.workspaceKey ?? '').trim().slice(0, 160)
+      const rawTitle = String(raw?.title ?? '').trim()
+      if (isExcludedInternalAssistantCandidate({
+        sessionId: sid,
+        cwd,
+        workspaceKey,
+        title: rawTitle,
+      })) {
+        continue
+      }
       const platformLabel = String(raw?.platformLabel ?? (cwd ? describePathPlatform(cwd) : '')).trim().slice(0, 32)
       const machineName = String(raw?.machineName ?? '').trim().slice(0, 80)
       const createdAt = isoTimestampMax(raw?.createdAt) || iso()
@@ -2318,14 +2399,14 @@ export function createWorkbenchCore({
       const status = raw?.status === 'waiting' ? 'waiting' : (busy ? 'working' : 'idle')
       sanitized.push({
         sessionId: sid,
-        title: String(raw?.title ?? '小助理').trim().slice(0, 80) || '小助理',
+        title: (rawTitle || '小助理').slice(0, 80),
         cwd,
         machineId: String(raw?.machineId ?? '').trim().slice(0, 64),
         machineName,
         platformLabel,
         projectId: String(raw?.projectId ?? '').trim().slice(0, 120),
         projectType: String(raw?.projectType ?? 'LOCAL').trim().slice(0, 24),
-        workspaceKey: String(raw?.workspaceKey ?? '').trim().slice(0, 160),
+        workspaceKey,
         remotePath: true,
         remoteMachine: true,
         dedicated: true,
@@ -2391,9 +2472,11 @@ export function createWorkbenchCore({
     if (!session || !event || typeof event.type !== 'string') return
     if (isSubagent(session)) return
     const sid = resolveEventSessionId(session)
-    if (!sid || isAnalysisSession(sid) || isRoutineSession(sid)) return
+    const sessionCwd = String(session?.header?.cwd ?? session?.cwd ?? '').trim()
+    const rawSessionTitle = String(session?.title ?? session?.header?.title ?? '').trim()
+    if (!sid || isExcludedInternalAssistantCandidate({ sessionId: sid, cwd: sessionCwd, title: rawSessionTitle })) return
     if (!isAssistantSession(sid)) {
-      const evCwd = String(session?.header?.cwd ?? session?.cwd ?? '').trim()
+      const evCwd = sessionCwd
       if (!evCwd || !isUnifiedAssistantCwd(evCwd) || isSessionArchived(sid) || getDismissedAssistantSessionIds().has(sid)) return
       const evTitle = String(session?.title ?? session?.header?.title ?? '').trim() || nextAssistantSessionTitle(store.listAssistantSessions?.() ?? [])
       upsertStoredAssistantSession({
@@ -2558,6 +2641,15 @@ export function createWorkbenchCore({
         dirty = true
         continue
       }
+      const hCheck = rec.header ?? rec
+      if (isExcludedInternalAssistantCandidate({
+        sessionId: item.sessionId,
+        cwd: hCheck.cwd || item.cwd || '',
+        title: rec.title || hCheck.title || item.title || '',
+      })) {
+        dirty = true
+        continue
+      }
       seenIds.add(String(item.sessionId))
       const h = rec.header ?? rec
       const rt = assistantRuntime.get(item.sessionId) ?? {
@@ -2644,7 +2736,13 @@ export function createWorkbenchCore({
         if (!sid || seenIds.has(sid) || dismissedIds.has(sid)) return false
         if (h?.origin === 'subagent') return false
         if (archivedIds.has(sid)) return false
-        if (isAnalysisSession(sid) || isRoutineSession(sid)) return false
+        if (isExcludedInternalAssistantCandidate({
+          sessionId: sid,
+          cwd: h?.cwd,
+          title: rec?.title ?? h?.title ?? '',
+        })) {
+          return false
+        }
         return Boolean(h?.cwd && isUnifiedAssistantCwd(h.cwd))
       })
       .sort((a, b) => {
@@ -2666,6 +2764,7 @@ export function createWorkbenchCore({
       if (!title && refreshTitles && typeof q.readSession === 'function') {
         title = (await readSessionTitleBestEffort(q, sid)) || ''
       }
+      if (isInternalBackgroundSessionTitle(title)) continue
       if (!title) title = nextAssistantSessionTitle(nextList)
       const createdMs = Number(h.createdAt)
       const updatedMs = Number(h.updatedAt)
@@ -2764,6 +2863,7 @@ export function createWorkbenchCore({
         const kept = (store.listAssistantSessions?.() ?? []).filter((item) => {
           if (!item?.sessionId || removeSet.has(item.sessionId)) return false
           if (archivedIds.has(item.sessionId)) return false
+          if (isExcludedInternalAssistantCandidate(item)) return false
           if (liveIds && !liveIds.has(item.sessionId)) return false
           if (normTargetCwd) {
             if (!item.cwd || !isUnifiedAssistantCwd(item.cwd)) return false
@@ -2779,7 +2879,13 @@ export function createWorkbenchCore({
               const sid = String(h?.id ?? '')
               if (!sid || keptIds.has(sid) || removeSet.has(sid) || dismissedIds.has(sid)) return false
               if (h?.origin === 'subagent' || archivedIds.has(sid)) return false
-              if (isAnalysisSession(sid) || isRoutineSession(sid)) return false
+              if (isExcludedInternalAssistantCandidate({
+                sessionId: sid,
+                cwd: h?.cwd,
+                title: r?.title ?? h?.title ?? '',
+              })) {
+                return false
+              }
               return Boolean(h?.cwd && isUnifiedAssistantCwd(h.cwd))
             })
             .sort((a, b) => {
@@ -3098,6 +3204,13 @@ export function createWorkbenchCore({
         const rec = (all ?? []).find((r) => (r.header ?? r).id === sid && (r.header ?? r).origin !== 'subagent') ?? null
         if (!rec) throw workbenchError('SESSION_NOT_FOUND', '小助理会话不存在或已被移除', 404)
         const h = rec.header ?? rec
+        if (isExcludedInternalAssistantCandidate({
+          sessionId: sid,
+          cwd: h.cwd,
+          title: rec.title ?? h.title ?? target?.title ?? '',
+        })) {
+          throw workbenchError('SESSION_SCOPE', '后台分析或助理代办隔离会话不可切换为日常小助理对话', 400)
+        }
         if (!target) {
           const targetCwd = resolveAssistantWorkspace()
           if (targetCwd && (!h.cwd || !isUnifiedAssistantCwd(h.cwd))) {
@@ -3941,7 +4054,11 @@ export function createWorkbenchCore({
     const target = (all ?? []).find((r) => (r.header ?? r).id === sessionId && (r.header ?? r).origin !== 'subagent')
     if (!target) throw workbenchError('SESSION_NOT_FOUND', '请选择可用的普通会话', 404)
     const h = target.header ?? target
-    if (isAnalysisWorkspaceCwd(h.cwd) || isRoutineWorkspaceCwd(h.cwd)) {
+    if (isExcludedInternalAssistantCandidate({
+      sessionId,
+      cwd: h.cwd,
+      title: target.title ?? h.title ?? '',
+    })) {
       throw workbenchError('SESSION_SCOPE', '后台分析或助理代办隔离目录会话不可绑定为日常小助理对话', 400)
     }
     let title = h.cwd?.split('/').pop() ?? '主对话'

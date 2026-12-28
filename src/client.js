@@ -104,19 +104,22 @@ window.__ModuleLoader__.load({
         }
       }
       const mergeUnifiedAssistantSessions = () => {
-        if (!remoteAssistantSessions.length) return assistantSessions
+        const keep = (item) => Boolean(item?.sessionId) && !isExcludedAssistantSessionItem(item, hiddenWorkspacePolicy)
+        const baseList = assistantSessions.filter(keep)
+        const remoteList = remoteAssistantSessions.filter(keep)
+        if (!remoteList.length) return baseList
         const byId = new Map()
         const out = []
-        for (const item of assistantSessions) {
+        for (const item of baseList) {
           if (!item?.sessionId) continue
-          const remoteMatch = remoteAssistantSessions.find((r) => r.sessionId === item.sessionId)
+          const remoteMatch = remoteList.find((r) => r.sessionId === item.sessionId)
           const merged = remoteMatch && item.remoteMachine
             ? { ...remoteMatch, ...item, sciverseSession: item.sciverseSession ?? remoteMatch.sciverseSession }
             : item
           byId.set(item.sessionId, merged)
           out.push(merged)
         }
-        for (const remote of remoteAssistantSessions) {
+        for (const remote of remoteList) {
           if (!remote?.sessionId || byId.has(remote.sessionId)) continue
           byId.set(remote.sessionId, remote)
           out.push(remote)
@@ -1343,6 +1346,49 @@ window.__ModuleLoader__.load({
       return false
     }
 
+    function isInternalBackgroundWorkspace(nameOrKey = '', pathStr = '') {
+      const label = String(nameOrKey || '').trim().toLowerCase()
+      if (label === '.analysis-workspace' || label === '.routine-workspace') return true
+      const rawPath = String(pathStr || '').trim()
+      if (rawPath && /(?:^|[\\/])\.(?:analysis-workspace|routine-workspace)(?:[\\/]|$)/i.test(rawPath)) return true
+      return false
+    }
+
+    function isWorktreeWorkspace(nameOrKey = '', pathStr = '', policy = null) {
+      const label = String(nameOrKey || '').trim()
+      if (label) {
+        if (/^tk_[a-f0-9]{8,24}$/i.test(label)) return true
+        const lower = label.toLowerCase()
+        const ticketIds = Array.isArray(policy?.hiddenTicketIds) ? policy.hiddenTicketIds : []
+        if (ticketIds.some((id) => String(id || '').trim().toLowerCase() === lower)) return true
+      }
+      const rawPath = String(pathStr || '').trim()
+      if (rawPath && isClientHiddenWorktreePath(rawPath, policy?.worktreeBaseDir || '')) return true
+      return false
+    }
+
+    function isInternalBackgroundSessionTitle(rawTitle = '') {
+      const t = String(rawTitle || '').trim()
+      if (!t) return false
+      if (t === '小助理后台分析') return true
+      if (/^(?:小助理后台分析|小助理自动总结)(?:\s|[（(·—:-]|$)/u.test(t)) return true
+      if (/^\[每日代办\]\s*/u.test(t)) return true
+      if (/^\[dsh-assistant-routine:/iu.test(t)) return true
+      return false
+    }
+
+    function isExcludedAssistantSessionItem(item, policy = null) {
+      if (!item || typeof item !== 'object') return false
+      const sid = String(item.sessionId || item.id || '').trim()
+      const internalIds = Array.isArray(policy?.internalSessionIds) ? policy.internalSessionIds : []
+      if (sid && internalIds.some((id) => String(id) === sid)) return true
+      const wsKey = String(item.workspaceKey || '').trim()
+      const cwd = String(item.cwd || '').trim()
+      if (isInternalBackgroundWorkspace(wsKey, cwd)) return true
+      if (isWorktreeWorkspace(wsKey, cwd, policy)) return true
+      return isInternalBackgroundSessionTitle(item.title)
+    }
+
     function escapeCssAttrValue(raw) {
       return String(raw ?? '').replace(/\\/g, '\\\\').replace(/"/g, '\\"')
     }
@@ -1429,6 +1475,7 @@ window.__ModuleLoader__.load({
       const raw = String(cwd || '').trim()
       if (!raw) return false
       const policy = workbenchBridge.getHiddenWorkspacePolicy()
+      if (isInternalBackgroundWorkspace('', raw) || isWorktreeWorkspace('', raw, policy)) return false
       if (policy?.unifyDefaultAssistantPaths !== false && /(?:^|[\\/])\.assistant-workspace(?:[\\/]|$)/i.test(raw)) return true
       const activeCwd = workbenchBridge.getSessionCwd()
       if (activeCwd && isClientPathInside(raw, activeCwd)) return true
@@ -1504,7 +1551,8 @@ window.__ModuleLoader__.load({
       const unifyDefaults = policy?.unifyDefaultAssistantPaths !== false
       const assistantPaths = Array.isArray(policy?.assistantPaths) ? policy.assistantPaths : []
       const explicitAliases = Array.isArray(policy?.explicitAliasPaths) ? policy.explicitAliasPaths : []
-      const hiddenProjectIdSet = new Set((Array.isArray(policy?.hiddenProjectIds) ? policy.hiddenProjectIds : []).map((x) => String(x)))
+      const assistantProjectIdSet = new Set((Array.isArray(policy?.assistantProjectIds) ? policy.assistantProjectIds : []).map((x) => String(x)))
+      const internalSessionIdSet = new Set((Array.isArray(policy?.internalSessionIds) ? policy.internalSessionIds : []).map((x) => String(x)))
       const parsedAliases = explicitAliases
         .map((raw) => {
           const base = pathBasenameClient(raw)
@@ -1535,26 +1583,33 @@ window.__ModuleLoader__.load({
         const machine = projMachineId ? machineById.get(projMachineId) : null
         const machineOs = String(machine?.os || '').toLowerCase()
 
+        // 后台分析（自动总结）、每日代办与工单 worktree 目录绝不可被识别为小助理对话项目，仅加入侧边栏隐藏列表
+        const isInternalBgProj = isInternalBackgroundWorkspace(projName, projPath)
+        const isWorktreeProj = isWorktreeWorkspace(projName, projPath, policy)
+        const isExcludedFromAssistantProj = isInternalBgProj || isWorktreeProj
+
         let isAssistantProj = false
-        if (projPath) {
-          if (unifyDefaults && /(?:^|[\\/])\.assistant-workspace(?:[\\/]|$)/i.test(projPath)) isAssistantProj = true
-          else if (assistantPaths.some((ap) => ap && isClientPathInside(projPath, ap))) isAssistantProj = true
-        }
-        if (!isAssistantProj && unifyDefaults && projNameLower === '.assistant-workspace') {
-          isAssistantProj = true
-        }
-        if (!isAssistantProj && (hiddenProjectIdSet.has(pid) || (proj.cloudProjectId && hiddenProjectIdSet.has(String(proj.cloudProjectId))))) {
-          isAssistantProj = true
-        }
-        if (!isAssistantProj && projName && parsedAliases.length > 0 && (!resolvedLocalId || !projMachineId || projMachineId !== resolvedLocalId)) {
-          for (const alias of parsedAliases) {
-            if (machineOs) {
-              const machineIsWin = !machineOs.includes('darwin') && /^win(?:32|64|dows|$|[_\s-])/u.test(machineOs)
-              if (alias.isWin !== machineIsWin) continue
-            }
-            if (alias.isWin ? projNameLower === alias.baseLower : projName === alias.base) {
-              isAssistantProj = true
-              break
+        if (!isExcludedFromAssistantProj) {
+          if (projPath) {
+            if (unifyDefaults && /(?:^|[\\/])\.assistant-workspace(?:[\\/]|$)/i.test(projPath)) isAssistantProj = true
+            else if (assistantPaths.some((ap) => ap && isClientPathInside(projPath, ap))) isAssistantProj = true
+          }
+          if (!isAssistantProj && unifyDefaults && projNameLower === '.assistant-workspace') {
+            isAssistantProj = true
+          }
+          if (!isAssistantProj && (assistantProjectIdSet.has(pid) || (proj.cloudProjectId && assistantProjectIdSet.has(String(proj.cloudProjectId))))) {
+            isAssistantProj = true
+          }
+          if (!isAssistantProj && projName && parsedAliases.length > 0 && (!resolvedLocalId || !projMachineId || projMachineId !== resolvedLocalId)) {
+            for (const alias of parsedAliases) {
+              if (machineOs) {
+                const machineIsWin = !machineOs.includes('darwin') && /^win(?:32|64|dows|$|[_\s-])/u.test(machineOs)
+                if (alias.isWin !== machineIsWin) continue
+              }
+              if (alias.isWin ? projNameLower === alias.baseLower : projName === alias.base) {
+                isAssistantProj = true
+                break
+              }
             }
           }
         }
@@ -1565,7 +1620,8 @@ window.__ModuleLoader__.load({
           hiddenProjectIds.add(pid)
           if (proj.cloudProjectId) hiddenProjectIds.add(String(proj.cloudProjectId))
         } else if (
-          isUnambiguousHiddenWorkspaceLabel(projName, policy)
+          isExcludedFromAssistantProj
+          || isUnambiguousHiddenWorkspaceLabel(projName, policy)
           || (projPath && isPathHiddenByPolicy(projPath, policy))
         ) {
           hiddenProjectIds.add(pid)
@@ -1602,11 +1658,21 @@ window.__ModuleLoader__.load({
         const wsKey = String(s.workspaceKey || proj?.name || '').trim()
         const cwd = String(s.cwd || proj?.path || proj?.localPath || '').trim()
         const wsKeyLower = wsKey.toLowerCase()
-        const isInternalBgTask = wsKeyLower === '.analysis-workspace'
-          || wsKeyLower === '.routine-workspace'
-          || /(?:^|[\\/])\.(?:analysis-workspace|routine-workspace)(?:[\\/]|$)/i.test(cwd)
+        const rawSessionTitle = (!s.untitled && typeof s.title === 'string' && s.title.trim() && s.title.trim() !== sid)
+          ? s.title.trim()
+          : ''
+        const projNameForCheck = String(proj?.name || '').trim()
+        const projPathForCheck = String(proj?.path || proj?.localPath || proj?.directory || '').trim()
+        const isInternalBgTask = isInternalBackgroundWorkspace(wsKey, cwd)
+          || (proj ? isInternalBackgroundWorkspace(projNameForCheck, projPathForCheck) : false)
+          || isInternalBackgroundSessionTitle(rawSessionTitle)
+        const isWorktreeTask = isWorktreeWorkspace(wsKey, cwd, policy)
+          || (proj ? isWorktreeWorkspace(projNameForCheck, projPathForCheck, policy) : false)
+        const isExcludedAssistantSession = isInternalBgTask
+          || isWorktreeTask
+          || internalSessionIdSet.has(sid)
 
-        const isAssistantMatch = Boolean(
+        const isAssistantMatch = !isExcludedAssistantSession && Boolean(
           (pid && matchedAssistantProjectIds.has(pid))
           || (wid && matchedAssistantProjectIds.has(wid))
           || (unifyDefaults && wsKeyLower === '.assistant-workspace')
@@ -1658,16 +1724,14 @@ window.__ModuleLoader__.load({
           })
         }
 
-        if (!isAssistantMatch || !effectiveRemoteMachine || seenSessionIds.has(sid)) continue
+        if (!isAssistantMatch || isExcludedAssistantSession || !effectiveRemoteMachine || seenSessionIds.has(sid)) continue
 
         seenSessionIds.add(sid)
         const createdAt = toClientIso(s.createdAt) || toClientIso(s.updatedAt) || new Date().toISOString()
         const updatedAt = toClientIso(s.updatedAt) || createdAt
         const blank = s.blank === true
         const busy = isRunning || isWaiting
-        const rawTitle = (!s.untitled && typeof s.title === 'string' && s.title.trim() && s.title.trim() !== sid)
-          ? s.title.trim()
-          : '小助理'
+        const rawTitle = rawSessionTitle || '小助理'
         remoteSessions.push({
           sessionId: sid,
           title: rawTitle,
@@ -1941,6 +2005,7 @@ window.__ModuleLoader__.load({
             continue
           }
           const rawTitle = String(row.querySelector?.('[class*="title"]')?.textContent ?? '').trim()
+          if (isInternalBackgroundSessionTitle(rawTitle)) continue
           const isWorktreeLabel = /^tk_[a-f0-9]{8,24}$/i.test(currentWorkspaceLabel)
           const displayProject = currentWorkspaceAssistant
             ? (rawTitle || '小助理')
@@ -1994,6 +2059,7 @@ window.__ModuleLoader__.load({
           const cwd = String(row?.cwd || '').trim()
           if (/(?:^|[\\/])\.(?:analysis-workspace|routine-workspace)(?:[\\/]|$)/i.test(cwd)) continue
           const title = String(row?.displayTitle || row?.title || '').trim()
+          if (isInternalBackgroundSessionTitle(title)) continue
           const projBase = cwd ? pathBasenameClient(cwd) : ''
           const proj = (projBase && projBase.toLowerCase() !== '.assistant-workspace' && !/^tk_[a-f0-9]{8,24}$/i.test(projBase))
             ? projBase
@@ -2173,22 +2239,32 @@ window.__ModuleLoader__.load({
     }
 
     function mergeLiveAssistantSessions(sessions, liveById, fallbackId = null, fallbackBlank = false) {
+      const policy = workbenchBridge.getHiddenWorkspacePolicy()
       const list = Array.isArray(sessions) && sessions.length > 0
-        ? sessions
+        ? sessions.filter((item) => !isExcludedAssistantSessionItem(item, policy))
         : (fallbackId ? [{ sessionId: fallbackId, title: '小助理', status: 'idle', busy: false, blank: fallbackBlank, active: true }] : [])
-      return list.map((item) => {
+      return list.reduce((acc, item) => {
         const live = liveById?.[item.sessionId]
-        if (!live) return item
+        if (!live) {
+          acc.push(item)
+          return acc
+        }
+        const liveTitle = (typeof live.title === 'string' && live.title.trim()) ? live.title.trim() : item.title
+        const liveCwd = (typeof live.cwd === 'string' && live.cwd.trim()) ? live.cwd.trim() : item.cwd
+        if (isExcludedAssistantSessionItem({ ...item, title: liveTitle, cwd: liveCwd }, policy)) {
+          return acc
+        }
         const liveRunning = Boolean(live.running || live.busy || live.status === 'running' || live.status === 'working')
         const liveWaiting = live.status === 'waiting'
-        return {
+        acc.push({
           ...item,
-          title: (typeof live.title === 'string' && live.title.trim()) ? live.title.trim() : item.title,
+          title: liveTitle,
           blank: typeof live.blank === 'boolean' ? live.blank : item.blank,
           busy: Boolean(item.busy || liveRunning || liveWaiting),
           status: liveWaiting ? 'waiting' : (liveRunning ? 'working' : item.status),
-        }
-      })
+        })
+        return acc
+      }, [])
     }
 
     function formatRelativeBrief(isoStr) {

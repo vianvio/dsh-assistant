@@ -943,4 +943,184 @@ test('跨设备双源融合与多轮复用：侧边栏 DOM ongoing/warning 零�
   assert.equal(reducer.roster().filter((r) => r.active).length, 1, '本机实时事件流托管过的会话不得被远端快照覆盖')
 })
 
+test('自动总结/后台分析/每日代办/工单 worktree 严禁进入小助理会话（含多轮 remote-sync 反馈回路与历史残留自清）', async () => {
+  const clientMod = loadClientModule()
+  const {
+    workbenchBridge,
+    matchSciverseUnifiedCatalog,
+    mergeLiveAssistantSessions,
+  } = clientMod.__test
+
+  const tmp = mkdtempSync(join(tmpdir(), 'dsh-exclude-autosummary-'))
+  const winDefaultDir = join(tmp, HIDDEN_ASSISTANT_DIR_NAME)
+  const analysisDir = join(tmp, HIDDEN_ANALYSIS_DIR_NAME)
+  const routineDir = join(tmp, HIDDEN_ROUTINE_DIR_NAME)
+  const worktreeBase = join(tmp, 'worktrees')
+  mkdirSync(join(winDefaultDir, '.agent'), { recursive: true })
+  mkdirSync(join(analysisDir, '.agent'), { recursive: true })
+  mkdirSync(routineDir, { recursive: true })
+  mkdirSync(worktreeBase, { recursive: true })
+
+  writeFileSync(
+    join(winDefaultDir, '.agent', 'project.json'),
+    JSON.stringify({ version: 1, type: 'LOCAL', localId: 'loc-win-asst', cloud: { projectId: 'cloud-win-asst' }, detached: false }),
+    'utf8',
+  )
+  writeFileSync(
+    join(analysisDir, '.agent', 'project.json'),
+    JSON.stringify({ version: 1, type: 'LOCAL', localId: 'loc-win-ana', cloud: { projectId: 'cloud-win-ana' }, detached: false }),
+    'utf8',
+  )
+
+  const store = createMemoryStore({ filePath: ':memory:', logger: silentLogger })
+  store.setMeta('analysis_session', {
+    sessionId: 'ses-local-ana-cur',
+    retiredSessionId: 'ses-local-ana-prev',
+    retiredSessionIds: ['ses-local-ana-old1', 'ses-local-ana-prev'],
+    cwd: analysisDir,
+    title: '小助理后台分析',
+  })
+
+  const hostSessions = [
+    { header: { id: 'ses-local-asst', cwd: winDefaultDir, createdAt: Date.now() - 20_000, updatedAt: Date.now() - 10_000 }, title: '帮我总结今天的工作' },
+    { header: { id: 'ses-local-ana-cur', cwd: analysisDir, createdAt: Date.now() - 15_000, updatedAt: Date.now() - 5_000 }, title: '小助理后台分析' },
+    { header: { id: 'ses-local-ana-old1', cwd: analysisDir, createdAt: Date.now() - 30_000, updatedAt: Date.now() - 25_000 }, title: '小助理后台分析' },
+    { header: { id: 'ses-local-rtn', cwd: routineDir, createdAt: Date.now() - 12_000, updatedAt: Date.now() - 6_000 }, title: '[每日代办] 晨间巡检 (2026-12-28)' },
+  ]
+
+  // 模拟 SQLite 中不慎残留了一条旧后台分析会话
+  store.saveAssistantSessions([
+    { sessionId: 'ses-local-asst', title: '帮我总结今天的工作', cwd: winDefaultDir, dedicated: true },
+    { sessionId: 'ses-local-ana-old1', title: '小助理后台分析', cwd: analysisDir, dedicated: true },
+  ])
+
+  const core = createWorkbenchCore({
+    ctx: {
+      sessionController: {
+        async create({ cwd } = {}) { return { sessionId: 'ses-created-unused', cwd } },
+        async rename() {},
+      },
+      sessionQuery: {
+        async listSessions() { return hostSessions },
+        async readSession(id) {
+          const found = hostSessions.find((s) => s.header.id === id)
+          return found ? { header: found.header, events: [] } : null
+        },
+      },
+    },
+    store,
+    defaultAssistantWorkspace: winDefaultDir,
+    analysisWorkspaceDir: analysisDir,
+    routineWorkspaceDir: routineDir,
+    worktreeBaseDir: worktreeBase,
+    orchestrator: false,
+    dailyTodo: false,
+    rsi: false,
+    sandbox: false,
+    cloudSync: false,
+    logger: silentLogger,
+  })
+
+  try {
+    // 1) policy 必须严格分离 assistantProjectIds 与 hiddenProjectIds（.analysis-workspace 只隐藏、绝不作为小助理项目）
+    const initPolicy = core.hiddenWorkspacePolicy()
+    assert.ok(initPolicy.assistantProjectIds.includes('cloud-win-asst'))
+    assert.equal(initPolicy.assistantProjectIds.includes('cloud-win-ana'), false, '后台分析项目 ID 绝不可进入 assistantProjectIds')
+    assert.ok(initPolicy.hiddenProjectIds.includes('cloud-win-ana'), '后台分析项目 ID 仍应保留在 hiddenProjectIds 以便侧边栏隐藏')
+    assert.ok(initPolicy.internalSessionIds.includes('ses-local-ana-cur'))
+    assert.ok(initPolicy.internalSessionIds.includes('ses-local-ana-old1'))
+
+    // 2) 本地快照立即可见干净列表，且 hydrate 后自动清理 SQLite 残留，同时保留用户正常聊天的「帮我总结今天的工作」
+    const snapBefore = core.assistantSessionsSnapshot()
+    assert.deepEqual(snapBefore.sessions.map((s) => s.sessionId), ['ses-local-asst'])
+    await core.listAssistantSessions({ refresh: true })
+    assert.deepEqual(store.listAssistantSessions().map((s) => s.sessionId), ['ses-local-asst'])
+
+    // 3) 模拟第 1 轮 + 第 2 轮跨端同步（重点回归：第 1 轮把 .analysis-workspace/.routine-workspace/tk_* 写入 hiddenProjectIds 后，
+    //    第 2 轮把返回的 policy 传回 matchSciverseUnifiedCatalog，绝不可再把后台分析会话拉进 remoteSessions！）
+    const meshInput = {
+      localMachineId: '1000000041',
+      localSessionIds: new Set(['ses-local-asst']),
+      machines: [
+        { id: '1000000020', name: 'ViandeMacBook-Pro.local', os: 'Darwin' },
+        { id: '1000000041', name: 'WIN-6M7RSFKGFKI', os: 'Windows_NT' },
+      ],
+      projects: [
+        { id: 'p-mac-asst', name: '.assistant-workspace', machineId: '1000000020', projectType: 'LOCAL' },
+        { id: 'p-mac-ana', name: '.analysis-workspace', machineId: '1000000020', projectType: 'LOCAL' },
+        { id: 'p-mac-rtn', name: '.routine-workspace', machineId: '1000000020', projectType: 'LOCAL' },
+        { id: 'p-mac-wt', name: 'tk_b1c1c10bd523', machineId: '1000000020', projectType: 'LOCAL' },
+      ],
+      sessions: [
+        { id: 's-mac-chat', title: '帮我总结今天的工作', projectId: 'p-mac-asst', machineId: '1000000020', state: 'IDLE', updatedAt: '2026-12-28T03:00:00.000Z' },
+        { id: 's-mac-ana-1', title: '小助理后台分析', projectId: 'p-mac-ana', machineId: '1000000020', state: 'IDLE', updatedAt: '2026-12-28T03:05:00.000Z' },
+        { id: 's-mac-ana-2', title: '自动提炼今日待办', projectId: 'p-mac-ana', machineId: '1000000020', state: 'RUNNING', updatedAt: '2026-12-28T03:06:00.000Z' },
+        { id: 's-mac-rtn-1', title: '[每日代办] 热点巡检 (2026-12-28)', projectId: 'p-mac-rtn', machineId: '1000000020', state: 'RUNNING', updatedAt: '2026-12-28T03:07:00.000Z' },
+        { id: 's-mac-wt-1', title: '工单修复任务', projectId: 'p-mac-wt', machineId: '1000000020', state: 'RUNNING', updatedAt: '2026-12-28T03:08:00.000Z' },
+      ],
+    }
+
+    const round1 = matchSciverseUnifiedCatalog({ ...meshInput, policy: initPolicy })
+    assert.deepEqual(round1.remoteSessions.map((s) => s.sessionId), ['s-mac-chat'])
+    assert.ok(round1.hiddenProjectIds.includes('p-mac-ana'))
+    assert.ok(round1.hiddenProjectIds.includes('p-mac-rtn'))
+    assert.ok(round1.hiddenProjectIds.includes('p-mac-wt'))
+    // 工单 worktree 运行中仍应驱动桌面宠物 WORKING，而 .analysis-workspace / .routine-workspace 必须排除
+    assert.deepEqual(round1.remoteActiveTasks.map((t) => t.sessionId), ['s-mac-wt-1'])
+
+    // 经由后端 remote-sync 回传，得到含 remoteHiddenProjectIds 的第 2 轮 policy
+    const syncedSnap = core.syncRemoteAssistantSessions({
+      sessions: round1.remoteSessions,
+      hiddenProjectIds: round1.hiddenProjectIds,
+    })
+    const round2Policy = syncedSnap.hiddenWorkspacePolicy
+    assert.ok(round2Policy.hiddenProjectIds.includes('p-mac-ana'))
+    assert.equal(round2Policy.assistantProjectIds.includes('p-mac-ana'), false)
+
+    const round2 = matchSciverseUnifiedCatalog({ ...meshInput, policy: round2Policy })
+    assert.deepEqual(
+      round2.remoteSessions.map((s) => s.sessionId),
+      ['s-mac-chat'],
+      '第 2 轮同步即使 hiddenProjectIds 已包含 .analysis-workspace/.routine-workspace/tk_*，也绝不可将其拉入小助理会话',
+    )
+    assert.deepEqual(round2.remoteActiveTasks.map((t) => t.sessionId), ['s-mac-wt-1'])
+
+    // 4) 后端 syncRemoteAssistantSessions 纵深防御：即使旧客户端直传后台分析/每日代办/工单会话也必须硬拒，同时保留正常用户总结对话
+    const defended = core.syncRemoteAssistantSessions({
+      sessions: [
+        { sessionId: 's-mac-chat', title: '帮我总结今天的工作', cwd: '/Users/vian/sciverse/profiles/desktop/dsh-assistant/.assistant-workspace', workspaceKey: '.assistant-workspace' },
+        { sessionId: 's-rogue-ana-path', title: '普通标题', cwd: '/Users/vian/sciverse/profiles/desktop/dsh-assistant/.analysis-workspace', workspaceKey: '.analysis-workspace' },
+        { sessionId: 's-rogue-ana-title', title: '小助理后台分析', cwd: '/Users/vian/sciverse/profiles/desktop/dsh-assistant/.assistant-workspace', workspaceKey: '.assistant-workspace' },
+        { sessionId: 's-rogue-rtn', title: '[每日代办] 新闻汇总', cwd: '/Users/vian/sciverse/profiles/desktop/dsh-assistant/.routine-workspace', workspaceKey: '.routine-workspace' },
+        { sessionId: 's-rogue-wt', title: '修复工单', cwd: '/Users/vian/sciverse/profiles/desktop/dsh-assistant/worktrees/repo/tk_abcdef1234', workspaceKey: 'tk_abcdef1234' },
+        { sessionId: 'ses-local-ana-old1', title: '遗留分析', cwd: '/Users/vian/sciverse/profiles/desktop/dsh-assistant/.assistant-workspace' },
+      ],
+      hiddenProjectIds: round1.hiddenProjectIds,
+    })
+    assert.deepEqual(defended.sessions.map((s) => s.sessionId).sort(), ['s-mac-chat', 'ses-local-asst'])
+
+    // 5) 客户端桥接与 mergeLiveAssistantSessions 兜底过滤
+    workbenchBridge.setHiddenWorkspacePolicy(round2Policy)
+    workbenchBridge.setAssistantSessions([
+      { sessionId: 'ses-local-asst', title: '帮我总结今天的工作', cwd: winDefaultDir },
+      { sessionId: 's-leak-title', title: '小助理后台分析', cwd: winDefaultDir },
+      { sessionId: 's-leak-ws', title: '摘要', workspaceKey: '.analysis-workspace' },
+    ])
+    assert.deepEqual(workbenchBridge.getAssistantSessions().map((s) => s.sessionId), ['ses-local-asst'])
+    const liveMerged = mergeLiveAssistantSessions(
+      [
+        { sessionId: 'ses-local-asst', title: '小助理' },
+        { sessionId: 's-became-ana', title: '小助理' },
+      ],
+      {
+        'ses-local-asst': { title: '帮我总结今天的工作', cwd: winDefaultDir },
+        's-became-ana': { title: '小助理后台分析', cwd: analysisDir },
+      },
+    )
+    assert.deepEqual(liveMerged.map((s) => s.sessionId), ['ses-local-asst'])
+  } finally {
+    store.close()
+    rmSync(tmp, { recursive: true, force: true })
+  }
+})
 

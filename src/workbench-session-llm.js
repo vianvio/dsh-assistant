@@ -627,9 +627,15 @@ export function createAnalysisSessionChannel({
 
     if (shouldRecreate && existing?.sessionId) {
       await cancelSessionBestEffort(existing.sessionId, effectiveRotateReason || 'force_recreate')
+      const prevRetiredIds = [
+        ...(Array.isArray(existing?.retiredSessionIds) ? existing.retiredSessionIds : []),
+        existing?.retiredSessionId,
+      ].map((x) => String(x || '').trim()).filter(Boolean)
+      const nextRetiredIds = [...new Set([...prevRetiredIds, String(existing.sessionId).trim()])].slice(-100)
       writeMeta({
         sessionId: null,
         retiredSessionId: existing.sessionId,
+        retiredSessionIds: nextRetiredIds,
         modelBound: false,
         turnCount: 0,
         lastCursor: -1,
@@ -653,12 +659,20 @@ export function createAnalysisSessionChannel({
 
     const sessionId = String(created.sessionId)
     const recreatedCount = (Number(existing?.recreatedCount) || 0) + (existing?.sessionId ? 1 : 0)
+    const mergedRetiredIds = [
+      ...(Array.isArray(existing?.retiredSessionIds) ? existing.retiredSessionIds : []),
+      existing?.retiredSessionId,
+      existing?.sessionId,
+    ].map((x) => String(x || '').trim()).filter((id) => id && id !== sessionId)
+    const uniqueRetiredIds = [...new Set(mergedRetiredIds)].slice(-100)
     // 创建后立即落库，确保并发采集门控与工具白名单第一时间识别并硬排除
     writeMeta({
       sessionId,
       title: DEFAULT_ANALYSIS_SESSION_TITLE,
       cwd: targetDir || null,
       provider: String(provider ?? '').trim(),
+      ...(existing?.sessionId && String(existing.sessionId) !== sessionId ? { retiredSessionId: existing.sessionId } : {}),
+      ...(uniqueRetiredIds.length > 0 ? { retiredSessionIds: uniqueRetiredIds } : {}),
       model: String(model ?? '').trim(),
       reasoningEffort: String(reasoningEffort ?? '').trim(),
       modelBound: false,
