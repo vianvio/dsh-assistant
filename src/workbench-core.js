@@ -15,6 +15,7 @@
  */
 
 import { createHash, randomUUID } from 'node:crypto'
+import { readdirSync } from 'node:fs'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import {
@@ -227,6 +228,7 @@ export function createWorkbenchCore({
 
   let remoteAssistantSessions = []
   let remoteHiddenProjectIds = []
+  let remoteHiddenSessionIds = []
   let lastRemoteSyncSignature = ''
 
   /**
@@ -317,6 +319,42 @@ export function createWorkbenchCore({
       addInternalSid(rsid)
     }
     for (const tsid of ticketInfo.sessionIds) addInternalSid(tsid)
+
+    // 扫描各隐藏目录内项目本地 .agent/sessions 与 .agent/sync/tasks 下的全部会话 ID（含未登记的空白/历史会话），
+    // 避免某条未进 assistant_sessions 的空白会话（如 session-786e31c2-...）漏出到侧边栏工作区列表。
+    const collectProjectLocalSessionIds = (dirs, onSessionId) => {
+      for (const dir of dirs) {
+        if (!dir) continue
+        const detected = detectPathPlatform(dir)
+        if ((detected === 'win32') !== (process.platform === 'win32')) continue
+        for (const sub of [join(dir, '.agent', 'sessions'), join(dir, '.agent', 'sync', 'tasks')]) {
+          let entries = []
+          try {
+            entries = readdirSync(sub)
+          } catch (err) {
+            if (err?.code !== 'ENOENT' && err?.code !== 'ENOTDIR') {
+              logger?.debug?.(`dsh-assistant: 扫描隐藏目录会话清单跳过（${sub}）: ${err?.message ?? err}`)
+            }
+            continue
+          }
+          let scanned = 0
+          for (const rawName of entries) {
+            const name = String(rawName ?? '').trim()
+            if (!name || name.startsWith('.')) continue
+            const sid = name.replace(/\.jsonl(?:\.zstd)?$/u, '')
+            if (!/^(?:session-[a-z0-9-]+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.test(sid)) continue
+            onSessionId(sid)
+            scanned += 1
+            if (scanned >= 400) break
+          }
+        }
+      }
+    }
+    collectProjectLocalSessionIds(assistantPaths, (sid) => sessionIds.add(sid))
+    collectProjectLocalSessionIds([analysisDir, routineDir, ...ticketInfo.paths], (sid) => addInternalSid(sid))
+    for (const rsid of remoteHiddenSessionIds) {
+      if (rsid) sessionIds.add(String(rsid))
+    }
 
     return {
       assistantPaths,
@@ -2371,6 +2409,7 @@ export function createWorkbenchCore({
       ? input
       : (Array.isArray(input?.sessions) ? input.sessions : [])
     const rawHiddenProjects = Array.isArray(input?.hiddenProjectIds) ? input.hiddenProjectIds : []
+    const rawHiddenSessions = Array.isArray(input?.hiddenSessionIds) ? input.hiddenSessionIds : []
     const seen = new Set()
     const sanitized = []
     for (const raw of rawSessions) {
@@ -2424,14 +2463,17 @@ export function createWorkbenchCore({
     }
     sanitized.sort((a, b) => (Date.parse(b.lastMessageAt || b.updatedAt || '') || 0) - (Date.parse(a.lastMessageAt || a.updatedAt || '') || 0))
     const nextHiddenIds = [...new Set(rawHiddenProjects.map((id) => String(id ?? '').trim()).filter(Boolean))].slice(0, 120)
+    const nextHiddenSessionIds = [...new Set(rawHiddenSessions.map((id) => String(id ?? '').trim()).filter(Boolean))].slice(0, 600)
     const sig = JSON.stringify({
       sessions: sanitized.map((s) => [s.sessionId, s.title, s.status, s.busy, s.blank, s.updatedAt, s.machineId, s.platformLabel]),
       hidden: nextHiddenIds,
+      hiddenSessions: nextHiddenSessionIds,
     })
     if (sig !== lastRemoteSyncSignature) {
       lastRemoteSyncSignature = sig
       remoteAssistantSessions = sanitized
       remoteHiddenProjectIds = nextHiddenIds
+      remoteHiddenSessionIds = nextHiddenSessionIds
       emitAssistantSessionsChanged()
       notify({ kind: 'assistant_sessions_changed' })
     }

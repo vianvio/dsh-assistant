@@ -75,6 +75,7 @@ window.__ModuleLoader__.load({
       let assistantSessions = []
       let remoteAssistantSessions = []
       let remoteHiddenProjectIds = []
+      let remoteHiddenSessionIds = []
       const remoteTaskSessions = new Map()
       let remoteSyncSig = ''
       let references = []
@@ -169,20 +170,24 @@ window.__ModuleLoader__.load({
           }
         },
         getRemoteHiddenProjectIds: () => remoteHiddenProjectIds,
-        setRemoteAssistantSessions(nextSessions, nextHiddenProjectIds = []) {
+        getRemoteHiddenSessionIds: () => remoteHiddenSessionIds,
+        setRemoteAssistantSessions(nextSessions, nextHiddenProjectIds = [], nextHiddenSessionIds = []) {
           const sessionsList = Array.isArray(nextSessions) ? nextSessions : []
           const hiddenList = Array.isArray(nextHiddenProjectIds) ? nextHiddenProjectIds : []
+          const hiddenSessionsList = Array.isArray(nextHiddenSessionIds) ? nextHiddenSessionIds : []
           let sig = ''
           try {
             sig = JSON.stringify({
               s: sessionsList.map((x) => [x.sessionId, x.title, x.status, x.busy, x.blank, x.updatedAt, x.machineId]),
               h: hiddenList,
+              hs: hiddenSessionsList,
             })
           } catch (err) { void err }
           if (sig && sig === remoteSyncSig) return false
           remoteSyncSig = sig
           remoteAssistantSessions = sessionsList
           remoteHiddenProjectIds = hiddenList
+          remoteHiddenSessionIds = hiddenSessionsList
           emit('assistantSessions', mergeUnifiedAssistantSessions())
           emit('hiddenWorkspacePolicy', hiddenWorkspacePolicy)
           return true
@@ -1631,6 +1636,7 @@ window.__ModuleLoader__.load({
 
       const remoteSessions = []
       const remoteActiveTasks = []
+      const hiddenSessionIds = new Set()
       const seenSessionIds = new Set()
       const seenActiveTaskIds = new Set()
       for (const s of sessionList) {
@@ -1678,6 +1684,17 @@ window.__ModuleLoader__.load({
           || (unifyDefaults && wsKeyLower === '.assistant-workspace')
           || (cwd && isAssistantWorkspaceCwd(cwd)),
         )
+        // 任何归属于隐藏工作区（含 .assistant-workspace、.analysis-workspace、.routine-workspace、工单 worktree 与别名目录）
+        // 的本机或跨端会话 ID 一并纳入 hiddenSessionIds，避免工作区头隐藏后仍有单个未登记空白会话滞留在侧边栏。
+        if (
+          (pid && hiddenProjectIds.has(pid))
+          || (wid && hiddenProjectIds.has(wid))
+          || isAssistantMatch
+          || isExcludedAssistantSession
+          || (cwd && isPathHiddenByPolicy(cwd, policy))
+        ) {
+          hiddenSessionIds.add(sid)
+        }
         const machine = machineId ? machineById.get(machineId) : null
         const platformLabel = platformLabelFromMachine(machine, cwd)
         // 若 localMachineId 与 localSessionIds 均暂未就绪，按平台差异兜底判定跨端，避免全部被误判为本机
@@ -1762,6 +1779,7 @@ window.__ModuleLoader__.load({
         remoteSessions,
         remoteActiveTasks,
         hiddenProjectIds: [...hiddenProjectIds],
+        hiddenSessionIds: [...hiddenSessionIds],
       }
     }
 
@@ -2210,7 +2228,11 @@ window.__ModuleLoader__.load({
           }
           workbenchBridge.rememberRemoteTaskSessions(matched.remoteActiveTasks)
           const { fused } = syncFusedActiveTasksToPet({ force, source: catalog.source || 'mesh', ctx })
-          const changed = workbenchBridge.setRemoteAssistantSessions(matched.remoteSessions, matched.hiddenProjectIds)
+          const changed = workbenchBridge.setRemoteAssistantSessions(
+            matched.remoteSessions,
+            matched.hiddenProjectIds,
+            matched.hiddenSessionIds,
+          )
           if (changed || force) {
             const res = await fetch(`${WORKBENCH_API}/assistant-sessions/remote-sync`, {
               method: 'POST',
@@ -2218,6 +2240,7 @@ window.__ModuleLoader__.load({
               body: JSON.stringify({
                 sessions: matched.remoteSessions,
                 hiddenProjectIds: matched.hiddenProjectIds,
+                hiddenSessionIds: matched.hiddenSessionIds,
               }),
               cache: 'no-store',
             }).catch(() => null)
@@ -5289,27 +5312,34 @@ window.__ModuleLoader__.load({
       let lastCss = ''
       let scheduled = false
 
-      const scanRemoteDomHiddenRows = (policy, knownLocalWsIds) => {
+      const scanRemoteDomHiddenRows = (policy, knownHiddenWsIds) => {
         const keys = []
         const sids = []
         try {
-          const rows = document.querySelectorAll('[data-row-key^="workspace:"]')
+          const rows = document.querySelectorAll('[data-row-key]')
+          let inHiddenWorkspace = false
           for (const row of rows) {
             const rowKey = row.getAttribute('data-row-key') || ''
-            const wsKey = rowKey.slice('workspace:'.length)
-            if (!wsKey || knownLocalWsIds.has(wsKey)) continue
-            const labelText = String(row.querySelector?.('[class*="title"]')?.textContent ?? row.textContent ?? '').trim()
-            if (!isUnambiguousHiddenWorkspaceLabel(labelText, policy)) continue
-            keys.push(wsKey)
-            let sibling = row.nextElementSibling
-            while (sibling) {
-              const sk = sibling.getAttribute?.('data-row-key') || ''
-              if (sk.startsWith('workspace:')) break
-              if (sk.startsWith('session:')) {
-                const sid = sk.slice('session:'.length)
-                if (sid) sids.push(sid)
+            if (rowKey.startsWith('workspace:')) {
+              const wsKey = rowKey.slice('workspace:'.length)
+              const labelText = String(row.querySelector?.('[class*="title"]')?.textContent ?? row.textContent ?? '').trim()
+              const isHiddenWs = Boolean(
+                (wsKey && knownHiddenWsIds.has(wsKey))
+                || isUnambiguousHiddenWorkspaceLabel(labelText, policy),
+              )
+              inHiddenWorkspace = isHiddenWs
+              if (isHiddenWs && wsKey) keys.push(wsKey)
+              continue
+            }
+            if (rowKey.startsWith('session:')) {
+              const sid = rowKey.slice('session:'.length).trim()
+              if (!sid) continue
+              if (inHiddenWorkspace) {
+                sids.push(sid)
+              } else {
+                const rawTitle = String(row.querySelector?.('[class*="title"]')?.textContent ?? '').trim()
+                if (isInternalBackgroundSessionTitle(rawTitle)) sids.push(sid)
               }
-              sibling = sibling.nextElementSibling
             }
           }
         } catch (err) {
@@ -5326,19 +5356,19 @@ window.__ModuleLoader__.load({
         const workspaces = wsStore?.getSnapshot?.()?.items ?? []
         const sessionsById = readClientService(ctx, 'sessions')?.list?.getSnapshot?.()?.byId ?? null
         const policy = workbenchBridge.getHiddenWorkspacePolicy()
-        const knownLocalWsIds = new Set(
-          (Array.isArray(workspaces) ? workspaces : [])
-            .map((w) => String(w?.workspaceId ?? w?.id ?? ''))
-            .filter(Boolean),
-        )
-        const domHidden = scanRemoteDomHiddenRows(policy, knownLocalWsIds)
         const sciverseHiddenIds = workbenchBridge.getRemoteHiddenProjectIds()
+        const sciverseHiddenSessionIds = workbenchBridge.getRemoteHiddenSessionIds()
+        const knownHiddenWsIds = new Set([
+          ...(Array.isArray(policy?.hiddenProjectIds) ? policy.hiddenProjectIds : []),
+          ...sciverseHiddenIds,
+        ].map((x) => String(x || '').trim()).filter(Boolean))
+        const domHidden = scanRemoteDomHiddenRows(policy, knownHiddenWsIds)
         const rules = computeHiddenSidebarRules({
           workspaces,
           sessionsById,
           policy,
           domHiddenWorkspaceKeys: [...domHidden.keys, ...sciverseHiddenIds],
-          domHiddenSessionIds: domHidden.sids,
+          domHiddenSessionIds: [...domHidden.sids, ...sciverseHiddenSessionIds],
         })
         if (rules.css !== lastCss) {
           lastCss = rules.css
@@ -5354,18 +5384,39 @@ window.__ModuleLoader__.load({
       }
 
       const cleanups = []
-      const wsStore = workspaceListStore(readClientService(ctx, 'workspaces'))
-      if (typeof wsStore?.subscribe === 'function') {
+      const subscribedStores = new WeakSet()
+      const attachStoreSub = (storeObj) => {
+        if (!storeObj || typeof storeObj.subscribe !== 'function' || subscribedStores.has(storeObj)) return null
+        subscribedStores.add(storeObj)
         try {
-          const unsubWs = wsStore.subscribe(schedule)
-          if (typeof unsubWs === 'function') cleanups.push(unsubWs)
-        } catch (err) { void err }
+          const unsub = storeObj.subscribe(schedule)
+          return typeof unsub === 'function' ? unsub : null
+        } catch (err) {
+          void err
+          return null
+        }
       }
-      const sessList = readClientService(ctx, 'sessions')?.list
-      if (typeof sessList?.subscribe === 'function') {
+      const initialWsUnsub = attachStoreSub(workspaceListStore(readClientService(ctx, 'workspaces')))
+      if (initialWsUnsub) cleanups.push(initialWsUnsub)
+      const initialSessUnsub = attachStoreSub(readClientService(ctx, 'sessions')?.list)
+      if (initialSessUnsub) cleanups.push(initialSessUnsub)
+      // Cordis 4.2 下 workspaces / sessions 在 apply() 时可能尚未就绪，通过异步 inject 就绪后自动补挂订阅
+      if (typeof ctx.inject === 'function') {
         try {
-          const unsubSess = sessList.subscribe(schedule)
-          if (typeof unsubSess === 'function') cleanups.push(unsubSess)
+          ctx.inject(['workspaces'], (scope) => {
+            const svc = typeof scope.get === 'function' ? scope.get('workspaces') : scope.workspaces
+            const unsub = attachStoreSub(workspaceListStore(svc))
+            schedule()
+            if (unsub) scope.effect?.(() => unsub, 'dsh-assistant: hide workspaces sub')
+          })
+        } catch (err) { void err }
+        try {
+          ctx.inject(['sessions'], (scope) => {
+            const svc = typeof scope.get === 'function' ? scope.get('sessions') : scope.sessions
+            const unsub = attachStoreSub(svc?.list)
+            schedule()
+            if (unsub) scope.effect?.(() => unsub, 'dsh-assistant: hide sessions sub')
+          })
         } catch (err) { void err }
       }
       cleanups.push(workbenchBridge.subscribe('hiddenWorkspacePolicy', schedule))

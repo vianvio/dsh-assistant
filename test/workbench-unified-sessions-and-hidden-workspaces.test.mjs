@@ -1073,9 +1073,38 @@ test('自动总结/后台分析/每日代办/工单 worktree 严禁进入小助�
       sessions: round1.remoteSessions,
       hiddenProjectIds: round1.hiddenProjectIds,
     })
-    const round2Policy = syncedSnap.hiddenWorkspacePolicy
+  const round2Policy = syncedSnap.hiddenWorkspacePolicy
     assert.ok(round2Policy.hiddenProjectIds.includes('p-mac-ana'))
     assert.equal(round2Policy.assistantProjectIds.includes('p-mac-ana'), false)
+    assert.ok(round1.hiddenSessionIds.includes('s-mac-chat'), '隐藏项目下的小助理会话必须加入 hiddenSessionIds')
+    assert.ok(round1.hiddenSessionIds.includes('s-mac-ana-1'), '隐藏项目下的后台分析会话必须加入 hiddenSessionIds')
+    assert.ok(round1.hiddenSessionIds.includes('s-mac-rtn-1'), '隐藏项目下的每日代办会话必须加入 hiddenSessionIds')
+    assert.ok(round1.hiddenSessionIds.includes('s-mac-wt-1'), '隐藏项目下的工单 worktree 会话必须加入 hiddenSessionIds')
+
+    // 3b) 回归：未登记在 assistant_sessions 的 .agent/sessions 空白会话（如 session-786e31c2-...）也必须自动进入 hiddenSessionIds，
+    //     同时跨端 remote-sync 下发的 hiddenSessionIds 也并入策略，绝不单独漏出到工作区列表。
+    mkdirSync(join(winDefaultDir, '.agent', 'sessions', 'session-786e31c2-2a06-4bdb-b52a-0c56abf5fc2f'), { recursive: true })
+    mkdirSync(join(analysisDir, '.agent', 'sessions', 'session-ana-disk-9999'), { recursive: true })
+    const syncedWithHiddenSessions = core.syncRemoteAssistantSessions({
+      sessions: round1.remoteSessions,
+      hiddenProjectIds: round1.hiddenProjectIds,
+      hiddenSessionIds: [...round1.hiddenSessionIds, 'session-remote-blank-leak'],
+    })
+    const policyWithLocalScan = syncedWithHiddenSessions.hiddenWorkspacePolicy
+    assert.ok(
+      policyWithLocalScan.hiddenSessionIds.includes('session-786e31c2-2a06-4bdb-b52a-0c56abf5fc2f'),
+      '未登记在 SQLite 的 .assistant-workspace/.agent/sessions 空白会话必须被隐藏策略覆盖',
+    )
+    assert.ok(policyWithLocalScan.hiddenSessionIds.includes('session-ana-disk-9999'))
+    assert.ok(policyWithLocalScan.internalSessionIds.includes('session-ana-disk-9999'))
+    assert.ok(policyWithLocalScan.hiddenSessionIds.includes('session-remote-blank-leak'))
+    const hideRules = clientMod.__test.computeHiddenSidebarRules({
+      workspaces: [],
+      sessionsById: {},
+      policy: policyWithLocalScan,
+    })
+    assert.ok(hideRules.selectors.includes('[data-row-key="session:session-786e31c2-2a06-4bdb-b52a-0c56abf5fc2f"]'))
+    assert.ok(hideRules.selectors.includes('[data-row-key="session:session-remote-blank-leak"]'))
 
     const round2 = matchSciverseUnifiedCatalog({ ...meshInput, policy: round2Policy })
     assert.deepEqual(
@@ -1123,4 +1152,3 @@ test('自动总结/后台分析/每日代办/工单 worktree 严禁进入小助�
     rmSync(tmp, { recursive: true, force: true })
   }
 })
-
