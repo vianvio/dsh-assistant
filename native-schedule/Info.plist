@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key>
+	<string>io.github.dsh-assistant.schedule</string>
+	<key>CFBundleName</key>
+	<string>DSH Assistant Schedule</string>
+	<key>CFBundleDisplayName</key>
+	<string>DSH Assistant Schedule</string>
+	<key>CFBundleExecutable</key>
+	<string>dsh-assistant-schedule</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleVersion</key>
+	<string>0.0.0</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.0.0</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>13.0</string>
+	<!-- 纯后台辅助进程：不占 Dock、不进 App 切换器 -->
+	<key>LSUIElement</key>
+	<true/>
+	<key>NSCalendarsFullAccessUsageDescription</key>
+	<string>DSH 小助理只读同步本机日历日程，用于整理今日下一步建议与日程提醒</string>
+	<key>NSCalendarsUsageDescription</key>
+	<string>DSH 小助理只读同步本机日历日程，用于整理今日下一步建议与日程提醒</string>
+	<key>NSRemindersFullAccessUsageDescription</key>
+	<string>DSH 小助理只读同步本机提醒事项，用于将生活与待办提醒纳入今日下一步建议</string>
+	<key>NSRemindersUsageDescription</key>
+	<string>DSH 小助理只读同步本机提醒事项，用于将生活与待办提醒纳入今日下一步建议</string>
+</dict>
+</plist>

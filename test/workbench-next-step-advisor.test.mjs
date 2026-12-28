@@ -11,7 +11,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -27,7 +27,9 @@ import {
 import {
   buildSystemScheduleJxaScript,
   createSystemScheduleProvider,
+  defaultScheduleHelperAppPath,
   mapEventKitAuthCode,
+  probeScheduleHelper,
 } from '../src/workbench-system-schedule.js'
 import {
   createFeishuSourceProvider,
@@ -140,6 +142,121 @@ test('S1: workbench-system-schedule 无弹窗权限探测、授权同步、时�
   assert.equal(authed.events[0].timingState, 'starting_soon')
   assert.equal(authed.reminders.length, 1)
   assert.equal(authed.reminders[0].timingState, 'overdue')
+})
+
+test('S1b: 原生 Swift EventKit Helper（LaunchServices 独立 TCC 通道、被动直启探活、临时文件清理与错误透出）', async () => {
+  if (process.platform === 'darwin') {
+    const probe = await probeScheduleHelper(defaultScheduleHelperAppPath, { timeoutMs: 15_000 })
+    assert.equal(probe.ok, true, `macOS 原生日程 Helper 自检应通过: ${JSON.stringify(probe)}`)
+    assert.equal(probe.protocolVersion, 'schedule-v1')
+  }
+
+  let fakeNowMs = Date.parse('2026-12-28T11:30:00+08:00')
+  const seenCalls = []
+  let openAuthed = false
+  let directEvAuth = 2 // 模拟星河启智宿主自身无 Calendar Info.plist（denied）
+  let lastOutFile = ''
+
+  const fakeAppPath = '/tmp/fake-dsh-assistant-schedule.app'
+  const provider = createSystemScheduleProvider({
+    platform: 'darwin',
+    backend: 'native',
+    helperAppPath: fakeAppPath,
+    now: () => fakeNowMs,
+    cacheTtlMs: 300_000,
+    logger: silentLogger,
+    execFileImpl: async (file, args) => {
+      seenCalls.push({ file, args: [...args] })
+      if (file === '/usr/bin/open') {
+        const outIdx = args.indexOf('--out')
+        assert.ok(outIdx > 0, 'LaunchServices 通道必须通过 --out 传递临时输出文件')
+        lastOutFile = args[outIdx + 1]
+        const reqIdx = args.indexOf('--request-permission')
+        const reqPerm = reqIdx > 0 && args[reqIdx + 1] === '1'
+        if (reqPerm) {
+          assert.equal(args.includes('-g'), false, '用户显式授权时不得传 -g，避免系统权限框藏到宿主窗口后面')
+          openAuthed = true
+        } else {
+          assert.equal(args.includes('-g'), true, '后台被动刷新必须传 -g 静默不抢焦点')
+        }
+        const payload = openAuthed
+          ? {
+            ok: true,
+            evAuth: 3,
+            remAuth: 3,
+            calendarCount: 2,
+            reminderListCount: 1,
+            events: [
+              {
+                id: 'ev-native-1',
+                title: '下午产品评审',
+                calendarName: '工作',
+                startAt: new Date(fakeNowMs + 30 * 60_000).toISOString(),
+                endAt: new Date(fakeNowMs + 90 * 60_000).toISOString(),
+                isAllDay: false,
+              },
+            ],
+            reminders: [],
+            errors: [],
+          }
+          : { ok: true, evAuth: 0, remAuth: 0, calendarCount: 0, reminderListCount: 0, events: [], reminders: [], errors: [] }
+        writeFileSync(lastOutFile, JSON.stringify(payload), 'utf8')
+        return { stdout: '' }
+      }
+      // 直启二进制只读探活
+      return {
+        stdout: JSON.stringify({
+          ok: true,
+          evAuth: directEvAuth,
+          remAuth: directEvAuth,
+          calendarCount: directEvAuth === 3 ? 1 : 0,
+          reminderListCount: 0,
+          events: directEvAuth === 3
+            ? [{ id: 'ev-cli-1', title: '终端已有权限日程', calendarName: '个人', startAt: new Date(fakeNowMs + 20 * 60_000).toISOString(), endAt: new Date(fakeNowMs + 60 * 60_000).toISOString(), isAllDay: false }]
+            : [],
+          reminders: [],
+          errors: [],
+        }),
+      }
+    },
+  })
+
+  // 1) 宿主自身无权限（directEvAuth=2）且独立 .app 未授权（evAuth=0）：被动刷新应保留 permission_required，并清理临时文件
+  const p1 = await provider.refresh({ requestPermission: false, force: true })
+  assert.equal(p1.calendarStatus, 'permission_required')
+  assert.equal(p1.remindersStatus, 'permission_required')
+  assert.equal(p1.backend, 'native-app')
+  assert.equal(existsSync(lastOutFile), false, '读取完临时 JSON 后必须立即清理')
+
+  // 2) 若在终端环境且终端本身已有权限（directEvAuth=3）：被动刷新自动零弹窗合并直启结果
+  directEvAuth = 3
+  const p2 = await provider.refresh({ requestPermission: false, force: true })
+  assert.equal(p2.calendarStatus, 'authorized')
+  assert.equal(p2.backend, 'native-bin')
+  assert.deepEqual(p2.events.map((e) => e.id), ['ev-cli-1'])
+
+  // 3) 用户显式点击「授权并同步」：经 LaunchServices 前台拉起独立 .app 弹窗授权，成功后拿到真实日程
+  directEvAuth = 2
+  const p3 = await provider.refresh({ requestPermission: true, force: true })
+  assert.equal(p3.calendarStatus, 'authorized')
+  assert.equal(p3.remindersStatus, 'authorized')
+  assert.equal(p3.backend, 'native-app')
+  assert.equal(p3.calendarCount, 2)
+  assert.deepEqual(p3.events.map((e) => e.id), ['ev-native-1'])
+  assert.equal(existsSync(lastOutFile), false)
+
+  // 4) 失败态如实上报 error（绝不再伪装成待授权读取）
+  const errProvider = createSystemScheduleProvider({
+    platform: 'darwin',
+    backend: 'native',
+    helperAppPath: fakeAppPath,
+    logger: silentLogger,
+    execFileImpl: async () => { throw new Error('spawn failed') },
+  })
+  const errRes = await errProvider.refresh({ requestPermission: false, force: true })
+  assert.equal(errRes.calendarStatus, 'error')
+  assert.equal(errRes.remindersStatus, 'error')
+  assert.match(errRes.error || '', /spawn failed/u)
 })
 
 test('S2: 工作+生活分层输入（不被高频研发项目挤掉）+ 方案 A 后台折叠 + 高紧迫宠物轻提醒', async () => {

@@ -11,6 +11,7 @@ import { checkAssetPack } from './asset-contract.mjs'
 import { defaultAssetRoot, defaultHelperPath, helperAvailable, probeHelper, probeProtocol } from '../src/pet-process.js'
 import { a1HelperAvailable, defaultA1HelperPath, probeA1Helper } from '../src/workbench-audio-a1.js'
 import { defaultMacAudioHelperPath, macAudioHelperAvailable, probeMacAudioHelper } from '../src/workbench-audio-mac.js'
+import { defaultScheduleHelperAppPath, defaultScheduleHelperBinPath, probeScheduleHelper, scheduleHelperAvailable } from '../src/workbench-system-schedule.js'
 import { PetReducer } from '../src/pet-reducer.js'
 import { PetMessageKind, PetState } from '../src/protocol.js'
 import { SessionEventKind } from '../src/events.js'
@@ -58,6 +59,16 @@ if (process.platform === 'darwin') {
   } else {
     notes.push(`内置 Mac 音频采集器: ${(statSync(defaultMacAudioHelperPath).size / 1e6).toFixed(2)} MB`)
     problems.push(...staleHelperProblems('native-mac-audio/Sources', defaultMacAudioHelperPath, 'npm run build:mac-audio', '内置 Mac 音频采集器'))
+  }
+}
+
+/* ---- 2d. 内置 Mac 本机日历/提醒事项原生同步 Helper ---- */
+if (process.platform === 'darwin') {
+  if (!scheduleHelperAvailable(defaultScheduleHelperAppPath)) {
+    problems.push(`缺少内置 Mac 日程同步 Helper（${defaultScheduleHelperBinPath}）—— 运行 \`npm run build:schedule\``)
+  } else {
+    notes.push(`内置 Mac 日程 Helper: ${(statSync(defaultScheduleHelperBinPath).size / 1e6).toFixed(2)} MB`)
+    problems.push(...staleHelperProblems('native-schedule/Sources', defaultScheduleHelperBinPath, 'npm run build:schedule', '内置 Mac 日程 Helper'))
   }
 }
 
@@ -149,6 +160,16 @@ if (macAudioHelperAvailable(defaultMacAudioHelperPath) && process.platform === '
     notes.push(`内置 Mac 音频采集器协议: ${[...new Set(result.seen)].join(' → ')}`)
   } else {
     problems.push(`内置 Mac 音频采集器协议握手失败: ${result.reason ?? 'unknown'}（seen=${(result.seen ?? []).join(',')}）`)
+  }
+}
+
+/* ---- 4e. 内置 Mac 日程 Helper 自检（--probe，零 EventKit TCC 触发） ---- */
+if (scheduleHelperAvailable(defaultScheduleHelperAppPath) && process.platform === 'darwin') {
+  const result = await probeWarm(() => probeScheduleHelper(defaultScheduleHelperAppPath, { timeoutMs: 15000 }))
+  if (result.ok) {
+    notes.push(`内置 Mac 日程 Helper: ${result.helper} (${result.protocolVersion})`)
+  } else {
+    problems.push(`内置 Mac 日程 Helper 自检失败: ${result.reason ?? 'unknown'}`)
   }
 }
 

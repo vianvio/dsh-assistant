@@ -4548,10 +4548,25 @@ export function mountWorkbench(element, options = {}) {
         if (state.modal?.kind === 'settings') renderModal()
         const cal = res?.schedule?.calendarStatus
         const rem = res?.schedule?.remindersStatus
-        if (cal === 'authorized' || rem === 'authorized') {
-          toast('已同步本机日历与提醒事项')
+        const errMsg = res?.schedule?.error || ''
+        const helperLabel = res?.schedule?.helperAppName || 'DSH Assistant Schedule'
+        const calOk = cal === 'authorized' || cal === 'disabled'
+        const remOk = rem === 'authorized' || rem === 'disabled'
+        if (cal === 'error' || rem === 'error') {
+          toast(`本机日程同步失败：${errMsg || '请稍后重试'}`)
+        } else if (calOk && remOk && (cal === 'authorized' || rem === 'authorized')) {
+          const evCount = arr(res?.schedule?.events).length
+          const remCount = arr(res?.schedule?.reminders).length
+          toast(`已同步本机日程（日历 ${evCount} 条 · 提醒 ${remCount} 条）`)
         } else if (cal === 'denied' || rem === 'denied') {
-          toast('系统未授予日历/提醒权限，可在「系统设置 → 隐私与安全性」中开启')
+          const deniedPart = cal === 'denied' && rem === 'denied'
+            ? '日历与提醒事项'
+            : (cal === 'denied' ? '日历' : '提醒事项')
+          toast(`系统未授予${deniedPart}权限，请在「系统设置 → 隐私与安全性 → ${deniedPart}」中开启「${helperLabel}」`)
+        } else if (cal === 'authorized' || rem === 'authorized') {
+          toast(cal === 'authorized'
+            ? '已同步本机日历（提醒事项尚未授予权限）'
+            : '已同步提醒事项（本机日历尚未授予权限，请重试或在隐私设置开启）')
         } else {
           toast('已完成本机日程状态检查')
         }
@@ -5335,23 +5350,30 @@ export function mountWorkbench(element, options = {}) {
     const mergedEvents = arr(plan.mergedCalendarEvents ?? scheduleCtx.events)
     const timeCtx = plan.timeContext
 
+    const calEnabled = sched.includeAppleCalendar !== false
+    const remEnabled = sched.includeAppleReminders !== false
+    const calNeedsAuth = calEnabled && (scheduleCtx.calendarStatus === 'permission_required' || scheduleCtx.calendarStatus === 'error')
+    const remNeedsAuth = remEnabled && (scheduleCtx.remindersStatus === 'permission_required' || scheduleCtx.remindersStatus === 'error')
     const needsScheduleAuth = Boolean(
       scheduleCtx.supported
-      && (sched.includeAppleCalendar !== false || sched.includeAppleReminders !== false)
-      && scheduleCtx.calendarStatus !== 'authorized'
-      && scheduleCtx.remindersStatus !== 'authorized'
-      && (scheduleCtx.calendarStatus === 'permission_required' || scheduleCtx.remindersStatus === 'permission_required')
+      && (calNeedsAuth || remNeedsAuth)
       && !state.todoSchedulePromptDismissed,
     )
     if (needsScheduleAuth) {
+      const scheduleErrored = (calEnabled && scheduleCtx.calendarStatus === 'error') || (remEnabled && scheduleCtx.remindersStatus === 'error')
+      const scheduleBannerText = scheduleErrored
+        ? `本机 macOS 日历同步遇到异常${scheduleCtx.error ? `（${scheduleCtx.error}）` : ''}，请点击重试`
+        : (calNeedsAuth && !remNeedsAuth && scheduleCtx.remindersStatus === 'authorized')
+          ? '提醒事项已同步，本机 macOS 日历尚未授权，点击即可补充同步日历日程'
+          : '接入本机 macOS 日历与提醒事项，可把今天日程与生活提醒纳入下一步建议排序'
       blocks.push(el('div', { class: 'wb-banner is-info', dataset: { wbScheduleAuthBanner: 'true' } },
-        el('span', { text: '接入本机 macOS 日历与提醒事项，可把今天日程与生活提醒纳入下一步建议排序' }),
+        el('span', { text: scheduleBannerText }),
         el('div', { class: 'wb-action-row' },
           el('button', {
             class: 'wb-btn is-primary is-sm',
             type: 'button',
             disabled: Boolean(state.busy.authorizeSchedule),
-            text: state.busy.authorizeSchedule ? '授权同步中…' : '授权并同步',
+            text: state.busy.authorizeSchedule ? '授权同步中…' : (scheduleErrored ? '重试同步' : '授权并同步'),
             onClick: () => void authorizeAppleSchedule(),
           }),
           el('button', {
@@ -10852,14 +10874,30 @@ export function mountWorkbench(element, options = {}) {
       })),
     )
     const schedCtx = state.snapshot?.dailyTodo?.nextStepPlan?.scheduleContext ?? {}
-    const appleAuthorized = schedCtx.calendarStatus === 'authorized' || schedCtx.remindersStatus === 'authorized'
+    const calEnabledInCfg = d.dailyTodoAppleCalendar !== false
+    const remEnabledInCfg = d.dailyTodoAppleReminders !== false
+    const calAuthOk = !calEnabledInCfg || schedCtx.calendarStatus === 'authorized'
+    const remAuthOk = !remEnabledInCfg || schedCtx.remindersStatus === 'authorized'
+    const appleAnyAuthorized = (calEnabledInCfg && schedCtx.calendarStatus === 'authorized') || (remEnabledInCfg && schedCtx.remindersStatus === 'authorized')
+    const appleFullyAuthorized = appleAnyAuthorized && calAuthOk && remAuthOk
+    const appleHasError = (calEnabledInCfg && schedCtx.calendarStatus === 'error') || (remEnabledInCfg && schedCtx.remindersStatus === 'error')
+    const appleHasDenied = (calEnabledInCfg && schedCtx.calendarStatus === 'denied') || (remEnabledInCfg && schedCtx.remindersStatus === 'denied')
+    const helperAppLabel = schedCtx.helperAppName || 'DSH Assistant Schedule'
     const scheduleStatusText = !schedCtx.supported
       ? '仅 macOS 支持'
-      : appleAuthorized
+      : appleHasError
+        ? '同步异常（可点下方重试）'
+      : appleFullyAuthorized
         ? `已授权（日历 ${arr(schedCtx.events).length} · 提醒 ${arr(schedCtx.reminders).length}）`
-        : (schedCtx.calendarStatus === 'denied' || schedCtx.remindersStatus === 'denied')
-          ? '系统未授权（请在隐私设置开启）'
-          : '待授权读取'
+      : appleHasDenied
+        ? (appleAnyAuthorized
+          ? `${schedCtx.calendarStatus === 'denied' ? '日历未授权' : '提醒未授权'}（请在隐私设置开启）`
+          : '系统未授权（请在隐私设置开启）')
+      : appleAnyAuthorized
+        ? (schedCtx.calendarStatus === 'authorized'
+          ? `日历已授权（${arr(schedCtx.events).length}）· 提醒待授权`
+          : `日历待授权 · 提醒已授权（${arr(schedCtx.reminders).length}）`)
+        : '待授权读取'
     const feishuCtx = state.snapshot?.dailyTodo?.nextStepPlan?.feishuContext ?? {}
     const feishuPendingUrl = feishuCtx.pendingAuth?.verificationUrl || ''
     const feishuMissing = arr(feishuCtx.missingScopes)
@@ -10935,10 +10973,18 @@ export function mountWorkbench(element, options = {}) {
           class: 'wb-btn is-subtle is-sm',
           type: 'button',
           disabled: Boolean(state.busy.authorizeSchedule),
-          text: state.busy.authorizeSchedule ? '同步中…' : (appleAuthorized ? '立即同步本机日程' : '授权并同步本机日程'),
+          text: state.busy.authorizeSchedule ? '同步中…' : (appleFullyAuthorized ? '立即同步本机日程' : '授权并同步本机日程'),
           onClick: () => void authorizeAppleSchedule(),
         }),
       ) : null,
+      schedCtx.supported && appleHasDenied ? el('p', {
+        class: 'wb-hint',
+        text: `请在「系统设置 → 隐私与安全性 → 日历 / 提醒事项」中勾选允许「${helperAppLabel}」，再点击上方同步。`,
+      }) : null,
+      schedCtx.supported && schedCtx.error ? el('p', {
+        class: 'wb-hint',
+        text: `最近同步告警：${schedCtx.error}`,
+      }) : null,
       el('div', { class: 'wb-settings-divider' }),
       el('div', { class: 'wb-section-head' },
         el('span', { class: 'wb-field-label', text: '飞书日历与对话（只读 · 基于本机 lark-cli）' }),

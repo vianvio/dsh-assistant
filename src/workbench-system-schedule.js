@@ -2,7 +2,9 @@
  * workbench-system-schedule —— 本机 macOS 日历（Calendar）与提醒事项（Reminders）只读接入层。
  *
  * 设计约束：
- *  1. 走 macOS 原生 EventKit（通过 JXA ObjC 桥接），不启动 Calendar.app / Reminders.app，
+ *  1. 优先走内置原生 Swift EventKit Helper（`runtime/bin/darwin/dsh-assistant-schedule.app`），
+ *     经 LaunchServices（`/usr/bin/open -n -W -a`）以独立 Bundle ID 与 Info.plist 权限描述运行，
+ *     彻底避免宿主 App 缺少日历/提醒隐私描述键与 JXA/osascript 桥接崩溃问题；
  *     被动刷新时先查 authorizationStatusForEntityType，未授权绝不弹系统权限框干扰用户；
  *  2. 仅在用户显式点击「授权并同步」时触发系统 EventKit 授权弹窗；
  *  3. 5 分钟内存缓存 + 同步 peek()，绝不阻塞 snapshot() 渲染；非 macOS 或权限受限时平滑降级；
@@ -10,13 +12,79 @@
  */
 
 import { execFile as nodeExecFile } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import { existsSync } from 'node:fs'
+import { readFile, unlink } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 
 const execFileAsync = promisify(nodeExecFile)
+const here = dirname(fileURLToPath(import.meta.url))
+const packageRoot = resolve(here, '..')
+
+export const SCHEDULE_HELPER_APP_NAME = 'DSH Assistant Schedule'
+
+export const defaultScheduleHelperAppPath = resolve(
+  packageRoot,
+  'runtime',
+  'bin',
+  'darwin',
+  'dsh-assistant-schedule.app',
+)
+
+export const defaultScheduleHelperBinPath = resolve(
+  defaultScheduleHelperAppPath,
+  'Contents',
+  'MacOS',
+  'dsh-assistant-schedule',
+)
+
+export function resolveScheduleHelperAppPath(explicit) {
+  return explicit || process.env.DSH_ASSISTANT_SCHEDULE_HELPER_APP || defaultScheduleHelperAppPath
+}
+
+export function resolveScheduleHelperBinPath(explicitAppPath) {
+  const appPath = resolveScheduleHelperAppPath(explicitAppPath)
+  return appPath.endsWith('.app')
+    ? join(appPath, 'Contents', 'MacOS', 'dsh-assistant-schedule')
+    : appPath
+}
+
+export function scheduleHelperAvailable(appPath = resolveScheduleHelperAppPath()) {
+  const binPath = resolveScheduleHelperBinPath(appPath)
+  return Boolean(binPath) && existsSync(binPath)
+}
+
+export async function probeScheduleHelper(
+  appOrBinPath = resolveScheduleHelperAppPath(),
+  { timeoutMs = 15_000, execFileImpl = null } = {},
+) {
+  const binPath = resolveScheduleHelperBinPath(appOrBinPath)
+  if (!binPath || !existsSync(binPath)) {
+    return { ok: false, reason: 'helper-missing' }
+  }
+  const runExecFile = execFileImpl || ((file, args, opts) => execFileAsync(file, args, opts))
+  try {
+    const res = await runExecFile(binPath, ['--probe'], {
+      timeout: timeoutMs,
+      maxBuffer: 256 * 1024,
+    })
+    const stdout = String(res?.stdout ?? res ?? '').trim()
+    const parsed = stdout ? JSON.parse(stdout) : null
+    if (parsed?.ok === true && parsed?.protocolVersion === 'schedule-v1') {
+      return { ok: true, protocolVersion: parsed.protocolVersion, helper: parsed.helper || 'dsh-assistant-schedule' }
+    }
+    return { ok: false, reason: 'invalid-probe-payload', raw: stdout.slice(0, 120) }
+  } catch (err) {
+    return { ok: false, reason: err?.message ?? String(err) }
+  }
+}
 
 const DEFAULT_CACHE_TTL_MS = 5 * 60_000
-const PASSIVE_TIMEOUT_MS = 8_000
-const AUTHORIZE_TIMEOUT_MS = 25_000
+const PASSIVE_TIMEOUT_MS = 10_000
+const AUTHORIZE_TIMEOUT_MS = 50_000
 const MAX_EVENTS = 30
 const MAX_REMINDERS = 30
 
@@ -297,6 +365,8 @@ function normalizeReminders(rawReminders, nowMs) {
 export function createSystemScheduleProvider({
   platform = process.platform,
   execFileImpl = null,
+  helperAppPath = '',
+  backend = 'auto',
   cacheTtlMs = DEFAULT_CACHE_TTL_MS,
   logger = console,
   now = () => Date.now(),
@@ -306,6 +376,10 @@ export function createSystemScheduleProvider({
     supported,
     calendarStatus: supported ? 'idle' : 'unsupported',
     remindersStatus: supported ? 'idle' : 'unsupported',
+    calendarCount: 0,
+    reminderListCount: 0,
+    backend: supported ? 'idle' : 'unsupported',
+    helperAppName: SCHEDULE_HELPER_APP_NAME,
     events: [],
     reminders: [],
     lastSyncedAt: null,
@@ -316,6 +390,122 @@ export function createSystemScheduleProvider({
   let inFlight = null
 
   const runExecFile = execFileImpl || ((file, args, opts) => execFileAsync(file, args, opts))
+  const resolvedAppPath = resolveScheduleHelperAppPath(helperAppPath)
+  const resolvedBinPath = resolveScheduleHelperBinPath(resolvedAppPath)
+
+  function shouldUseNativeBackend() {
+    if (backend === 'jxa') return false
+    if (backend === 'native') return true
+    // 仅注入 execFileImpl 且未指定 native helper 时，保留既有 JXA 单测兼容路径
+    if (execFileImpl && !helperAppPath) return false
+    return scheduleHelperAvailable(resolvedAppPath)
+  }
+
+  function buildNativeArgs({ includeCalendar, includeReminders, requestPermission, startEpochSec, endEpochSec }) {
+    return [
+      '--include-calendar', includeCalendar ? '1' : '0',
+      '--include-reminders', includeReminders ? '1' : '0',
+      '--request-permission', requestPermission ? '1' : '0',
+      '--start-epoch', String(startEpochSec),
+      '--end-epoch', String(endEpochSec),
+      '--max-events', String(MAX_EVENTS),
+      '--max-reminders', String(MAX_REMINDERS),
+    ]
+  }
+
+  async function runNativeDirect(cliArgs, timeoutMs) {
+    const res = await runExecFile(resolvedBinPath, cliArgs, {
+      timeout: timeoutMs,
+      maxBuffer: 2 * 1024 * 1024,
+    })
+    const stdout = String(res?.stdout ?? res ?? '').trim()
+    return stdout ? JSON.parse(stdout) : {}
+  }
+
+  async function runNativeViaOpen(cliArgs, { requestPermission, timeoutMs }) {
+    const outPath = join(tmpdir(), `dsh-schedule-${process.pid}-${Date.now()}-${randomUUID().slice(0, 8)}.json`)
+    const openArgs = [
+      '-n',
+      '-W',
+      ...(requestPermission ? [] : ['-g']),
+      '-a',
+      resolvedAppPath,
+      '--args',
+      '--out',
+      outPath,
+      ...cliArgs,
+    ]
+    try {
+      await runExecFile('/usr/bin/open', openArgs, {
+        timeout: timeoutMs,
+        maxBuffer: 512 * 1024,
+      })
+      const text = await readFile(outPath, 'utf8')
+      return text.trim() ? JSON.parse(text) : null
+    } finally {
+      try {
+        await unlink(outPath)
+      } catch (cleanupErr) {
+        if (cleanupErr?.code !== 'ENOENT') {
+          logger?.debug?.(`dsh-assistant: 清理本机日程临时文件跳过: ${cleanupErr?.message ?? cleanupErr}`)
+        }
+      }
+    }
+  }
+
+  async function queryNativeSchedule({ includeCalendar, includeReminders, requestPermission, startEpochSec, endEpochSec }) {
+    const timeoutMs = requestPermission ? AUTHORIZE_TIMEOUT_MS : PASSIVE_TIMEOUT_MS
+    const cliArgs = buildNativeArgs({ includeCalendar, includeReminders, requestPermission, startEpochSec, endEpochSec })
+    const isAppBundle = resolvedAppPath.endsWith('.app')
+
+    let parsed = null
+    let backendUsed = 'native-app'
+    if (isAppBundle) {
+      try {
+        parsed = await runNativeViaOpen(cliArgs, { requestPermission, timeoutMs })
+      } catch (openErr) {
+        logger?.debug?.(`dsh-assistant: LaunchServices 启动日程 Helper 失败，降级直启原生二进制: ${openErr?.message ?? openErr}`)
+      }
+    }
+
+    if (!parsed || typeof parsed !== 'object') {
+      backendUsed = 'native-bin'
+      parsed = await runNativeDirect(cliArgs, timeoutMs)
+      return { parsed, backendUsed }
+    }
+
+    // 被动探测时：若独立 .app 尚未授予权限，但当前终端/宿主环境已拥有 EventKit 读取权限（如 DSH CLI 终端），
+    // 做一次零弹窗直启探活，仅在直启明确为 authorized(3) 时合并数据；若宿主本身未授权/被拒，仍保留独立 .app 的待授权态。
+    if (!requestPermission) {
+      const calNeedsFallback = includeCalendar && Number(parsed.evAuth) !== 3
+      const remNeedsFallback = includeReminders && Number(parsed.remAuth) !== 3
+      if (calNeedsFallback || remNeedsFallback) {
+        try {
+          const direct = await runNativeDirect(cliArgs, PASSIVE_TIMEOUT_MS)
+          if (direct && typeof direct === 'object') {
+            let mergedAny = false
+            if (calNeedsFallback && Number(direct.evAuth) === 3) {
+              parsed.evAuth = 3
+              parsed.events = direct.events ?? []
+              parsed.calendarCount = direct.calendarCount ?? parsed.calendarCount ?? 0
+              mergedAny = true
+            }
+            if (remNeedsFallback && Number(direct.remAuth) === 3) {
+              parsed.remAuth = 3
+              parsed.reminders = direct.reminders ?? []
+              parsed.reminderListCount = direct.reminderListCount ?? parsed.reminderListCount ?? 0
+              mergedAny = true
+            }
+            if (mergedAny) backendUsed = 'native-bin'
+          }
+        } catch (directErr) {
+          logger?.debug?.(`dsh-assistant: 日程原生二进制只读探活跳过: ${directErr?.message ?? directErr}`)
+        }
+      }
+    }
+
+    return { parsed, backendUsed }
+  }
 
   function peek() {
     const curMs = now()
@@ -377,24 +567,40 @@ export function createSystemScheduleProvider({
     if (inFlight && !requestPermission) return inFlight
 
     const work = (async () => {
-      // 查询区间：前 2 小时（覆盖进行中事件）至未来 42 小时（覆盖今日全天 + 明日早间）
-      const startEpochSec = Math.floor((curMs - 2 * 3_600_000) / 1000)
-      const endEpochSec = Math.floor((curMs + 42 * 3_600_000) / 1000)
-      const script = buildSystemScheduleJxaScript({
-        includeCalendar,
-        includeReminders,
-        requestPermission,
-        startEpochSec,
-        endEpochSec,
-      })
-
       try {
-        const res = await runExecFile('/usr/bin/osascript', ['-l', 'JavaScript', '-e', script], {
-          timeout: requestPermission ? AUTHORIZE_TIMEOUT_MS : PASSIVE_TIMEOUT_MS,
-          maxBuffer: 2 * 1024 * 1024,
-        })
-        const stdout = String(res?.stdout ?? res ?? '').trim()
-        const parsed = stdout ? JSON.parse(stdout) : {}
+        // 查询区间：当日零点（或前 2 小时较早者，确保覆盖今日全天与跨时段进行中日程）至未来 48 小时（覆盖今明两天）
+        const dayStart = new Date(curMs)
+        dayStart.setHours(0, 0, 0, 0)
+        const startEpochSec = Math.floor(Math.min(dayStart.getTime(), curMs - 2 * 3_600_000) / 1000)
+        const endEpochSec = Math.floor((curMs + 48 * 3_600_000) / 1000)
+
+        let parsed = {}
+        let backendUsed = 'jxa'
+        if (shouldUseNativeBackend()) {
+          const nativeRes = await queryNativeSchedule({
+            includeCalendar,
+            includeReminders,
+            requestPermission,
+            startEpochSec,
+            endEpochSec,
+          })
+          parsed = nativeRes.parsed ?? {}
+          backendUsed = nativeRes.backendUsed
+        } else {
+          const script = buildSystemScheduleJxaScript({
+            includeCalendar,
+            includeReminders,
+            requestPermission,
+            startEpochSec,
+            endEpochSec,
+          })
+          const res = await runExecFile('/usr/bin/osascript', ['-l', 'JavaScript', '-e', script], {
+            timeout: requestPermission ? AUTHORIZE_TIMEOUT_MS : PASSIVE_TIMEOUT_MS,
+            maxBuffer: 2 * 1024 * 1024,
+          })
+          const stdout = String(res?.stdout ?? res ?? '').trim()
+          parsed = stdout ? JSON.parse(stdout) : {}
+        }
         const calendarStatus = includeCalendar ? mapEventKitAuthCode(parsed.evAuth) : 'disabled'
         const remindersStatus = includeReminders ? mapEventKitAuthCode(parsed.remAuth) : 'disabled'
         const events = includeCalendar ? normalizeEvents(parsed.events, curMs) : []
@@ -407,6 +613,10 @@ export function createSystemScheduleProvider({
           supported: true,
           calendarStatus,
           remindersStatus,
+          calendarCount: Number.isFinite(Number(parsed.calendarCount)) ? Number(parsed.calendarCount) : 0,
+          reminderListCount: Number.isFinite(Number(parsed.reminderListCount)) ? Number(parsed.reminderListCount) : 0,
+          backend: backendUsed,
+          helperAppName: SCHEDULE_HELPER_APP_NAME,
           events,
           reminders,
           lastSyncedAt: new Date(now()).toISOString(),
@@ -421,8 +631,8 @@ export function createSystemScheduleProvider({
         cached = {
           ...cached,
           supported: true,
-          calendarStatus: includeCalendar ? (cached.calendarStatus === 'idle' ? 'error' : cached.calendarStatus) : 'disabled',
-          remindersStatus: includeReminders ? (cached.remindersStatus === 'idle' ? 'error' : cached.remindersStatus) : 'disabled',
+          calendarStatus: includeCalendar ? 'error' : 'disabled',
+          remindersStatus: includeReminders ? 'error' : 'disabled',
           lastSyncedAt: new Date(now()).toISOString(),
           error: clip(msg, 200),
         }
