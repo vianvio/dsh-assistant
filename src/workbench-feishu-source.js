@@ -14,7 +14,7 @@
 import { execFile as nodeExecFile } from 'node:child_process'
 import { existsSync, readdirSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { delimiter, dirname, join } from 'node:path'
+import { delimiter, dirname, posix, win32 } from 'node:path'
 import { promisify } from 'node:util'
 import { classifyCalendarEventTiming } from './workbench-system-schedule.js'
 
@@ -70,6 +70,7 @@ export function resolveLarkCliPath({
   explicitPath = '',
   env = process.env,
   homeDir = homedir(),
+  platform = process.platform,
   existsImpl = existsSync,
   readdirImpl = readdirSync,
 } = {}) {
@@ -81,31 +82,32 @@ export function resolveLarkCliPath({
 
   push(explicitPath)
   push(env.LARK_CLI_PATH)
-  const isWin = process.platform === 'win32'
+  const isWin = platform === 'win32'
+  const pathJoin = isWin ? win32.join : posix.join
   const binNames = isWin ? ['lark-cli.cmd', 'lark-cli.exe', 'lark-cli'] : ['lark-cli']
   const pathEnv = String(env.PATH ?? '')
   for (const seg of pathEnv.split(isWin ? ';' : ':')) {
     if (!seg) continue
-    for (const name of binNames) push(join(seg, name))
+    for (const name of binNames) push(pathJoin(seg, name))
   }
   if (isWin) {
     const appData = String(env.APPDATA ?? '').trim()
     if (appData) {
-      for (const name of binNames) push(join(appData, 'npm', name))
+      for (const name of binNames) push(pathJoin(appData, 'npm', name))
     }
   } else {
     push('/opt/homebrew/bin/lark-cli')
     push('/usr/local/bin/lark-cli')
-    push(join(homeDir, '.local', 'bin', 'lark-cli'))
+    push(pathJoin(homeDir, '.local', 'bin', 'lark-cli'))
   }
 
   // 扫描 nvm 目录，优先取最新版本的 lark-cli
-  const nvmVersionsDir = join(homeDir, '.nvm', 'versions', 'node')
+  const nvmVersionsDir = pathJoin(homeDir, '.nvm', 'versions', 'node')
   if (existsImpl(nvmVersionsDir)) {
     try {
       const dirs = readdirImpl(nvmVersionsDir).sort(compareVersionDesc)
       for (const ver of dirs) {
-        push(join(nvmVersionsDir, ver, 'bin', 'lark-cli'))
+        push(pathJoin(nvmVersionsDir, ver, 'bin', 'lark-cli'))
       }
     } catch {
       // 忽略无法扫描的 nvm 子目录，继续检查其他候选路径

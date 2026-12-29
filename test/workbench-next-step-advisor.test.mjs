@@ -583,10 +583,20 @@ test('S5: workbench-feishu-source 自动发现 lark-cli、日历/对话归一化
   const foundNvm = resolveLarkCliPath({
     env: { PATH: '/usr/bin' },
     homeDir: '/Users/tester',
+    platform: 'darwin',
     existsImpl: (p) => p === '/Users/tester/.nvm/versions/node' || p === '/Users/tester/.nvm/versions/node/v26.13.1/bin/lark-cli',
     readdirImpl: () => ['v20.11.0', 'v26.13.1', 'v22.9.0'],
   })
   assert.equal(foundNvm, '/Users/tester/.nvm/versions/node/v26.13.1/bin/lark-cli')
+
+  const foundWin = resolveLarkCliPath({
+    env: { PATH: 'C:\\Windows\\System32', APPDATA: 'C:\\Users\\tester\\AppData\\Roaming' },
+    homeDir: 'C:\\Users\\tester',
+    platform: 'win32',
+    existsImpl: (p) => p === 'C:\\Users\\tester\\AppData\\Roaming\\npm\\lark-cli.cmd',
+    readdirImpl: () => [],
+  })
+  assert.equal(foundWin, 'C:\\Users\\tester\\AppData\\Roaming\\npm\\lark-cli.cmd')
 
   // 2) 飞书日程归一化：过滤已取消/已拒绝/已结束，保留进行中与即将开始
   const nowMs = Date.parse('2026-12-25T15:40:00+08:00')
