@@ -793,6 +793,90 @@ test('S5: workbench-feishu-source 自动发现 lark-cli、日历/对话归一化
   const callsAfterSync = calls
   await provider.refresh()
   assert.equal(calls, callsAfterSync, 'TTL 内刷新应直接命中缓存')
+
+  // 5) 回归：兼容 lark-cli calendar +agenda 返回 start_time.datetime/end_time.datetime，并在 im +chat-messages-list
+  //    非零退出报 missing_scope（含 contact:user.base:readonly）时正确提取 missingScopes 与 imStatus='scope_required'
+  const dtEvents = normalizeFeishuCalendarEvents(
+    {
+      ok: true,
+      data: [
+        {
+          event_id: 'evt_ended_dt',
+          summary: '已结束早会',
+          start_time: { datetime: new Date(nowMs - 180 * 60_000).toISOString(), timezone: 'Asia/Shanghai' },
+          end_time: { datetime: new Date(nowMs - 60 * 60_000).toISOString(), timezone: 'Asia/Shanghai' },
+        },
+        {
+          event_id: 'evt_soon_dt',
+          summary: '下午评审会',
+          start_time: { datetime: new Date(nowMs + 20 * 60_000).toISOString(), timezone: 'Asia/Shanghai' },
+          end_time: { datetime: new Date(nowMs + 80 * 60_000).toISOString(), timezone: 'Asia/Shanghai' },
+        },
+      ],
+    },
+    nowMs,
+  )
+  assert.equal(dtEvents.length, 1, '已结束的 datetime 格式日程必须被过滤')
+  assert.equal(dtEvents[0].id, 'feishu:evt_soon_dt')
+  assert.equal(dtEvents[0].timingState, 'starting_soon')
+  assert.ok(dtEvents[0].startAt && dtEvents[0].endAt)
+
+  let msgCalls = 0
+  const scopeProvider = createFeishuSourceProvider({
+    binPath: '/fake/lark-cli',
+    now: () => nowMs,
+    logger: silentLogger,
+    execFileImpl: async (_bin, args) => {
+      if (args[0] === 'auth' && args[1] === 'status') {
+        return { stdout: JSON.stringify({ brand: 'feishu', identities: { user: { status: 'ready', available: true, userName: 'Vian', openId: 'ou_me' } } }) }
+      }
+      if (args[0] === 'calendar' && args[1] === '+agenda') {
+        return { stdout: JSON.stringify({ ok: true, data: [] }) }
+      }
+      if (args[0] === 'im' && args[1] === '+chat-list') {
+        return {
+          stdout: JSON.stringify({
+            ok: true,
+            data: {
+              chats: [
+                { chat_id: 'oc_1', name: 'A', chat_mode: 'p2p', chat_status: 'normal' },
+                { chat_id: 'oc_2', name: 'B', chat_mode: 'group', chat_status: 'normal' },
+              ],
+            },
+          }),
+        }
+      }
+      if (args[0] === 'im' && args[1] === '+chat-messages-list') {
+        msgCalls += 1
+        const err = new Error('missing scope')
+        err.stdout = JSON.stringify({
+          ok: false,
+          error: {
+            type: 'authorization',
+            subtype: 'missing_scope',
+            missing_scopes: ['im:message.group_msg:get_as_user', 'im:message.p2p_msg:get_as_user', 'im:message.reactions:read', 'contact:user.base:readonly'],
+          },
+        })
+        throw err
+      }
+      if (args[0] === 'auth' && args[1] === 'login') {
+        const scopeIdx = args.indexOf('--scope')
+        const requested = String(args[scopeIdx + 1] || '')
+        assert.match(requested, /im:message\.p2p_msg:get_as_user/u)
+        assert.match(requested, /im:message\.group_msg:get_as_user/u)
+        assert.match(requested, /contact:user\.base:readonly/u)
+        return { stdout: JSON.stringify({ verification_uri_complete: 'https://open.feishu.cn/device?code=XYZ', device_code: 'dc_2', expires_in: 300 }) }
+      }
+      throw new Error(`unexpected: ${args.join(' ')}`)
+    },
+  })
+  const scopedRes = await scopeProvider.refresh({ includeCalendar: true, includeIm: true, force: true })
+  assert.equal(scopedRes.imStatus, 'scope_required')
+  assert.ok(scopedRes.missingScopes.includes('im:message.p2p_msg:get_as_user'))
+  assert.ok(scopedRes.missingScopes.includes('contact:user.base:readonly'))
+  assert.ok(msgCalls >= 1)
+  const relogin = await scopeProvider.startLogin({ includeCalendar: true, includeIm: true })
+  assert.equal(relogin.ok, true)
 })
 
 test('S6: 飞书日历去重、待回复飞书对话融入下一步建议、宠物临近提醒、HTTP 路由与小助理工具闭环', async () => {

@@ -2119,7 +2119,29 @@ export function createDailyTodoEngine({
       '',
       '## 6. 日历日程与提醒事项（本机 macOS + 飞书日历）',
       ...(input.scheduleEvents.length
-        ? input.scheduleEvents.map((e) => `- [${e.source === 'feishu' ? '飞书日历' : '本机日历'}/${e.timingState}] ${e.startAt || ''} ${e.title}${e.calendarName ? `（${e.calendarName}）` : ''}${e.location ? ` @${e.location}` : ''}${e.minutesUntil != null ? `（距开始 ${e.minutesUntil} 分钟）` : ''}`)
+        ? input.scheduleEvents.map((e) => {
+          const fmtLocal = (isoStr) => {
+            if (!isoStr) return ''
+            const ms = Date.parse(isoStr)
+            if (!Number.isFinite(ms)) return String(isoStr)
+            try {
+              return new Intl.DateTimeFormat('zh-CN', {
+                timeZone: input.timeCtx.timeZone || 'Asia/Shanghai',
+                month: '2-digit',
+                day: '2-digit',
+                hour: '2-digit',
+                minute: '2-digit',
+                hour12: false,
+              }).format(new Date(ms))
+            } catch {
+              return String(isoStr)
+            }
+          }
+          const timeSpan = e.startAt
+            ? (e.endAt ? `${fmtLocal(e.startAt)}–${fmtLocal(e.endAt)}` : fmtLocal(e.startAt))
+            : ''
+          return `- [${e.source === 'feishu' ? '飞书日历' : '本机日历'}/${e.timingState}]${timeSpan ? ` ${timeSpan}` : ''} ${e.title}${e.calendarName ? `（${e.calendarName}）` : ''}${e.location ? ` @${e.location}` : ''}${e.minutesUntil != null ? `（距开始 ${e.minutesUntil} 分钟）` : ''}`
+        })
         : ['（无今日/明日日历日程或未授权）']),
       ...(input.scheduleReminders.length
         ? input.scheduleReminders.map((r) => `- [提醒/${r.timingState}] ${r.title}${r.listName ? `（${r.listName}）` : ''}${r.dueAt ? ` 截止:${r.dueAt}` : ''}${r.highPriority ? ' [高优]' : ''}`)

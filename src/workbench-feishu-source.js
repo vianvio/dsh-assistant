@@ -36,6 +36,10 @@ export const FEISHU_CALENDAR_SCOPES = Object.freeze([
 export const FEISHU_IM_SCOPES = Object.freeze([
   'im:chat:read',
   'im:message:readonly',
+  'im:message.p2p_msg:get_as_user',
+  'im:message.group_msg:get_as_user',
+  'im:message.reactions:read',
+  'contact:user.base:readonly',
 ])
 
 function clip(value, maxLen) {
@@ -143,6 +147,8 @@ function parseCliJson(rawStdout) {
 function parseFeishuTimestamp(raw) {
   if (raw === null || raw === undefined || raw === '') return null
   if (typeof raw === 'object') {
+    if (raw.datetime !== undefined) return parseFeishuTimestamp(raw.datetime)
+    if (raw.dateTime !== undefined) return parseFeishuTimestamp(raw.dateTime)
     if (raw.timestamp !== undefined) return parseFeishuTimestamp(raw.timestamp)
     if (raw.date) return parseFeishuTimestamp(`${raw.date}T00:00:00`)
     if (raw.time) return parseFeishuTimestamp(raw.time)
@@ -165,7 +171,7 @@ function parseFeishuTimestamp(raw) {
 
 function isFeishuAllDay(rawStart) {
   if (!rawStart) return false
-  if (typeof rawStart === 'object' && rawStart.date && !rawStart.timestamp) return true
+  if (typeof rawStart === 'object' && rawStart.date && !rawStart.timestamp && !rawStart.datetime && !rawStart.dateTime) return true
   if (typeof rawStart === 'string' && /^\d{4}-\d{2}-\d{2}$/u.test(rawStart.trim())) return true
   return false
 }
@@ -323,7 +329,7 @@ function extractMissingScopes(parsedErr, stderrText = '') {
     else if (typeof v?.scope === 'string' && v.scope.trim()) out.add(v.scope.trim())
   }
   const combined = `${JSON.stringify(parsedErr ?? '')} ${stderrText}`
-  for (const m of combined.matchAll(/\b(?:calendar|im):[a-z0-9._:]+\b/giu)) {
+  for (const m of combined.matchAll(/\b(?:calendar|im|contact):[a-z0-9._:]+\b/giu)) {
     out.add(m[0])
   }
   return [...out]
@@ -427,7 +433,10 @@ export function createFeishuSourceProvider({
       ...(includeIm ? FEISHU_IM_SCOPES : []),
     ])
     for (const s of cached.missingScopes ?? []) {
-      if ((includeCalendar && s.startsWith('calendar:')) || (includeIm && s.startsWith('im:'))) {
+      if (
+        (includeCalendar && s.startsWith('calendar:'))
+        || (includeIm && (s.startsWith('im:') || s.startsWith('contact:')))
+      ) {
         scopeSet.add(s)
       }
     }
@@ -668,7 +677,9 @@ export function createFeishuSourceProvider({
 
             // 有界并发（<=3）拉取近 24h 活跃对话最近消息
             const results = []
+            let imMissingScopeHit = false
             for (let i = 0; i < targetChats.length; i += IM_FETCH_CONCURRENCY) {
+              if (imMissingScopeHit) break
               const batch = targetChats.slice(i, i + IM_FETCH_CONCURRENCY)
               const settled = await Promise.all(batch.map(async (chat) => {
                 const chatId = String(chat.chat_id ?? chat.chatId)
@@ -689,11 +700,24 @@ export function createFeishuSourceProvider({
                   )
                   const parsedMsgs = parseCliJson(msgRes.stdout)
                   if (parsedMsgs?.ok === false || parsedMsgs?.error) {
-                    extractMissingScopes(parsedMsgs, msgRes.stderr).forEach((s) => missingScopes.add(s))
+                    const scopes = extractMissingScopes(parsedMsgs, msgRes.stderr)
+                    if (scopes.length) {
+                      scopes.forEach((s) => missingScopes.add(s))
+                      imMissingScopeHit = true
+                      imStatus = 'scope_required'
+                    }
                     return null
                   }
                   return normalizeFeishuChatMessages(chat, parsedMsgs, { selfOpenId: openId, nowMs: now() })
                 } catch (err) {
+                  const parsedErr = parseCliJson(err?.stdout || err?.stderr)
+                  const scopes = extractMissingScopes(parsedErr, `${err?.stdout ?? ''} ${err?.stderr ?? ''} ${err?.message ?? ''}`)
+                  if (scopes.length) {
+                    scopes.forEach((s) => missingScopes.add(s))
+                    imMissingScopeHit = true
+                    imStatus = 'scope_required'
+                    return null
+                  }
                   logger?.debug?.(`dsh-assistant: 拉取飞书对话(${chatId})消息跳过: ${clip(err?.message ?? err, 140)}`)
                   return null
                 }
@@ -701,6 +725,9 @@ export function createFeishuSourceProvider({
               for (const item of settled) {
                 if (item) results.push(item)
               }
+            }
+            if (imMissingScopeHit) {
+              logger?.info?.(`dsh-assistant: 飞书对话读取缺少只读权限，待用户补充授权: ${[...missingScopes].join(', ')}`)
             }
             results.sort((a, b) => (
               Number(b.awaitingMyReply) - Number(a.awaitingMyReply)
