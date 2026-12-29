@@ -342,7 +342,7 @@ test('Schema v11 -> v12 无损迁移、infra-topology.json 自动无损导入、
     rawDb.close()
 
     // 2. 以 v12 打开并验证无损迁移
-    assert.equal(WORKBENCH_SCHEMA_VERSION, 13)
+    assert.equal(WORKBENCH_SCHEMA_VERSION, 14)
     const store = createMemoryStore({ filePath: dbPath, logger: silentLogger })
     try {
       assert.ok(store.getSource('session:keep-me'), '迁移不得丢失已有 L1/业务数据')

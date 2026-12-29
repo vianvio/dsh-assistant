@@ -1907,11 +1907,11 @@ test('Schema v12 -> v13 无损迁移：平滑补齐 llm_usage_ledger.outcome 列
     raw.close()
 
     // 2) 以 v13 打开并验证无损备份、加列与兼容查询
-    assert.equal(WORKBENCH_SCHEMA_VERSION, 13)
+    assert.equal(WORKBENCH_SCHEMA_VERSION, 14)
     const store = createMemoryStore({ filePath: dbPath, logger: silentLogger })
     try {
       assert.equal(existsSync(`${dbPath}.v12.bak`), true, '升级前应自动备份 v12 数据库')
-      assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 13)
+      assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 14)
       const cols = new Set(store.db.prepare('PRAGMA table_info(llm_usage_ledger)').all().map((c) => c.name))
       assert.equal(cols.has('outcome'), true)
       assert.ok(store.getSource('session:v12-keep'), '历史业务数据不得丢失')

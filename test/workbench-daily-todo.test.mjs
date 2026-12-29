@@ -171,7 +171,7 @@ test('T1: Schema v8/v9 -> v10 无损原地迁移保留历史数据，平滑升�
 
     const store = createMemoryStore({ filePath: dbPath, logger: silentLogger })
     try {
-      assert.equal(WORKBENCH_SCHEMA_VERSION, 13)
+      assert.equal(WORKBENCH_SCHEMA_VERSION, 14)
       assert.equal(existsSync(`${dbPath}.v9.bak`), true, '升级前应自动备份 .v9.bak')
       assert.equal(store.getEvent('ev:v8:1')?.content, 'v8 历史数据必须完整保留。')
       assert.equal(store.getOrchMandate(mnd.mandateId)?.origin, 'explicit')
@@ -197,6 +197,7 @@ test('T1: Schema v8/v9 -> v10 无损原地迁移保留历史数据，平滑升�
       assert.deepEqual(tables, [
         'daily_routine_runs',
         'daily_todo_callbacks',
+        'daily_todo_drilldown_cache',
         'daily_todo_runs',
         'daily_todo_templates',
         'daily_todos',

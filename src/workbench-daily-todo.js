@@ -71,6 +71,10 @@ const MAX_FAILURE_BACKOFF_MIN = 60
 const MAX_TITLE_LEN = 120
 const MAX_SUMMARY_LEN = 320
 const URGENT_ALERT_COOLDOWN_MS = 4 * 3_600_000
+const DRILLDOWN_MAX_REQUESTS = 3
+const DRILLDOWN_CACHE_TTL_MS = 24 * 3_600_000
+const DRILLDOWN_ALLOWED_KINDS = new Set(['feishu_chat', 'session', 'ticket', 'matter', 'episode'])
+const DRILLDOWN_DISMISS_FEEDBACK = new Set(['not_urgent', 'skip', 'defer_evening'])
 
 export const NEXT_STEP_PLAN_META_KEY = 'daily_todo_next_step_plan_v1'
 export const NEXT_STEP_FEEDBACK_META_KEY = 'daily_todo_feedback_v1'
@@ -221,6 +225,10 @@ const DAILY_TODO_SYSTEM_PROMPT = `你是个人助理工作台的「今日下一�
    - 尊重主人的近期反馈（标过「不急/跳过/暂缓」的不要再强推回 \`now\`）；
    - 若已有未锁定的 \`origin=auto_hourly\` 旧待办已过时、重复或只是照搬项目名，可将 \`todoId\` 放入 \`dropTodoIds\`。
 6. **只引用真实白名单 ID**：\`todoId\`、\`sessionId\`、\`ticketId\`、\`matterId\`、\`evidenceIds\` 必须来自本次输入材料中真实出现的 ID，严禁编造。
+7. **按需有界下钻（绝不盲目全量下钻）**：
+   - **默认 1 轮直接出结果**：如果现有摘要（以及「已缓存的深度明细」）已经足以判断紧迫度并给出清晰下一步，**直接输出完整 \`recommendations\`，不要填 \`drilldownRequests\`**；
+   - **仅在存在关键信息盲区时申请下钻**：只有当输入末尾「可按需下钻清单」中有 1–3 个对象仅凭一句话摘要无法判断紧迫度、是否已被他人处理或具体下一步动作时，才在 \`drilldownRequests\` 中点名申请（**最多 3 项**），此时可省略 \`recommendations\`，等待系统补齐细节后进入第 2 轮定稿；
+   - 严禁申请未在「可按需下钻清单」中的对象，也严禁对已缓存/未变化的对象重复申请下钻。
 
 # 输出严格 JSON（不写前言）
 \`\`\`json
@@ -247,10 +255,22 @@ const DAILY_TODO_SYSTEM_PROMPT = `你是个人助理工作台的「今日下一�
       "evidenceIds": ["可选：真实 ev:... ID"]
     }
   ],
-  "dropTodoIds": ["可选：不再需要的未锁定 auto_hourly todoId"]
+  "dropTodoIds": ["可选：不再需要的未锁定 auto_hourly todoId"],
+  "drilldownRequests": [
+    {
+      "targetKind": "feishu_chat | session | ticket | matter | episode",
+      "targetId": "仅限输入末尾可按需下钻清单中的真实 ID",
+      "reason": "为什么要补查该对象（≤50字）"
+    }
+  ]
 }
 \`\`\`
 priority 取值：3=紧急/立刻处理，2=重要重点，1=常规，0=低优。`
+
+const DAILY_TODO_FINALIZE_SYSTEM_PROMPT = DAILY_TODO_SYSTEM_PROMPT.replace(
+  /7\. \*\*按需有界下钻[\s\S]*?(?=\n# 输出严格 JSON)/u,
+  '7. **本轮为下钻补查后的最终定稿轮**：输入已附带全部补齐的深度明细。**必须直接输出完整最终的 `recommendations`，严禁再输出 `drilldownRequests`**（即使某些对象仍无更多细节，也要基于现有信息给出最合理的排序与下一步动作）。\n',
+)
 
 const DAILY_PLAN_SYSTEM_PROMPT = `你是工作台主人的私人长期计划执行教练与每日任务拆解器。你的读者就是主人本人。
 请根据主人的长期计划目标、周期与排期规则、当前计划天数、以及最近 7 天该计划的打卡完成记录，为主人动态生成「今天具体要亲自去做的 1~N 条可执行项目」。你只输出一次严格 JSON，不调用工具。
@@ -1869,6 +1889,11 @@ export function createDailyTodoEngine({
     const cfg = settingsNow()
     const tz = cfg.timezone || systemTimeZone()
     const timeCtx = describeTimeContext(nowMs, tz)
+    try {
+      store.pruneExpiredDrilldownCache?.({ nowMs })
+    } catch (err) {
+      logger?.debug?.(`dsh-assistant: 清理过期下钻缓存跳过: ${err?.message ?? err}`)
+    }
     const workCutoffIso = new Date(nowMs - 48 * 3_600_000).toISOString()
     const lifeCutoffIso = new Date(nowMs - 72 * 3_600_000).toISOString()
     const freshAudioCutoffIso = new Date(nowMs - 12 * 3_600_000).toISOString()
@@ -2042,6 +2067,176 @@ export function createDailyTodoEngine({
       if (snip.eventId) knownEventIds.add(snip.eventId)
     }
 
+    // 6) 构建「可按需下钻目标表」与版本水印，并预检 SQLite 持久化下钻缓存（同版本直接复用，防重复触发）
+    const dismissedTodoIds = new Set(
+      recentFeedback
+        .filter((f) => DRILLDOWN_DISMISS_FEEDBACK.has(String(f.action ?? '')))
+        .map((f) => String(f.todoId ?? ''))
+        .filter(Boolean),
+    )
+    const dismissedTitleKeys = new Set(
+      recentFeedback
+        .filter((f) => DRILLDOWN_DISMISS_FEEDBACK.has(String(f.action ?? '')))
+        .map((f) => normalizeTitleKey(f.title))
+        .filter(Boolean),
+    )
+    const dismissedMatterIds = new Set(
+      currentTodos
+        .filter((t) => t.matterId && (
+          t.userLocked
+          || t.status === 'snoozed'
+          || t.status === 'done'
+          || dismissedTodoIds.has(t.todoId)
+          || dismissedTitleKeys.has(normalizeTitleKey(t.title))
+        ))
+        .map((t) => t.matterId),
+    )
+
+    const drilldownTargets = new Map()
+    const cachedDrilldowns = []
+    const registerDrilldownTarget = (entry) => {
+      const key = `${entry.targetKind}:${entry.targetId}`
+      if (!entry.targetId || drilldownTargets.has(key)) return
+      let cachedEntry = null
+      try {
+        cachedEntry = store.getDrilldownCache?.(entry.targetKind, entry.targetId, {
+          watermark: entry.watermark,
+          nowMs,
+          touchHit: false,
+        }) ?? null
+      } catch (err) {
+        logger?.debug?.(`dsh-assistant: 读取下钻缓存跳过(${key}): ${err?.message ?? err}`)
+      }
+      const record = { ...entry, key, cachedEntry }
+      drilldownTargets.set(key, record)
+      if (cachedEntry) {
+        cachedDrilldowns.push({ ...record, cachedEntry })
+        if (Array.isArray(cachedEntry.detail?.evidenceIds)) {
+          for (const eid of cachedEntry.detail.evidenceIds) {
+            if (eid) knownEventIds.add(String(eid))
+          }
+        }
+      }
+    }
+
+    // 6a) 飞书活跃对话（仅在飞书对话未处于缺权限态时开放下钻）
+    for (const c of feishuConversations) {
+      if (!c?.chatId) continue
+      const watermark = c.lastMessageId
+        ? `id:${c.lastMessageId}`
+        : `ts:${c.lastMessageAt || ''}:${sha256Hex(c.lastMessageText || '').slice(0, 10)}`
+      registerDrilldownTarget({
+        targetKind: 'feishu_chat',
+        targetId: c.chatId,
+        label: `${c.chatMode === 'p2p' ? '飞书单聊' : '飞书群聊'} · ${c.name}`,
+        watermark,
+        conversation: c,
+      })
+    }
+
+    // 6b) 项目会话与受管工单：仅对「需介入（卡住/等待/失败）」或「今日刚完成」开放；平稳后台推进与已屏蔽项不下钻
+    for (const t of activeSessionsAndTickets) {
+      const isSmoothRunning = t.bucket === 'in_progress'
+        && !t.needsAttention
+        && !['waiting', 'blocked', 'failed'].includes(t.status)
+      if (isSmoothRunning) continue
+      if (t.userLocked || t.status === 'snoozed' || dismissedTodoIds.has(t.todoId) || dismissedTitleKeys.has(normalizeTitleKey(t.title))) {
+        continue
+      }
+      if (t.ticketId) {
+        let ticketUpdatedAt = ''
+        let latestEvtKey = ''
+        try {
+          const tk = store.getOrchTicket?.(t.ticketId)
+          ticketUpdatedAt = tk?.updatedAt ?? ''
+          const latestEvts = store.listOrchTicketEvents?.(t.ticketId, 1) ?? []
+          latestEvtKey = latestEvts[0]?.eventId ?? latestEvts[0]?.eventKey ?? ''
+        } catch (err) {
+          logger?.debug?.(`dsh-assistant: 计算工单下钻水印跳过(${t.ticketId}): ${err?.message ?? err}`)
+        }
+        const watermark = sha256Hex(
+          'ticket',
+          t.ticketId,
+          ticketUpdatedAt,
+          latestEvtKey,
+          t.status || '',
+          t.phaseText || '',
+          t.lastCallbackAt || '',
+        ).slice(0, 20)
+        registerDrilldownTarget({
+          targetKind: 'ticket',
+          targetId: t.ticketId,
+          label: `工单 · ${t.title}`,
+          watermark,
+          todo: t,
+        })
+      }
+      if (t.sessionId) {
+        let lastEvKey = ''
+        try {
+          const evs = store.listSourceEvents?.(`session:${t.sessionId}`) ?? []
+          if (evs.length) {
+            const tail = evs[evs.length - 1]
+            lastEvKey = `${evs.length}:${tail.sourceSeq ?? tail.eventId ?? ''}`
+          }
+        } catch (err) {
+          logger?.debug?.(`dsh-assistant: 计算会话下钻水印跳过(${t.sessionId}): ${err?.message ?? err}`)
+        }
+        const watermark = sha256Hex(
+          'session',
+          t.sessionId,
+          lastEvKey,
+          t.status || '',
+          t.phaseText || '',
+          t.lastCallbackAt || '',
+          t.lastSnippet || '',
+        ).slice(0, 20)
+        registerDrilldownTarget({
+          targetKind: 'session',
+          targetId: t.sessionId,
+          label: `会话 · ${t.title}`,
+          watermark,
+          todo: t,
+        })
+      }
+    }
+
+    // 6c) 事项档案（跳过已被用户锁定/推迟/忽略的事项）
+    for (const m of activeMatters) {
+      if (!m?.matterId) continue
+      if (dismissedMatterIds.has(m.matterId) || dismissedTitleKeys.has(normalizeTitleKey(m.title))) continue
+      const watermark = `v${m.version}:c${m.claims.length}:${sha256Hex(
+        m.updatedAt || '',
+        m.claims.map((c) => `${c.claimId}:${c.status}`).join(','),
+      ).slice(0, 12)}`
+      registerDrilldownTarget({
+        targetKind: 'matter',
+        targetId: m.matterId,
+        label: `事项 · ${m.title}`,
+        watermark,
+        matter: m,
+      })
+    }
+
+    // 6d) 近期录音/会话纪要
+    for (const ep of recentEpisodes) {
+      if (!ep?.episodeId) continue
+      let evCount = 0
+      try {
+        evCount = (store.getEpisodeEvents?.(ep.episodeId) ?? []).length
+      } catch (err) {
+        logger?.debug?.(`dsh-assistant: 计算纪要下钻水印跳过(${ep.episodeId}): ${err?.message ?? err}`)
+      }
+      const watermark = `ep:${ep.endedAt || ''}:n${evCount}:${sha256Hex(ep.summary || '').slice(0, 10)}`
+      registerDrilldownTarget({
+        targetKind: 'episode',
+        targetId: ep.episodeId,
+        label: `纪要(${ep.kind}) · ${ep.title}`,
+        watermark,
+        episode: ep,
+      })
+    }
+
     const externalTodosForFp = currentTodos
       .filter((t) => !(t.origin === 'auto_hourly' && !t.userLocked && t.bucket === 'daily' && t.status === 'open'))
       .map((t) => [t.todoId, t.bucket, t.origin, t.status, t.title, t.userLocked, t.pinned, t.needsAttention, t.phaseText])
@@ -2056,12 +2251,13 @@ export function createDailyTodoEngine({
       todos: externalTodosForFp,
       scheduleEvents: scheduleEvents.map((e) => [e.id, e.source || 'apple', e.startAt, e.timingState]),
       scheduleReminders: scheduleReminders.map((r) => [r.id, r.dueAt, r.timingState]),
-      feishuConversations: feishuConversations.map((c) => [c.chatId, c.lastMessageAt, c.awaitingMyReply]),
+      feishuConversations: feishuConversations.map((c) => [c.chatId, c.lastMessageId || '', c.lastMessageAt, c.awaitingMyReply]),
       feedback: recentFeedback.map((f) => [f.todoId || f.title, f.action]),
     })).slice(0, 24)
 
     return {
       day,
+      nowMs,
       timeCtx,
       lifeContext,
       workMatters,
@@ -2082,21 +2278,51 @@ export function createDailyTodoEngine({
       knownTicketIds,
       knownMatterIds,
       knownEventIds,
+      drilldownTargets,
+      cachedDrilldowns,
       fingerprint,
     }
   }
 
-  function renderSynthesisPrompt(input) {
+  function formatLocalClock(isoStr, timeZone) {
+    if (!isoStr) return ''
+    const ms = Date.parse(isoStr)
+    if (!Number.isFinite(ms)) return String(isoStr)
+    try {
+      return new Intl.DateTimeFormat('zh-CN', {
+        timeZone: timeZone || 'Asia/Shanghai',
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false,
+      }).format(new Date(ms))
+    } catch {
+      return String(isoStr)
+    }
+  }
+
+  function renderSynthesisPrompt(input, { allowDrilldown = true, extraDrilldowns = [] } = {}) {
+    const cacheTagFor = (kind, id) => {
+      const rec = input.drilldownTargets?.get?.(`${kind}:${id}`)
+      if (!rec?.cachedEntry) return ''
+      if (rec.cachedEntry.status === 'ok') return ' [已下钻·同版本已缓存]'
+      if (rec.cachedEntry.status === 'exhausted') return ' [已查无更多细节]'
+      return ' [暂不可下钻]'
+    }
     const formatMatter = (m) => {
       const tag = m.needsDecision ? '[需拍板/分歧]' : (m.hasActiveWork ? '[已有在途推进]' : `[${m.status}]`)
       const claimText = m.claims.slice(0, 4).map((c) => `${c.kind}/${c.status}:${c.attr}=${c.val}${c.evidenceIds.length ? `(${c.evidenceIds.join(',')})` : ''}`).join('；')
-      return `- [${m.matterId}] ${tag} ${m.title}${m.domain ? `（${m.domain}）` : ''}：${m.decisionPrompt || m.summary || '无摘要'}${claimText ? ` | 关键断言：${claimText}` : ''}`
+      return `- [${m.matterId}] ${tag} ${m.title}${m.domain ? `（${m.domain}）` : ''}：${m.decisionPrompt || m.summary || '无摘要'}${claimText ? ` | 关键断言：${claimText}` : ''}${cacheTagFor('matter', m.matterId)}`
     }
 
     const triageWork = input.activeSessionsAndTickets.filter((t) => t.bucket === 'in_progress' && (t.needsAttention || ['waiting', 'blocked', 'failed'].includes(t.status)))
     const smoothWork = input.activeSessionsAndTickets.filter((t) => t.bucket === 'in_progress' && !t.needsAttention && !['waiting', 'blocked', 'failed'].includes(t.status))
     const recentFinishedSessions = input.activeSessionsAndTickets.filter((t) => t.bucket === 'done').slice(0, 6)
-    const formatSess = (t) => `- [${t.todoId}]${t.sessionId ? ` (session:${t.sessionId})` : ''}${t.ticketId ? ` (ticket:${t.ticketId})` : ''} [${t.workspaceName || '通用'}] ${t.title} | 状态:${t.status}/${t.phaseText || '-'} ${t.lastSnippet ? `| 最新上下文:${t.lastSnippet}` : ''}`
+    const formatSess = (t) => {
+      const tag = (t.ticketId ? cacheTagFor('ticket', t.ticketId) : '') || (t.sessionId ? cacheTagFor('session', t.sessionId) : '')
+      return `- [${t.todoId}]${t.sessionId ? ` (session:${t.sessionId})` : ''}${t.ticketId ? ` (ticket:${t.ticketId})` : ''} [${t.workspaceName || '通用'}] ${t.title} | 状态:${t.status}/${t.phaseText || '-'} ${t.lastSnippet ? `| 最新上下文:${t.lastSnippet}` : ''}${tag}`
+    }
 
     const lines = [
       `# 当前时间：${input.timeCtx.day} ${input.timeCtx.weekdayLabel} ${input.timeCtx.clock}（${input.timeCtx.dayPartLabel}${input.timeCtx.isWeekend ? ' · 周末' : ' · 工作日'}，时区 ${input.timeCtx.timeZone}）`,
@@ -2120,23 +2346,7 @@ export function createDailyTodoEngine({
       '## 6. 日历日程与提醒事项（本机 macOS + 飞书日历）',
       ...(input.scheduleEvents.length
         ? input.scheduleEvents.map((e) => {
-          const fmtLocal = (isoStr) => {
-            if (!isoStr) return ''
-            const ms = Date.parse(isoStr)
-            if (!Number.isFinite(ms)) return String(isoStr)
-            try {
-              return new Intl.DateTimeFormat('zh-CN', {
-                timeZone: input.timeCtx.timeZone || 'Asia/Shanghai',
-                month: '2-digit',
-                day: '2-digit',
-                hour: '2-digit',
-                minute: '2-digit',
-                hour12: false,
-              }).format(new Date(ms))
-            } catch {
-              return String(isoStr)
-            }
-          }
+          const fmtLocal = (isoStr) => formatLocalClock(isoStr, input.timeCtx.timeZone)
           const timeSpan = e.startAt
             ? (e.endAt ? `${fmtLocal(e.startAt)}–${fmtLocal(e.endAt)}` : fmtLocal(e.startAt))
             : ''
@@ -2156,13 +2366,13 @@ export function createDailyTodoEngine({
             c.mentionedMe ? '@你' : '',
           ].filter(Boolean).join('/')
           const latest = `${c.lastSenderName || '对方'}：${c.lastMessageText || ''}`
-          return `- [${tags}] ${c.name}（${c.lastMessageAt || ''}）| 最新消息：${latest}`
+          return `- [${tags}] (chatId:${c.chatId}) ${c.name}（${c.lastMessageAt || ''}）| 最新消息：${latest}${cacheTagFor('feishu_chat', c.chatId)}`
         })
         : ['（暂无近期活跃飞书对话或尚未授权飞书个人身份）']),
       '',
       '## 7. 近期会议与生活录音纪要（近 72h）及最新口头片段',
       ...(input.recordingEpisodes.length
-        ? input.recordingEpisodes.map((ep) => `- (${ep.kind}) ${ep.title}：${ep.summary}`)
+        ? input.recordingEpisodes.map((ep) => `- [${ep.episodeId}] (${ep.kind}) ${ep.title}：${ep.summary}${cacheTagFor('episode', ep.episodeId)}`)
         : ['（暂无近期录音纪要）']),
       ...(input.freshAudioSnippets.length
         ? input.freshAudioSnippets.map((s) => `- [最新原声 ${s.eventId}] ${s.sourceTitle}${s.speaker ? `(${s.speaker})` : ''}：${s.text}`)
@@ -2170,7 +2380,7 @@ export function createDailyTodoEngine({
       '',
       '## 8. 近期项目会话纪要（近 48h）',
       ...(input.workEpisodes.length
-        ? input.workEpisodes.map((ep) => `- (work_session) ${ep.title}：${ep.summary}`)
+        ? input.workEpisodes.map((ep) => `- [${ep.episodeId}] (work_session) ${ep.title}：${ep.summary}${cacheTagFor('episode', ep.episodeId)}`)
         : ['（暂无近期会话纪要）']),
       '',
       '## 9. 今日已有清单（手动/例行/计划/助理代办/已完成；引用已有 todoId 排序与补充下一步指引，勿重复新建）',
@@ -2182,7 +2392,236 @@ export function createDailyTodoEngine({
           ...input.recentFeedback.map((f) => `- [${f.action}] ${f.title || f.todoId}${f.note ? `（${f.note}）` : ''}`)]
         : []),
     ]
+
+    // 11) 复用已缓存的同版本深度明细（0 额外拉取，防止模型重复请求）
+    const reusableDetails = (input.cachedDrilldowns ?? []).filter((d) => d.cachedEntry?.status === 'ok' && d.cachedEntry.summaryText)
+    if (reusableDetails.length) {
+      lines.push('', '## 11. 已缓存的深度明细（同版本已就绪，直接依据分析，严禁再次申请下钻）')
+      for (const item of reusableDetails.slice(0, 8)) {
+        lines.push(`### [${item.targetKind}:${item.targetId}] ${item.label}`)
+        lines.push(item.cachedEntry.summaryText)
+      }
+    }
+
+    // 12) 本轮下钻新补齐的明细（仅第 2 轮出现）或可按需下钻白名单（仅第 1 轮出现）
+    if (extraDrilldowns.length) {
+      lines.push('', '## 12. 本次按需下钻补齐的新增明细（请综合以下细节直接输出最终 JSON，本轮禁止再发起下钻）')
+      for (const item of extraDrilldowns) {
+        const statusHint = item.status === 'ok' ? '' : ` [${item.status === 'exhausted' ? '无更多细节' : '暂不可用'}]`
+        lines.push(`### [${item.targetKind}:${item.targetId}] ${item.label}${statusHint}`)
+        lines.push(item.summaryText || '（无更多细节）')
+      }
+    } else if (allowDrilldown && input.drilldownTargets?.size) {
+      const uncachedCandidates = [...input.drilldownTargets.values()].filter((t) => !t.cachedEntry)
+      if (uncachedCandidates.length) {
+        lines.push('', `## 12. 可按需下钻清单（仅在摘要不足以判断紧迫度或下一步时才申请，单次最多 ${DRILLDOWN_MAX_REQUESTS} 项；已足够判断则直接输出最终建议）`)
+        for (const cand of uncachedCandidates.slice(0, 24)) {
+          lines.push(`- ${cand.targetKind}:${cand.targetId} | ${cand.label}`)
+        }
+      }
+    }
+
     return lines.join('\n')
+  }
+
+  /**
+   * 受控只读下钻执行器：按白名单类型读取精细上下文，并写入 SQLite 版本水印缓存。
+   */
+  async function executeDrilldownTarget(candidate, { slice, cfg, nowMs = now() } = {}) {
+    const { targetKind, targetId, watermark, label } = candidate
+    const tz = slice?.timeCtx?.timeZone || cfg?.timezone || systemTimeZone()
+    let status = 'exhausted'
+    let summaryText = ''
+    let detail = {}
+    const discoveredEventIds = []
+
+    try {
+      if (targetKind === 'feishu_chat') {
+        let res = null
+        if (typeof feishuSource?.fetchChatHistory === 'function') {
+          res = await feishuSource.fetchChatHistory(targetId, {
+            limit: 20,
+            lookbackHours: 72,
+            binPath: cfg?.dailyTodo?.feishuCliPath || '',
+          })
+        } else if (Array.isArray(candidate.conversation?.recentMessages) && candidate.conversation.recentMessages.length > 1) {
+          res = { ok: true, status: 'ok', messages: candidate.conversation.recentMessages }
+        } else {
+          res = { ok: true, status: 'exhausted', messages: candidate.conversation?.recentMessages ?? [] }
+        }
+        if (!res?.ok) {
+          status = 'unavailable'
+          summaryText = res?.reason === 'scope_required'
+            ? '飞书对话缺少读消息只读权限，暂无法拉取历史上下文。'
+            : '飞书对话历史拉取暂不可用，请依据摘要判断。'
+          detail = { reason: res?.reason || 'unavailable' }
+        } else if (!Array.isArray(res.messages) || res.messages.length <= 1) {
+          status = 'exhausted'
+          summaryText = '该飞书对话近 72h 仅此 1 条消息，无更多历史上下文。'
+          detail = { messageCount: res.messages?.length ?? 0 }
+        } else {
+          const lines = res.messages.slice(-16).map((m) => {
+            const clock = formatLocalClock(m.createTime, tz)
+            const who = m.isSelf ? '我' : (m.senderName || '对方')
+            const mention = m.mentionedMe ? '[@我]' : ''
+            return `- [${clock}] ${who}${mention}：${clip(m.text, 140)}`
+          })
+          status = 'ok'
+          summaryText = clip(lines.join('\n'), 1800)
+          detail = {
+            messageCount: res.messages.length,
+            awaitingMyReply: Boolean(res.awaitingMyReply),
+            mentionedMe: Boolean(res.mentionedMe),
+          }
+        }
+      } else if (targetKind === 'session') {
+        const evs = (store.listSourceEvents?.(`session:${targetId}`) ?? [])
+          .filter((e) => clip(e?.content ?? '', 6).length > 0)
+        const callbacks = candidate.todo?.todoId
+          ? (store.listDailyTodoCallbacks?.(candidate.todo.todoId, 6) ?? [])
+          : []
+        const recentTurns = evs.slice(-10)
+        if (recentTurns.length <= 1 && callbacks.length === 0) {
+          status = 'exhausted'
+          summaryText = '该会话本地仅记录到当前末尾片段，无更多历史轮次可下钻。'
+          detail = { turnCount: recentTurns.length }
+        } else {
+          const lines = []
+          for (const ev of recentTurns) {
+            if (ev.eventId) discoveredEventIds.push(ev.eventId)
+            const role = ev.role === 'user' ? '主人' : (ev.role === 'assistant' ? '助手' : (ev.role || '事件'))
+            const clock = formatLocalClock(ev.occurredAt || ev.recordedAt, tz)
+            lines.push(`- [${clock}] ${role}${ev.eventId ? ` (${ev.eventId})` : ''}：${clip(ev.content, 170)}`)
+          }
+          if (callbacks.length) {
+            lines.push('近期状态回调：')
+            for (const cb of callbacks.slice(-4)) {
+              lines.push(`- [${formatLocalClock(cb.createdAt, tz)}] ${cb.status}${cb.phaseText ? ` / ${clip(cb.phaseText, 80)}` : ''}${cb.summary ? `：${clip(cb.summary, 120)}` : ''}`)
+            }
+          }
+          status = 'ok'
+          summaryText = clip(lines.join('\n'), 1800)
+          detail = { turnCount: recentTurns.length, callbackCount: callbacks.length, evidenceIds: discoveredEventIds }
+        }
+      } else if (targetKind === 'ticket') {
+        const ticket = store.getOrchTicket?.(targetId) ?? null
+        const events = store.listOrchTicketEvents?.(targetId, 10) ?? []
+        const linkedEvs = ticket?.sessionId
+          ? (store.listSourceEvents?.(`session:${ticket.sessionId}`) ?? []).slice(-4)
+          : []
+        if (!ticket && events.length === 0) {
+          status = 'exhausted'
+          summaryText = '该工单暂无额外事件流或会话明细。'
+        } else {
+          const lines = []
+          if (ticket) {
+            lines.push(`工单状态：${ticket.status}${ticket.summary ? ` | 摘要：${clip(ticket.summary, 180)}` : ''}${ticket.errorMessage ? ` | 错误：${clip(ticket.errorMessage, 160)}` : ''}`)
+          }
+          for (const ev of events.slice(-8)) {
+            const msg = clip(ev.message || ev.summary || (typeof ev.payload === 'string' ? ev.payload : JSON.stringify(ev.payload ?? '')), 150)
+            lines.push(`- [${formatLocalClock(ev.createdAt, tz)}] ${ev.eventType || ev.kind || 'event'}：${msg}`)
+          }
+          for (const sev of linkedEvs) {
+            if (sev.eventId) discoveredEventIds.push(sev.eventId)
+            lines.push(`- [关联会话 ${sev.role || ''}] ${clip(sev.content, 140)}`)
+          }
+          status = lines.length ? 'ok' : 'exhausted'
+          summaryText = lines.length ? clip(lines.join('\n'), 1800) : '该工单暂无额外事件流或会话明细。'
+          detail = { eventCount: events.length, evidenceIds: discoveredEventIds }
+        }
+      } else if (targetKind === 'matter') {
+        const dossier = store.getMatterDossier?.(targetId, { nowMs }) ?? null
+        const claims = (dossier?.claims ?? []).filter((c) => !isExcluded(c.status))
+        const relations = dossier?.relations ?? []
+        const evEvents = dossier?.evidenceEvents ?? []
+        const hasExtra = claims.length > 4 || relations.length > 0 || evEvents.length > 0
+        if (!dossier || !hasExtra) {
+          status = 'exhausted'
+          summaryText = '该事项除摘要与前 4 条断言外，暂无更多分歧、关系或原文证据。'
+        } else {
+          const lines = []
+          if (dossier.matter?.summary) {
+            lines.push(`事项完整摘要：${clip(dossier.matter.summary, 240)}`)
+          }
+          if (claims.length) {
+            lines.push('全部关键断言：')
+            for (const c of claims.slice(0, 10)) {
+              const evIds = (c.evidence ?? []).map((e) => e.eventId).filter(Boolean)
+              evIds.forEach((id) => discoveredEventIds.push(id))
+              const val = typeof c.value === 'string' ? c.value : JSON.stringify(c.value)
+              lines.push(`- [${c.claimKind}/${c.status}] ${c.attribute}=${clip(val, 140)}${evIds.length ? ` (${evIds.slice(0, 3).join(',')})` : ''}`)
+            }
+          }
+          if (relations.length) {
+            lines.push(`关联关系：${relations.slice(0, 6).map((r) => `${r.from?.label || r.fromId} --${r.relationKind}--> ${r.to?.label || r.toId}`).join('；')}`)
+          }
+          if (evEvents.length) {
+            lines.push('关键原始证据：')
+            for (const ev of evEvents.slice(-6)) {
+              if (ev.eventId) discoveredEventIds.push(ev.eventId)
+              lines.push(`- [${ev.eventId}] (${formatLocalClock(ev.occurredAt || ev.recordedAt, tz)}) ${clip(ev.content, 160)}`)
+            }
+          }
+          status = 'ok'
+          summaryText = clip(lines.join('\n'), 1900)
+          detail = { claimCount: claims.length, relationCount: relations.length, evidenceIds: [...new Set(discoveredEventIds)] }
+        }
+      } else if (targetKind === 'episode') {
+        const ep = store.getEpisode?.(targetId) ?? null
+        const events = (store.getEpisodeEvents?.(targetId) ?? []).filter((e) => clip(e?.content ?? '', 6).length > 0)
+        if (!events.length) {
+          status = 'exhausted'
+          summaryText = '该纪要暂无可读取的逐字原始转写片段。'
+        } else {
+          const chosen = events.length <= 12
+            ? events
+            : [...events.slice(0, 4), ...events.slice(-8)]
+          const lines = []
+          if (ep?.summary) lines.push(`纪要摘要：${clip(ep.summary, 220)}`)
+          for (const ev of chosen) {
+            if (ev.eventId) discoveredEventIds.push(ev.eventId)
+            const speaker = ev.speaker || ev.role || ''
+            lines.push(`- [${ev.eventId || formatLocalClock(ev.occurredAt, tz)}]${speaker ? ` ${speaker}：` : ' '}${clip(ev.content, 150)}`)
+          }
+          status = 'ok'
+          summaryText = clip(lines.join('\n'), 1900)
+          detail = { eventCount: events.length, evidenceIds: [...new Set(discoveredEventIds)] }
+        }
+      }
+    } catch (err) {
+      status = 'unavailable'
+      summaryText = `下钻读取失败（已安全跳过）：${clip(err?.message ?? err, 120)}`
+      logger?.debug?.(`dsh-assistant: 执行按需下钻(${targetKind}:${targetId})失败: ${err?.message ?? err}`)
+    }
+
+    const uniqueEvIds = [...new Set(discoveredEventIds)]
+    for (const eid of uniqueEvIds) slice?.knownEventIds?.add?.(eid)
+    if (uniqueEvIds.length) detail = { ...detail, evidenceIds: uniqueEvIds }
+
+    try {
+      store.upsertDrilldownCache?.({
+        targetKind,
+        targetId,
+        sourceWatermark: watermark,
+        status,
+        summaryText,
+        detail,
+        ttlMs: DRILLDOWN_CACHE_TTL_MS,
+        nowMs,
+      })
+    } catch (err) {
+      logger?.debug?.(`dsh-assistant: 写入下钻缓存跳过(${targetKind}:${targetId}): ${err?.message ?? err}`)
+    }
+
+    return {
+      targetKind,
+      targetId,
+      label,
+      watermark,
+      status,
+      summaryText,
+      detail,
+    }
   }
 
   async function runHourlySynthesis({
@@ -2285,18 +2724,138 @@ export function createDailyTodoEngine({
       }
 
       try {
-        const call = await telemetry.callRole({
+        // 统计本轮前已命中缓存并注入首轮的深度明细
+        const preInjectedCached = (slice.cachedDrilldowns ?? []).filter((d) => d.cachedEntry?.status === 'ok' && d.cachedEntry.summaryText)
+        for (const item of preInjectedCached) {
+          try {
+            store.getDrilldownCache?.(item.targetKind, item.targetId, {
+              watermark: item.watermark,
+              nowMs: slice.nowMs,
+              touchHit: true,
+            })
+          } catch (err) {
+            logger?.debug?.(`dsh-assistant: 更新下钻缓存命中计数跳过(${item.key}): ${err?.message ?? err}`)
+          }
+        }
+
+        const pass1Call = await telemetry.callRole({
           role: 'daily_todo_plan',
           pool,
           triggerKind: triggerKind === 'manual' ? 'user_demand' : (triggerKind === 'startup_catchup' ? 'startup_catchup' : 'hourly_todo'),
           matterIds: [...slice.knownMatterIds].slice(0, 20),
           system: DAILY_TODO_SYSTEM_PROMPT,
-          prompt: renderSynthesisPrompt(slice),
+          prompt: renderSynthesisPrompt(slice, { allowDrilldown: true }),
           settings: cfg,
           signal,
         })
 
-        const parsed = parseModelJson(call.text) ?? {}
+        let finalCall = pass1Call
+        let parsed = parseModelJson(pass1Call.text) ?? {}
+        let passCount = 1
+        const rawDrilldowns = Array.isArray(parsed.drilldownRequests) ? parsed.drilldownRequests : []
+        const seenReqKeys = new Set()
+        const toFetch = []
+        const blockedCacheHits = []
+        let rejectedInvalidCount = 0
+
+        for (const req of rawDrilldowns) {
+          const targetKind = String(req?.targetKind ?? '').trim()
+          const targetId = String(req?.targetId ?? '').trim()
+          if (!DRILLDOWN_ALLOWED_KINDS.has(targetKind) || !targetId) {
+            rejectedInvalidCount += 1
+            continue
+          }
+          const key = `${targetKind}:${targetId}`
+          if (seenReqKeys.has(key)) continue
+          seenReqKeys.add(key)
+          const candidate = slice.drilldownTargets?.get?.(key)
+          if (!candidate) {
+            rejectedInvalidCount += 1
+            continue
+          }
+          if (candidate.cachedEntry) {
+            // 同版本已下钻过（含 ok / exhausted / unavailable 负缓存），坚决拦下绝不重复触发！
+            blockedCacheHits.push(candidate)
+            try {
+              store.getDrilldownCache?.(targetKind, targetId, {
+                watermark: candidate.watermark,
+                nowMs: slice.nowMs,
+                touchHit: true,
+              })
+            } catch (err) {
+              logger?.debug?.(`dsh-assistant: 记录拦截缓存命中跳过(${key}): ${err?.message ?? err}`)
+            }
+            continue
+          }
+          if (toFetch.length < DRILLDOWN_MAX_REQUESTS) {
+            toFetch.push({ ...candidate, reason: clip(req?.reason ?? '', 60) })
+          }
+        }
+
+        let fetchedResults = []
+        const pass1Recs = Array.isArray(parsed.recommendations)
+          ? parsed.recommendations
+          : (Array.isArray(parsed.dailyTasks) ? parsed.dailyTasks : [])
+
+        if (toFetch.length > 0) {
+          logger?.info?.(
+            `dsh-assistant: 今日下一步触发有界按需下钻（count=${toFetch.length}, blockedDuplicates=${blockedCacheHits.length}, targets=${toFetch.map((t) => t.key).join(', ')}）`,
+          )
+          fetchedResults = await Promise.all(
+            toFetch.map((cand) => executeDrilldownTarget(cand, { slice, cfg, nowMs: now() })),
+          )
+          pass1Call.markUsefulDelta(fetchedResults.length)
+          passCount = 2
+          const pass2Call = await telemetry.callRole({
+            role: 'daily_todo_plan',
+            pool,
+            triggerKind: triggerKind === 'manual' ? 'user_demand' : (triggerKind === 'startup_catchup' ? 'startup_catchup' : 'hourly_todo'),
+            matterIds: [...slice.knownMatterIds].slice(0, 20),
+            system: DAILY_TODO_FINALIZE_SYSTEM_PROMPT,
+            prompt: renderSynthesisPrompt(slice, { allowDrilldown: false, extraDrilldowns: fetchedResults }),
+            settings: cfg,
+            signal,
+          })
+          finalCall = pass2Call
+          parsed = parseModelJson(pass2Call.text) ?? {}
+        } else if (pass1Recs.length === 0 && (blockedCacheHits.length > 0 || rejectedInvalidCount > 0)) {
+          // 兜底：若模型误对已缓存或不可下钻项发起申请且漏填 recommendations，直接用缓存/拒答说明补跑一次定稿轮（0 外部拉取）
+          const recycledDetails = blockedCacheHits.map((cand) => ({
+            targetKind: cand.targetKind,
+            targetId: cand.targetId,
+            label: cand.label,
+            watermark: cand.watermark,
+            status: cand.cachedEntry.status,
+            summaryText: cand.cachedEntry.summaryText || '（同版本缓存已确认无更多细节）',
+            detail: cand.cachedEntry.detail ?? {},
+          }))
+          if (recycledDetails.length === 0) {
+            recycledDetails.push({
+              targetKind: 'notice',
+              targetId: 'policy',
+              label: '下钻策略提示',
+              watermark: '',
+              status: 'unavailable',
+              summaryText: '你申请的下钻对象不在允许清单内（如平稳运行后台会话、已屏蔽项或无效 ID），请直接依据现有摘要输出最终建议。',
+              detail: {},
+            })
+          }
+          pass1Call.markUsefulDelta(1)
+          passCount = 2
+          const pass2Call = await telemetry.callRole({
+            role: 'daily_todo_plan',
+            pool,
+            triggerKind: triggerKind === 'manual' ? 'user_demand' : (triggerKind === 'startup_catchup' ? 'startup_catchup' : 'hourly_todo'),
+            matterIds: [...slice.knownMatterIds].slice(0, 20),
+            system: DAILY_TODO_FINALIZE_SYSTEM_PROMPT,
+            prompt: renderSynthesisPrompt(slice, { allowDrilldown: false, extraDrilldowns: recycledDetails }),
+            settings: cfg,
+            signal,
+          })
+          finalCall = pass2Call
+          parsed = parseModelJson(pass2Call.text) ?? {}
+        }
+
         const rawRecs = Array.isArray(parsed.recommendations)
           ? parsed.recommendations.slice(0, 16)
           : (Array.isArray(parsed.dailyTasks) ? parsed.dailyTasks.slice(0, 16) : [])
@@ -2550,11 +3109,24 @@ export function createDailyTodoEngine({
           store.bumpRevision()
         })
 
-        call.markUsefulDelta(addedCount + updatedCount || (planItems.length ? 1 : 0))
+        finalCall.markUsefulDelta(addedCount + updatedCount || (planItems.length ? 1 : 0))
+        const drilldownStats = {
+          passes: passCount,
+          cachedInjectedCount: preInjectedCached.length,
+          requestedCount: rawDrilldowns.length,
+          fetchedCount: fetchedResults.length,
+          blockedDuplicateCount: blockedCacheHits.length,
+          rejectedInvalidCount,
+          targets: fetchedResults.map((r) => ({
+            targetKind: r.targetKind,
+            targetId: r.targetId,
+            status: r.status,
+          })),
+        }
         const finished = store.updateDailyTodoRun(runRecord.runId, {
           status: 'completed',
           modelCalled: true,
-          modelInfo: call.model,
+          modelInfo: finalCall.model,
           durationMs: Math.max(0, now() - startedMs),
           addedCount,
           updatedCount,
@@ -2566,12 +3138,14 @@ export function createDailyTodoEngine({
             situationSummary,
             workCount: planItems.filter((x) => x.category !== 'life').length,
             lifeCount: planItems.filter((x) => x.category === 'life').length,
+            drilldown: drilldownStats,
           },
           finishedAt: iso(),
         })
         logger?.info?.(
           `dsh-assistant: 今日下一步重算完成（day=${day}, recs=${planItems.length}, added=${addedCount}, updated=${updatedCount}, `
-          + `lockedProtected=${preservedLockedCount}, callbackProtected=${preservedFreshCallbackCount}）`,
+          + `passes=${passCount}, drilldownFetched=${fetchedResults.length}, drilldownCached=${preInjectedCached.length}, `
+          + `drilldownBlocked=${blockedCacheHits.length}, lockedProtected=${preservedLockedCount}, callbackProtected=${preservedFreshCallbackCount}）`,
         )
         maybeNotifyUrgentNextSteps(snapshotSummary({ day }))
         onChanged({ kind: 'hourly_done', runId: finished.runId, modelCalled: true })

@@ -59,7 +59,7 @@ test('RSI A1: Schema v6 -> v7 原地无损迁移保留 L1/L2/L3 并创建全部 
 
     const store = createMemoryStore({ filePath: dbPath, logger: silentLogger })
     try {
-      assert.equal(WORKBENCH_SCHEMA_VERSION, 13)
+      assert.equal(WORKBENCH_SCHEMA_VERSION, 14)
       assert.equal(store.getEvent('ev:v6:1')?.content, '保留 v6 历史事件原文不丢失。')
       const tables = store.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'rsi_%'").all().map((r) => r.name).sort()
       assert.deepEqual(tables, [

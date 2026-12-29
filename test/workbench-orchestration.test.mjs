@@ -183,7 +183,7 @@ test('M1: Schema v7 -> v8 无损原地迁移保留历史数据，创建全部 6 
     // 2. 用新版打开，验证自动备份 + 无损迁移 + 不可变 Mandate 触发器
     const store = createMemoryStore({ filePath: dbPath, logger: silentLogger })
     try {
-      assert.equal(WORKBENCH_SCHEMA_VERSION, 13)
+      assert.equal(WORKBENCH_SCHEMA_VERSION, 14)
       assert.equal(existsSync(`${dbPath}.v7.bak`), true, '升级前应自动备份 .v7.bak')
       assert.equal(store.getEvent('ev:v7:1')?.content, 'v7 历史记录必须完整保留。')
       assert.equal(store.getRsiHandoff('handoff:legacy-v7')?.title, '旧版发后即忘任务')

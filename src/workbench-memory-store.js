@@ -60,7 +60,7 @@ import {
 } from './workbench-path-utils.js'
 import { normalizeOrthogonalMeta } from './adapters/source-adapter.js'
 
-export const WORKBENCH_SCHEMA_VERSION = 13
+export const WORKBENCH_SCHEMA_VERSION = 14
 
 export const L2_WRITTEN_TABLES = Object.freeze([
   'mem_domains',
@@ -1100,6 +1100,25 @@ CREATE INDEX IF NOT EXISTS ix_daily_todo_runs_day
   ON daily_todo_runs(day, started_at DESC);
 CREATE INDEX IF NOT EXISTS ix_daily_todo_runs_slot
   ON daily_todo_runs(hour_slot, status);
+
+-- ── Schema v14: 今日下一步按需下钻版本水印缓存（同版本命中直接复用，绝不重复触发） ──
+CREATE TABLE IF NOT EXISTS daily_todo_drilldown_cache (
+  target_kind TEXT NOT NULL
+    CHECK (target_kind IN ('feishu_chat', 'session', 'ticket', 'matter', 'episode')),
+  target_id TEXT NOT NULL,
+  source_watermark TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'ok'
+    CHECK (status IN ('ok', 'exhausted', 'unavailable')),
+  summary_text TEXT NOT NULL DEFAULT '',
+  detail_json TEXT NOT NULL DEFAULT '{}',
+  fetched_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  hit_count INTEGER NOT NULL DEFAULT 0,
+  last_hit_at TEXT,
+  PRIMARY KEY (target_kind, target_id)
+);
+CREATE INDEX IF NOT EXISTS ix_daily_todo_drilldown_expires
+  ON daily_todo_drilldown_cache(expires_at);
 
 -- ── Schema v12: 四层资源拓扑与云算力自保护沙箱注册表（独立于业务 L2 mem_*） ──
 CREATE TABLE IF NOT EXISTS infra_compute_units (
@@ -7196,6 +7215,125 @@ export function createMemoryStore({ filePath = ':memory:', logger = console, now
     return db.prepare('SELECT * FROM daily_todo_runs ORDER BY started_at DESC, rowid DESC LIMIT ?').all(safeLimit).map(mapDailyTodoRun)
   }
 
+  // ------------------------------------------------------------ Schema v14: 今日下一步按需下钻版本水印缓存（daily_todo_drilldown_cache）
+
+  function mapDrilldownCache(row) {
+    if (!row) return null
+    return {
+      targetKind: row.target_kind,
+      targetId: row.target_id,
+      sourceWatermark: row.source_watermark,
+      status: row.status,
+      summaryText: row.summary_text ?? '',
+      detail: parseJson(row.detail_json, {}) ?? {},
+      fetchedAt: row.fetched_at,
+      expiresAt: row.expires_at,
+      hitCount: Number(row.hit_count ?? 0),
+      lastHitAt: row.last_hit_at ?? null,
+    }
+  }
+
+  function getDrilldownCache(targetKind, targetId, { watermark = null, nowMs = now(), touchHit = false } = {}) {
+    const kind = String(targetKind ?? '').trim()
+    const id = String(targetId ?? '').trim()
+    if (!kind || !id) return null
+    const row = db.prepare(`
+      SELECT * FROM daily_todo_drilldown_cache
+      WHERE target_kind = ? AND target_id = ?
+    `).get(kind, id)
+    if (!row) return null
+    const nowIso = new Date(nowMs).toISOString()
+    if (row.expires_at && String(row.expires_at) <= nowIso) return null
+    if (watermark !== null && watermark !== undefined && String(row.source_watermark) !== String(watermark)) {
+      return null
+    }
+    if (touchHit) {
+      db.prepare(`
+        UPDATE daily_todo_drilldown_cache
+        SET hit_count = hit_count + 1, last_hit_at = ?
+        WHERE target_kind = ? AND target_id = ?
+      `).run(nowIso, kind, id)
+      const updated = db.prepare(`
+        SELECT * FROM daily_todo_drilldown_cache
+        WHERE target_kind = ? AND target_id = ?
+      `).get(kind, id)
+      return mapDrilldownCache(updated)
+    }
+    return mapDrilldownCache(row)
+  }
+
+  function listDrilldownCache({ targetKind = null, nowMs = now(), includeExpired = false, limit = 100 } = {}) {
+    const safeLimit = Math.max(1, Math.min(500, Number(limit) || 100))
+    const where = []
+    const params = []
+    if (targetKind) {
+      where.push('target_kind = ?')
+      params.push(String(targetKind))
+    }
+    if (!includeExpired) {
+      where.push('expires_at > ?')
+      params.push(new Date(nowMs).toISOString())
+    }
+    const sql = `
+      SELECT * FROM daily_todo_drilldown_cache
+      ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
+      ORDER BY fetched_at DESC
+      LIMIT ?
+    `
+    return db.prepare(sql).all(...params, safeLimit).map(mapDrilldownCache)
+  }
+
+  function upsertDrilldownCache({
+    targetKind,
+    targetId,
+    sourceWatermark,
+    status = 'ok',
+    summaryText = '',
+    detail = {},
+    ttlMs = 24 * 3_600_000,
+    nowMs = now(),
+  } = {}) {
+    const kind = String(targetKind ?? '').trim()
+    const id = String(targetId ?? '').trim()
+    const wm = String(sourceWatermark ?? '').trim()
+    if (!kind || !id || !wm) throw new Error('upsertDrilldownCache requires targetKind, targetId and sourceWatermark')
+    const safeStatus = ['ok', 'exhausted', 'unavailable'].includes(status) ? status : 'ok'
+    const fetchedAt = new Date(nowMs).toISOString()
+    const safeTtlMs = Math.max(60_000, Math.min(7 * 86_400_000, Number(ttlMs) || 24 * 3_600_000))
+    const expiresAt = new Date(nowMs + safeTtlMs).toISOString()
+    db.prepare(`
+      INSERT INTO daily_todo_drilldown_cache(
+        target_kind, target_id, source_watermark, status, summary_text, detail_json,
+        fetched_at, expires_at, hit_count, last_hit_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, NULL)
+      ON CONFLICT(target_kind, target_id) DO UPDATE SET
+        source_watermark = excluded.source_watermark,
+        status = excluded.status,
+        summary_text = excluded.summary_text,
+        detail_json = excluded.detail_json,
+        fetched_at = excluded.fetched_at,
+        expires_at = excluded.expires_at,
+        hit_count = 0,
+        last_hit_at = NULL
+    `).run(
+      kind,
+      id,
+      wm,
+      safeStatus,
+      String(summaryText ?? ''),
+      JSON.stringify(detail && typeof detail === 'object' ? detail : {}),
+      fetchedAt,
+      expiresAt,
+    )
+    return getDrilldownCache(kind, id, { nowMs, touchHit: false })
+  }
+
+  function pruneExpiredDrilldownCache({ nowMs = now() } = {}) {
+    const nowIso = new Date(nowMs).toISOString()
+    const res = db.prepare('DELETE FROM daily_todo_drilldown_cache WHERE expires_at <= ?').run(nowIso)
+    return { deleted: Number(res.changes ?? 0) }
+  }
+
   // ------------------------------------------------------------ Schema v10: 动态计划生成 & 助理每日代办运行台账（daily_routine_runs）
 
   function mapDailyRoutineRun(row) {
@@ -8914,6 +9052,10 @@ export function createMemoryStore({ filePath = ':memory:', logger = console, now
     updateDailyTodoRun,
     latestDailyTodoRun,
     listDailyTodoRuns,
+    getDrilldownCache,
+    listDrilldownCache,
+    upsertDrilldownCache,
+    pruneExpiredDrilldownCache,
     insertDailyRoutineRun,
     updateDailyRoutineRun,
     getDailyRoutineRun,

@@ -12,10 +12,11 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { DatabaseSync } from 'node:sqlite'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { createMemoryStore } from '../src/workbench-memory-store.js'
+import { createMemoryStore, WORKBENCH_SCHEMA_VERSION } from '../src/workbench-memory-store.js'
 import { createTelemetry } from '../src/workbench-telemetry.js'
 import { createWorkbenchCore } from '../src/workbench-core.js'
 import { createWorkbenchHandler, WORKBENCH_ENDPOINT } from '../src/workbench-endpoint.js'
@@ -459,6 +460,463 @@ test('S2: 工作+生活分层输入（不被高频研发项目挤掉）+ 方案 
     // 方案 A：平稳运行中的会话只放在 backgroundActive，不混入 recommendations 干扰注意力
     assert.equal(plan.backgroundActive.some((b) => b.sessionId === 'sess-smooth-2'), true, '平稳运行会话应归入后台运行中')
     assert.equal(plan.recommendations.some((r) => r.sessionId === 'sess-smooth-2'), false, '平稳运行会话不得打扰下一步建议区')
+  } finally {
+    store.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('S7: 今日下一步有界两轮按需下钻 + SQLite 版本水印缓存防重复 + 负缓存 + 水印失效 + Schema v13→v14 迁移', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-next-step-s7-'))
+  const dbPath = join(dir, 'workbench.sqlite')
+  let fakeNowMs = Date.parse('2026-12-29T16:30:00+08:00')
+
+  // 1) 验证 Schema v13 -> v14 无损原地迁移（保留旧表、建 daily_todo_drilldown_cache）
+  const seedStore = createMemoryStore({ filePath: dbPath, logger: silentLogger, now: () => fakeNowMs })
+  seedStore.appendEpisodicEvents({
+    source: { id: 'session:v13-keep', kind: 'session', title: '保留旧会话', version: 1 },
+    events: [{ eventId: 'ev:v13:keep', sourceSeq: 1, role: 'user', authority: 'user_direct', content: 'v13 历史事件完整保留。' }],
+  })
+  seedStore.close()
+  const rawDb = new DatabaseSync(dbPath)
+  rawDb.exec(`
+    DROP TABLE IF EXISTS daily_todo_drilldown_cache;
+    PRAGMA user_version = 13;
+  `)
+  rawDb.close()
+
+  assert.equal(WORKBENCH_SCHEMA_VERSION, 14)
+  const store = createMemoryStore({ filePath: dbPath, logger: silentLogger, now: () => fakeNowMs })
+  assert.equal(existsSync(`${dbPath}.v13.bak`), true, 'v13→v14 迁移前应自动备份 .v13.bak')
+  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 14)
+  assert.ok(store.getSource('session:v13-keep'), '迁移后不得丢失历史数据')
+
+  // 1b) 验证 createFeishuSourceProvider.fetchChatHistory 真实只读拉取与缺权限短路
+  let feishuCliHistoryCalls = 0
+  const realFeishuProv = createFeishuSourceProvider({
+    binPath: '/fake/lark-cli',
+    now: () => fakeNowMs,
+    logger: silentLogger,
+    execFileImpl: async (_bin, args) => {
+      if (args[0] === 'im' && args[1] === '+chat-messages-list') {
+        feishuCliHistoryCalls += 1
+        if (args.includes('oc_scope_err')) {
+          const err = new Error('missing scope')
+          err.stdout = JSON.stringify({
+            ok: false,
+            error: {
+              type: 'missing_scope',
+              permission_violations: [{ scope: 'im:message.group_msg:get_as_user' }],
+            },
+          })
+          throw err
+        }
+        return {
+          stdout: JSON.stringify({
+            data: {
+              messages: [
+                { message_id: 'om_h2', msg_type: 'text', create_time: new Date(fakeNowMs - 5 * 60_000).toISOString(), sender: { id: 'ou_a', name: '王总' }, content: JSON.stringify({ text: '那就今天五点前发版' }) },
+                { message_id: 'om_h1', msg_type: 'text', create_time: new Date(fakeNowMs - 20 * 60_000).toISOString(), sender: { id: 'ou_b', name: '李工' }, content: JSON.stringify({ text: '灰度指标全部正常' }) },
+              ],
+            },
+          }),
+        }
+      }
+      throw new Error(`unexpected call: ${args.join(' ')}`)
+    },
+  })
+  const histOk = await realFeishuProv.fetchChatHistory('oc_hist_1')
+  assert.equal(histOk.ok, true)
+  assert.equal(histOk.status, 'ok')
+  assert.equal(histOk.messages.length, 2)
+  assert.equal(histOk.messages[0].messageId, 'om_h1', '历史消息应按时间从旧到新排列')
+  const histScopeErr = await realFeishuProv.fetchChatHistory('oc_scope_err')
+  assert.equal(histScopeErr.ok, false)
+  assert.equal(histScopeErr.reason, 'scope_required')
+  const callsBeforeShortCircuit = feishuCliHistoryCalls
+  const histShortCircuit = await realFeishuProv.fetchChatHistory('oc_hist_2')
+  assert.equal(histShortCircuit.reason, 'scope_required')
+  assert.equal(feishuCliHistoryCalls, callsBeforeShortCircuit, '已标记缺权限后应直接短路不再调用 lark-cli')
+
+  store.updateSettings({
+    provider: 'mock-provider',
+    model: 'mock-model',
+    dailyTodo: {
+      enabled: true,
+      includeAppleCalendar: false,
+      includeAppleReminders: false,
+      includeFeishuCalendar: true,
+      includeFeishuIm: true,
+    },
+  })
+
+  // 2) 准备 4 类可下钻素材 + 1 条不可下钻的平稳运行后台会话
+  // 2a) 卡住等待介入的会话（允许下钻）与平稳运行会话（禁止下钻）
+  store.appendEpisodicEvents({
+    source: { id: 'session:ses_stuck', kind: 'session', title: '网关灰度卡点排查', version: 1 },
+    events: [
+      { eventId: 'ev:ses:1', sourceSeq: 1, role: 'user', authority: 'user_direct', content: '排查私有化网关灰度超时原因', occurredAt: '2026-12-29T07:00:00.000Z' },
+      { eventId: 'ev:ses:2', sourceSeq: 2, role: 'assistant', authority: 'assistant_statement', content: '已定位到上游连接池耗尽，备选方案 A 改池上限，方案 B 启用熔断降级，等你拍板。', occurredAt: '2026-12-29T08:10:00.000Z' },
+    ],
+  })
+  store.createDailyTodo({
+    day: '2026-12-29',
+    bucket: 'in_progress',
+    origin: 'session',
+    title: '网关灰度卡点排查',
+    status: 'waiting',
+    phaseText: '等待确认方案',
+    needsAttention: true,
+    sessionId: 'ses_stuck',
+    workspacePath: dir,
+  })
+  store.createDailyTodo({
+    day: '2026-12-29',
+    bucket: 'in_progress',
+    origin: 'session',
+    title: '后台全量回归测试跑批',
+    status: 'in_progress',
+    phaseText: '运行测试中',
+    needsAttention: false,
+    sessionId: 'ses_smooth',
+    workspacePath: dir,
+  })
+
+  // 2b) 事项档案 + 证据
+  store.appendEpisodicEvents({
+    source: { id: 'recording:voice-1', kind: 'recording', title: '下午项目例会录音', version: 1 },
+    events: [
+      { eventId: 'ev:mat:alpha:1', sourceSeq: 1, role: '王经理', authority: 'user_direct', content: '客户要求周四前定下私有化部署报价边界。', occurredAt: '2026-12-29T06:00:00.000Z' },
+      { eventId: 'ev:mat:alpha:2', sourceSeq: 2, role: '李工', authority: 'user_direct', content: '如果不含双活容灾，交付周期可以压缩到两周。', occurredAt: '2026-12-29T06:05:00.000Z' },
+    ],
+  })
+  const planRes = store.applyPlan({
+    actorAuthority: 'user_direct',
+    plan: {
+      domains: [{
+        ref: 'd_deliv',
+        name: '私有化交付',
+        definition: '医院与政企私有化部署项目',
+        evidence: [{ eventId: 'ev:mat:alpha:1', quote: '客户要求周四前定下私有化部署报价边界。' }],
+      }],
+      matters: [{
+        ref: 'm_alpha',
+        domainRef: 'd_deliv',
+        identityAttrs: { topic: '医院私有化报价方案' },
+        title: '医院私有化报价方案',
+        summary: '待拍板报价范围',
+        lifecycleStatus: 'active',
+        evidence: [{ eventId: 'ev:mat:alpha:1', quote: '客户要求周四前定下私有化部署报价边界。' }],
+      }],
+      claims: [
+        {
+          subjectKind: 'matter',
+          subjectRef: 'm_alpha',
+          claimKind: 'fact',
+          attribute: '截止时间',
+          value: '本周四前',
+          evidence: [{ eventId: 'ev:mat:alpha:1', quote: '客户要求周四前定下私有化部署报价边界。' }],
+        },
+        {
+          subjectKind: 'matter',
+          subjectRef: 'm_alpha',
+          claimKind: 'decision',
+          attribute: '容灾范围',
+          value: '去掉双活可两周交付',
+          evidence: [{ eventId: 'ev:mat:alpha:2', quote: '如果不含双活容灾，交付周期可以压缩到两周。' }],
+        },
+      ],
+    },
+  })
+  assert.equal(planRes.ok, true)
+  const matAlphaId = store.listMatters().find((m) => m.title === '医院私有化报价方案')?.matterId
+  assert.ok(matAlphaId)
+  const epRes = store.createEpisode({
+    sourceId: 'recording:voice-1',
+    fromSeq: 1,
+    toSeq: 2,
+    episodeKind: 'meeting',
+    title: '下午项目例会录音',
+    summary: '讨论了医院私有化报价与工期边界',
+    eventIds: ['ev:mat:alpha:1', 'ev:mat:alpha:2'],
+    startedAt: '2026-12-29T06:00:00.000Z',
+    endedAt: '2026-12-29T06:15:00.000Z',
+  })
+  const epVoiceId = epRes?.episode?.episodeId
+  assert.ok(epVoiceId)
+
+  // 2c) 飞书数据源：一个有多条上下文的群聊 + 一个仅 1 条消息的空洞单聊（验证负缓存）
+  let groupLatestMsgId = 'om_grp_2'
+  let groupLatestText = '就按刚才说的办吧，@你 确认一下'
+  const historyCallsByChat = new Map()
+  const feishuProvider = {
+    peek: () => ({
+      available: true,
+      status: 'authorized',
+      calendarStatus: 'authorized',
+      imStatus: 'authorized',
+      userName: 'Vian',
+      openId: 'ou_me',
+      missingScopes: [],
+      events: [],
+      conversations: [
+        {
+          chatId: 'oc_group_1',
+          name: '发版协调群',
+          chatMode: 'group',
+          lastMessageId: groupLatestMsgId,
+          lastMessageAt: new Date(fakeNowMs - 10 * 60_000).toISOString(),
+          lastSenderName: '周明',
+          lastSenderIsSelf: false,
+          lastMessageText: groupLatestText,
+          mentionedMe: true,
+          awaitingMyReply: true,
+          recentMessages: [],
+        },
+        {
+          chatId: 'oc_dm_empty',
+          name: '赵六',
+          chatMode: 'p2p',
+          lastMessageId: 'om_empty_1',
+          lastMessageAt: new Date(fakeNowMs - 25 * 60_000).toISOString(),
+          lastSenderName: '赵六',
+          lastSenderIsSelf: false,
+          lastMessageText: '在吗',
+          mentionedMe: false,
+          awaitingMyReply: true,
+          recentMessages: [],
+        },
+      ],
+    }),
+    refresh: async () => feishuProvider.peek(),
+    fetchChatHistory: async (chatId) => {
+      historyCallsByChat.set(chatId, (historyCallsByChat.get(chatId) ?? 0) + 1)
+      if (chatId === 'oc_group_1') {
+        const msgs = [
+          { messageId: 'om_grp_1', senderName: '产品A', isSelf: false, mentionedMe: false, text: '今晚 20:00 前必须冻结 v2.4 发版清单，否则延迟到下周。', createTime: new Date(fakeNowMs - 25 * 60_000).toISOString() },
+          { messageId: 'om_grp_2', senderName: '周明', isSelf: false, mentionedMe: true, text: '就按刚才说的办吧，@你 确认一下', createTime: new Date(fakeNowMs - 10 * 60_000).toISOString() },
+        ]
+        if (groupLatestMsgId === 'om_grp_3') {
+          msgs.push({ messageId: 'om_grp_3', senderName: '周明', isSelf: false, mentionedMe: true, text: '补充：测试同学反馈还要加一条回滚演练确认。', createTime: new Date(fakeNowMs - 2 * 60_000).toISOString() })
+        }
+        return { ok: true, status: 'ok', chatId, lastMessageId: groupLatestMsgId, messages: msgs }
+      }
+      if (chatId === 'oc_dm_empty') {
+        return {
+          ok: true,
+          status: 'exhausted',
+          chatId,
+          lastMessageId: 'om_empty_1',
+          messages: [
+            { messageId: 'om_empty_1', senderName: '赵六', isSelf: false, mentionedMe: false, text: '在吗', createTime: new Date(fakeNowMs - 25 * 60_000).toISOString() },
+          ],
+        }
+      }
+      return { ok: false, status: 'unavailable', reason: 'not_found', messages: [] }
+    },
+    clearCache() {},
+  }
+
+  const scheduleProvider = {
+    peek: () => ({ supported: false, events: [], reminders: [] }),
+    refresh: async () => ({ supported: false, events: [], reminders: [] }),
+    clearCache() {},
+  }
+
+  // 3) 模拟 LLM 行为脚本：按阶段验证两轮下钻、缓存复用、重复拦截、水印失效
+  const llmCalls = []
+  let scenarioPhase = 'run1'
+  const telemetry = createTelemetry({
+    store,
+    logger: silentLogger,
+    now: () => fakeNowMs,
+    transport: async ({ system, prompt }) => {
+      llmCalls.push({ phase: scenarioPhase, system, prompt })
+      const idxInPhase = llmCalls.filter((c) => c.phase === scenarioPhase).length
+      let payload = {}
+      if (scenarioPhase === 'run1' && idxInPhase === 1) {
+        // 首轮故意申请 5 项（含 1 项平稳运行会话 ses_smooth 不可下钻、4 项合法目标测试最多 3 项封顶）
+        payload = {
+          situationSummary: '需要先补查几条模糊线索',
+          drilldownRequests: [
+            { targetKind: 'session', targetId: 'ses_smooth', reason: '不该被允许下钻平稳后台会话' },
+            { targetKind: 'feishu_chat', targetId: 'oc_group_1', reason: '看清发版群前因后果' },
+            { targetKind: 'feishu_chat', targetId: 'oc_dm_empty', reason: '看清赵六找我什么事' },
+            { targetKind: 'session', targetId: 'ses_stuck', reason: '查看网关灰度卡点备选方案' },
+            { targetKind: 'matter', targetId: matAlphaId, reason: '超出单次3项上限，应延后' },
+          ],
+        }
+      } else if (scenarioPhase === 'run1' && idxInPhase === 2) {
+        payload = {
+          situationSummary: '已补齐发版群与网关灰度上下文，建议优先拍板发版清单与灰度方案',
+          recommendations: [
+            {
+              sessionId: 'ses_stuck',
+              category: 'work',
+              sourceChannel: 'session',
+              urgency: 'now',
+              title: '在网关灰度会话中拍板方案 A/B',
+              whyNow: '已定位连接池耗尽，等待确认改池上限或熔断降级',
+              nextStep: '打开会话回复确认采用方案 A 或方案 B',
+              actionKind: 'open_session',
+              priority: 3,
+              needsAttention: true,
+              evidenceIds: ['ev:ses:2'],
+            },
+            {
+              category: 'work',
+              sourceChannel: 'feishu_im',
+              urgency: 'now',
+              title: '回复发版协调群确认今晚 20:00 前 v2.4 发版清单',
+              whyNow: '周明 @你 催确认，今晚 20:00 冻结窗口',
+              nextStep: '在发版协调群回复确认 v2.4 冻结清单',
+              actionKind: 'ask_assistant',
+              priority: 3,
+              needsAttention: true,
+            },
+          ],
+          // 第 2 轮即使模型试图再塞 drilldownRequests，系统也绝不再跑第 3 轮
+          drilldownRequests: [{ targetKind: 'matter', targetId: matAlphaId, reason: '不应触发第3轮' }],
+        }
+      } else if (scenarioPhase === 'run2_duplicate_blocked') {
+        // Run 2：同一水印下即使模型顽固重复申请 oc_group_1 和 oc_dm_empty，代码层应直接拦下、0 外部拉取、1 轮结束
+        payload = {
+          situationSummary: '沿用已缓存深度明细，直接定稿',
+          drilldownRequests: [
+            { targetKind: 'feishu_chat', targetId: 'oc_group_1', reason: '重复请求测试' },
+            { targetKind: 'feishu_chat', targetId: 'oc_dm_empty', reason: '负缓存重复请求测试' },
+          ],
+          recommendations: [
+            {
+              sessionId: 'ses_stuck',
+              category: 'work',
+              sourceChannel: 'session',
+              urgency: 'now',
+              title: '拍板网关灰度连接池方案',
+              whyNow: '仍处于等待确认状态',
+              nextStep: '进入会话回复方案选择',
+              actionKind: 'open_session',
+              priority: 3,
+              needsAttention: true,
+            },
+          ],
+        }
+      } else if (scenarioPhase === 'run3_watermark_changed' && idxInPhase === 1) {
+        // Run 3：oc_group_1 来了新消息（水印变化），连同 matAlphaId 与 epVoiceId 一起下钻
+        payload = {
+          situationSummary: '发版群有新消息，补查并查看报价事项与例会原文',
+          drilldownRequests: [
+            { targetKind: 'feishu_chat', targetId: 'oc_group_1', reason: '拉取新消息上下文' },
+            { targetKind: 'matter', targetId: matAlphaId, reason: '查看报价分歧断言与证据' },
+            { targetKind: 'episode', targetId: epVoiceId, reason: '查看例会录音逐字细节' },
+          ],
+        }
+      } else {
+        payload = {
+          situationSummary: '已结合新消息与报价档案更新最终建议',
+          recommendations: [
+            {
+              matterId: matAlphaId,
+              category: 'work',
+              sourceChannel: 'matter',
+              urgency: 'now',
+              title: '确认医院私有化报价是否去除双活以压缩至两周',
+              whyNow: '周四前截止且方案存在双活范围分歧',
+              nextStep: '拍板容灾范围并同步给王经理',
+              actionKind: 'resolve_matter',
+              priority: 3,
+              needsAttention: true,
+              evidenceIds: ['ev:mat:alpha:2'],
+            },
+          ],
+        }
+      }
+      return {
+        text: JSON.stringify(payload),
+        usage: { inputTokens: 200, outputTokens: 120 },
+        model: { provider: 'mock-provider', model: 'mock-model' },
+      }
+    },
+  })
+
+  const core = createWorkbenchCore({
+    store,
+    telemetry,
+    scheduleProvider,
+    feishuProvider,
+    orchestrator: false,
+    rsi: false,
+    sandbox: false,
+    cloudSync: false,
+    defaultAssistantWorkspace: dir,
+    logger: silentLogger,
+    now: () => fakeNowMs,
+  })
+
+  try {
+    // ── Run 1：验证有界两轮（单次 ≤ 3 项、过滤平稳会话、第 2 轮封顶、写缓存含负缓存）
+    const r1 = await core.refreshDailyTodos({ force: true })
+    assert.equal(r1.ok, true)
+    assert.equal(r1.run.summary.drilldown.passes, 2, 'Run 1 应精确执行 2 轮（绝不超过 2 轮）')
+    assert.equal(r1.run.summary.drilldown.fetchedCount, 3, '单次最多下钻 3 项（mat:alpha 超上限延后）')
+    assert.equal(r1.run.summary.drilldown.rejectedInvalidCount, 1, '平稳运行的 ses_smooth 应被拒绝下钻')
+    assert.equal(historyCallsByChat.get('oc_group_1'), 1)
+    assert.equal(historyCallsByChat.get('oc_dm_empty'), 1)
+    const run1Calls = llmCalls.filter((c) => c.phase === 'run1')
+    assert.equal(run1Calls.length, 2, '总模型调用严格封顶 2 轮')
+    const drillSection1 = run1Calls[0].prompt.split('## 12. 可按需下钻清单')[1] || ''
+    assert.doesNotMatch(drillSection1, /session:ses_smooth/u, '平稳后台会话不得出现在可下钻清单')
+    assert.match(run1Calls[1].prompt, /今晚 20:00 前必须冻结 v2\.4 发版清单/u, '第 2 轮提示词必须注入飞书下钻上下文')
+    assert.match(run1Calls[1].prompt, /已定位到上游连接池耗尽/u, '第 2 轮提示词必须注入卡住会话的近期交互')
+    assert.match(run1Calls[1].system, /严禁再输出 `drilldownRequests`/u, '第 2 轮系统提示必须禁止继续下钻')
+
+    // 验证 SQLite 持久化缓存（含负缓存 exhausted）
+    const cachedGroup = store.getDrilldownCache('feishu_chat', 'oc_group_1', { nowMs: fakeNowMs })
+    const cachedEmpty = store.getDrilldownCache('feishu_chat', 'oc_dm_empty', { nowMs: fakeNowMs })
+    assert.equal(cachedGroup?.status, 'ok')
+    assert.equal(cachedEmpty?.status, 'exhausted', '仅 1 条消息的对话应落盘 exhausted 负缓存')
+    assert.equal(store.getDrilldownCache('matter', matAlphaId, { nowMs: fakeNowMs }), null, '超上限未拉取项不应写缓存')
+
+    // ── Run 2：同水印强刷 -> 预注入缓存 + 拦截重复下钻（0 外部拉取、1 轮完成）
+    scenarioPhase = 'run2_duplicate_blocked'
+    const r2 = await core.refreshDailyTodos({ force: true })
+    assert.equal(r2.ok, true)
+    assert.equal(r2.run.summary.drilldown.passes, 1, '同版本已缓存且有推荐结果时应 1 轮直接完成')
+    assert.equal(r2.run.summary.drilldown.fetchedCount, 0, '同水印严禁重复下钻拉取')
+    assert.equal(r2.run.summary.drilldown.blockedDuplicateCount, 2, '重复申请的 ok 与 exhausted 缓存项均应被代码层拦截')
+    assert.ok(r2.run.summary.drilldown.cachedInjectedCount >= 2, '已缓存的 ok 明细应直接注入首轮提示词')
+    assert.equal(historyCallsByChat.get('oc_group_1'), 1, 'oc_group_1 飞书历史绝不可重复调用')
+    assert.equal(historyCallsByChat.get('oc_dm_empty'), 1, 'oc_dm_empty 负缓存命中后绝不可重复调用')
+    const run2Prompt = llmCalls.find((c) => c.phase === 'run2_duplicate_blocked').prompt
+    assert.match(run2Prompt, /## 11\. 已缓存的深度明细/u)
+    assert.match(run2Prompt, /今晚 20:00 前必须冻结 v2\.4 发版清单/u)
+    const cachedGroupAfterHit = store.getDrilldownCache('feishu_chat', 'oc_group_1', { nowMs: fakeNowMs })
+    assert.ok(cachedGroupAfterHit.hitCount >= 1, '缓存命中应累计 hitCount')
+
+    // ── Run 3：oc_group_1 收到新消息（水印变化）-> 自动失效并重新下钻；同时下钻 matter 与 episode
+    scenarioPhase = 'run3_watermark_changed'
+    groupLatestMsgId = 'om_grp_3'
+    groupLatestText = '补充：测试同学反馈还要加一条回滚演练确认。'
+    const r3 = await core.refreshDailyTodos({ force: true })
+    assert.equal(r3.ok, true)
+    assert.equal(r3.run.summary.drilldown.passes, 2)
+    assert.equal(r3.run.summary.drilldown.fetchedCount, 3)
+    assert.equal(historyCallsByChat.get('oc_group_1'), 2, '水印变化后应允许重新拉取新消息')
+    const run3Calls = llmCalls.filter((c) => c.phase === 'run3_watermark_changed')
+    assert.match(run3Calls[1].prompt, /加一条回滚演练确认/u, '水印更新后第 2 轮应拿到最新消息')
+    assert.match(run3Calls[1].prompt, /去掉双活可两周交付/u, 'matter 档案下钻应注入分歧断言')
+    assert.match(run3Calls[1].prompt, /ev:mat:alpha:2/u, 'episode/matter 下钻应保留真实 evidenceId')
+    const snap3 = core.dailyTodo.snapshotSummary()
+    const matRec = snap3.nextStepPlan.recommendations.find((r) => r.matterId === matAlphaId)
+    assert.ok(matRec, '应生成基于下钻档案的事项建议')
+    assert.ok(matRec.evidenceIds.includes('ev:mat:alpha:2'), '下钻发现的 evidenceId 应通过引用白名单校验')
+
+    // ── 4) TTL 过期自动清理（25h 后失效）
+    const expiredNowMs = fakeNowMs + 25 * 3_600_000
+    assert.equal(store.getDrilldownCache('feishu_chat', 'oc_group_1', { nowMs: expiredNowMs }), null)
+    const pruned = store.pruneExpiredDrilldownCache({ nowMs: expiredNowMs })
+    assert.ok(pruned.deleted >= 4, '超过 24h 的下钻缓存应可自动清理')
+    assert.equal(store.listDrilldownCache({ nowMs: expiredNowMs }).length, 0)
   } finally {
     store.close()
     rmSync(dir, { recursive: true, force: true })

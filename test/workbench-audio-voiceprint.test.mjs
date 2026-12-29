@@ -435,7 +435,7 @@ test('Schema v10 -> v11 lossless migration, L1 append-only overlay attribution, 
     // 2. 用 v11 打开：应自动备份 .v10.bak、创建 3 张新表并无损保留历史事件
     const store = createMemoryStore({ filePath: dbPath, logger: silentLogger })
     try {
-      assert.equal(WORKBENCH_SCHEMA_VERSION, 13)
+      assert.equal(WORKBENCH_SCHEMA_VERSION, 14)
       assert.equal(existsSync(`${dbPath}.v10.bak`), true, 'v10 -> v11 升级前应自动备份 .v10.bak')
       assert.equal(store.getEvent('ev:recording:legacy-v10:v1:1')?.content, 'v10 录音原文不可丢弃且不可物理篡改')
 

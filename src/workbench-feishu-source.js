@@ -258,7 +258,7 @@ function extractMessageText(rawContent, msgType = '') {
   return msgType ? `[${msgType}]` : ''
 }
 
-export function normalizeFeishuChatMessages(chat, payload, { selfOpenId = '', nowMs = Date.now() } = {}) {
+export function normalizeFeishuChatMessages(chat, payload, { selfOpenId = '', nowMs = Date.now(), maxRecent = 4 } = {}) {
   const container = payload?.data ?? payload
   const rawList = Array.isArray(container?.messages) ? container.messages
     : (Array.isArray(container?.items) ? container.items : [])
@@ -308,13 +308,14 @@ export function normalizeFeishuChatMessages(chat, payload, { selfOpenId = '', no
     name: clip(chat.name || (chatMode === 'p2p' ? latest.senderName : '飞书群聊'), 64),
     chatMode,
     external: Boolean(chat.external),
+    lastMessageId: latest.messageId || '',
     lastMessageAt: latest.createTime,
     lastSenderName: latest.senderName,
     lastSenderIsSelf: latest.isSelf,
     lastMessageText: latest.text,
     mentionedMe: anyMentionedMe,
     awaitingMyReply,
-    recentMessages: messages.slice(0, 4).reverse(),
+    recentMessages: messages.slice(0, Math.max(1, Math.min(30, Number(maxRecent) || 4))).reverse(),
   }
 }
 
@@ -789,9 +790,102 @@ export function createFeishuSourceProvider({
     return work
   }
 
+  /**
+   * 按需下钻指定飞书会话的近期完整上下文（严格只读，最多拉取近 72h 内 20 条消息）。
+   * 绝不触发 OAuth 登录弹窗；若缺少读消息权限则同步标记 `imStatus='scope_required'` 并短路返回。
+   */
+  async function fetchChatHistory(chatId, {
+    limit = 20,
+    lookbackHours = 72,
+    binPath: binOverride = '',
+  } = {}) {
+    const cleanChatId = String(chatId ?? '').trim()
+    if (!cleanChatId) return { ok: false, status: 'unavailable', reason: 'invalid_chat_id', messages: [] }
+    const resolvedBin = getBinPath(binOverride)
+    if (!resolvedBin) return { ok: false, status: 'unavailable', reason: 'not_installed', messages: [] }
+    if (cached.status === 'login_required') {
+      return { ok: false, status: 'unavailable', reason: 'login_required', messages: [] }
+    }
+    if (cached.imStatus === 'scope_required') {
+      return {
+        ok: false,
+        status: 'unavailable',
+        reason: 'scope_required',
+        missingScopes: [...(cached.missingScopes ?? [])],
+        messages: [],
+      }
+    }
+    const safeLimit = Math.max(2, Math.min(25, Number(limit) || 20))
+    const safeLookbackMs = Math.max(6, Math.min(168, Number(lookbackHours) || 72)) * 3_600_000
+    const sinceIso = new Date(now() - safeLookbackMs).toISOString()
+    try {
+      const msgRes = await execLark(
+        resolvedBin,
+        [
+          'im', '+chat-messages-list',
+          '--as', 'user',
+          '--chat-id', cleanChatId,
+          '--start', sinceIso,
+          '--order', 'desc',
+          '--page-size', String(safeLimit),
+          '--no-reactions',
+          '--format', 'json',
+        ],
+        READ_TIMEOUT_MS,
+      )
+      const parsedMsgs = parseCliJson(msgRes.stdout)
+      if (parsedMsgs?.ok === false || parsedMsgs?.error) {
+        const scopes = extractMissingScopes(parsedMsgs, msgRes.stderr)
+        if (scopes.length) {
+          const mergedScopes = [...new Set([...(cached.missingScopes ?? []), ...scopes])]
+          cached = { ...cached, imStatus: 'scope_required', missingScopes: mergedScopes }
+          logger?.info?.(`dsh-assistant: 飞书对话下钻(${cleanChatId})缺少只读权限: ${mergedScopes.join(', ')}`)
+          return { ok: false, status: 'unavailable', reason: 'scope_required', missingScopes: mergedScopes, messages: [] }
+        }
+        logger?.debug?.(`dsh-assistant: 飞书对话下钻(${cleanChatId})返回受限: ${clip(parsedMsgs?.error?.message || parsedMsgs?.message || msgRes.stderr, 160)}`)
+        return { ok: false, status: 'unavailable', reason: 'cli_error', messages: [] }
+      }
+      const existingConv = (cached.conversations ?? []).find((c) => c.chatId === cleanChatId)
+      const normalized = normalizeFeishuChatMessages(
+        existingConv
+          ? { chat_id: cleanChatId, name: existingConv.name, chat_mode: existingConv.chatMode, external: existingConv.external }
+          : { chat_id: cleanChatId },
+        parsedMsgs,
+        { selfOpenId: cached.openId, nowMs: now(), maxRecent: safeLimit },
+      )
+      if (!normalized || !normalized.recentMessages.length) {
+        return { ok: true, status: 'exhausted', chatId: cleanChatId, messages: [] }
+      }
+      return {
+        ok: true,
+        status: normalized.recentMessages.length <= 1 ? 'exhausted' : 'ok',
+        chatId: cleanChatId,
+        name: normalized.name,
+        chatMode: normalized.chatMode,
+        lastMessageId: normalized.lastMessageId,
+        lastMessageAt: normalized.lastMessageAt,
+        awaitingMyReply: normalized.awaitingMyReply,
+        mentionedMe: normalized.mentionedMe,
+        messages: normalized.recentMessages,
+      }
+    } catch (err) {
+      const parsedErr = parseCliJson(err?.stdout || err?.stderr)
+      const scopes = extractMissingScopes(parsedErr, `${err?.stdout ?? ''} ${err?.stderr ?? ''} ${err?.message ?? ''}`)
+      if (scopes.length) {
+        const mergedScopes = [...new Set([...(cached.missingScopes ?? []), ...scopes])]
+        cached = { ...cached, imStatus: 'scope_required', missingScopes: mergedScopes }
+        logger?.info?.(`dsh-assistant: 飞书对话下钻(${cleanChatId})缺少只读权限: ${mergedScopes.join(', ')}`)
+        return { ok: false, status: 'unavailable', reason: 'scope_required', missingScopes: mergedScopes, messages: [] }
+      }
+      logger?.debug?.(`dsh-assistant: 飞书对话下钻(${cleanChatId})失败（已安全降级）: ${clip(err?.message ?? err, 160)}`)
+      return { ok: false, status: 'unavailable', reason: 'exec_error', messages: [] }
+    }
+  }
+
   return {
     peek,
     refresh,
+    fetchChatHistory,
     startLogin,
     completeLogin,
     clearCache,

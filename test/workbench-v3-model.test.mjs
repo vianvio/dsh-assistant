@@ -74,7 +74,7 @@ test('Phase 2: Schema v5 -> v6 无损原地迁移保留所有 L1/L2 数据并搬
     // 2. 用新版 store 打开，触发 v5 -> v9 原地无损迁移
     const store = createMemoryStore({ filePath: dbPath, logger: silentLogger })
     try {
-      assert.equal(WORKBENCH_SCHEMA_VERSION, 13)
+      assert.equal(WORKBENCH_SCHEMA_VERSION, 14)
       assert.equal(store.getEvent('ev:1')?.content, 'Alpha 核心项目必须按期交付，保留这条原文。')
       assert.equal(store.getDomain('dom:alpha')?.name, 'Alpha 项目')
       const mat = store.getMatter('mat:1')
