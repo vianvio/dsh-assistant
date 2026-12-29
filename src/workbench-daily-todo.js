@@ -23,7 +23,7 @@
 
 import { randomUUID } from 'node:crypto'
 import { mkdir, writeFile } from 'node:fs/promises'
-import { basename, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { readService, resolveEventBus } from './dsh-context.js'
 import {
   SessionEventKind,
@@ -722,7 +722,21 @@ export function createDailyTodoEngine({
   const service = (name) => readService(ctx, name) ?? null
   const iso = (ms = now()) => new Date(ms).toISOString()
   const systemSchedule = scheduleProvider || (enableSystemSchedule ? createSystemScheduleProvider({ logger, now }) : null)
-  const feishuSource = feishuProvider || (enableFeishuSource ? createFeishuSourceProvider({ logger, now }) : null)
+  const feishuStateDir = store.filePath && store.filePath !== ':memory:'
+    ? join(dirname(store.filePath), 'feishu-bridge')
+    : ''
+  const feishuSource = feishuProvider || (enableFeishuSource
+    ? createFeishuSourceProvider({
+      stateDir: feishuStateDir,
+      onAuthCompleted: (synced) => {
+        if (stopped) return
+        onChanged({ kind: 'feishu_synced', status: synced?.status ?? 'authorized' })
+        if (synced?.status === 'authorized') scheduleEventRefresh('feishu_authorized')
+      },
+      logger,
+      now,
+    })
+    : null)
 
   let started = false
   let stopped = false
@@ -3514,8 +3528,12 @@ export function createDailyTodoEngine({
       includeCalendar,
       includeIm,
       binPath: cfg.dailyTodo?.feishuCliPath || '',
+      forceRelogin: Boolean(opts.forceRelogin),
     })
     onChanged({ kind: 'feishu_auth_started', ok: Boolean(res?.ok) })
+    if (res?.ok && res?.alreadyLoggedIn) {
+      scheduleEventRefresh('feishu_authorized')
+    }
     return res
   }
 
@@ -4731,12 +4749,15 @@ export function createDailyTodoEngine({
     }
     const feishuContext = feishuSource?.peek?.() ?? {
       available: false,
-      binPath: '',
+      authMode: 'session_cookie',
+      browserPath: '',
       status: 'not_installed',
       calendarStatus: 'not_installed',
       imStatus: 'not_installed',
       userName: '',
       openId: '',
+      selfUserId: '',
+      tenant: '',
       brand: 'feishu',
       missingScopes: [],
       pendingAuth: null,
@@ -5511,7 +5532,7 @@ export function createDailyTodoEngine({
       })
     }
 
-    // 启动静默探一次飞书 lark-cli 授权状态与日程/对话缓存（绝不自动弹出登录）
+    // 启动静默探一次飞书本机登录态与日程/对话缓存（绝不自动弹出登录）
     if (feishuSource) {
       const cfg0 = settingsNow()
       void feishuSource.refresh({
@@ -5580,6 +5601,7 @@ export function createDailyTodoEngine({
     if (startupTimer) { clearTimeout(startupTimer); startupTimer = null }
     if (tickTimer) { clearInterval(tickTimer); tickTimer = null }
     if (eventRefreshTimer) { clearTimeout(eventRefreshTimer); eventRefreshTimer = null }
+    try { feishuSource?.dispose?.() } catch (err) { logger?.debug?.(`dsh-assistant: 释放飞书登录轮询器失败: ${err?.message ?? err}`) }
     try { eventDispose?.() } catch (err) { logger?.debug?.(`dsh-assistant: 释放今日待办会话事件订阅失败: ${err?.message ?? err}`) }
     eventDispose = null
     for (const entry of sessionLive.values()) {

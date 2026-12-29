@@ -328,7 +328,7 @@ export function registerWorkbenchTools(ctx, core) {
     },
     {
       name: 'dsh_assistant_daily_todo',
-      description: '管理「今日下一步」（综合全部项目会话、工作决策、日常生活与听记、本机日历/提醒事项、飞书日历与近期飞书对话给出的紧迫度下一步建议）及双主体每日计划/助理代办。支持：list（返回 nextStepPlan 下一步建议、work/life 分组与完整清单）、add（新建工作或生活任务，支持 category="work"|"life"、urgency、whyNow、nextStep、asTemplate）、update（编辑/勾选完成/更新步骤 checklist/已读消红/暂缓/置顶/改分类）、feedback（对建议反馈 not_urgent/defer_evening/defer_tomorrow/pin_now/skip）、authorize_schedule（同步本机 macOS 日历与提醒事项）、feishu_auth_start（获取飞书只读授权链接）、feishu_auth_complete（确认飞书授权并同步日历与对话）、delete、refresh（立即重算全局下一步建议）、promote_ticket（派工单）、模板与计划/代办管理（list_templates / add_template / update_template / delete_template / generate_plan_today / run_routine / list_routine_runs）。',
+      description: '管理「今日下一步」（综合全部项目会话、工作决策、日常生活与听记、本机日历/提醒事项、飞书日历与近期飞书对话给出的紧迫度下一步建议）及双主体每日计划/助理代办。支持：list（返回 nextStepPlan 下一步建议、work/life 分组与完整清单）、add（新建工作或生活任务，支持 category="work"|"life"、urgency、whyNow、nextStep、asTemplate）、update（编辑/勾选完成/更新步骤 checklist/已读消红/暂缓/置顶/改分类）、feedback（对建议反馈 not_urgent/defer_evening/defer_tomorrow/pin_now/skip）、authorize_schedule（同步本机 macOS 日历与提醒事项）、feishu_auth_start（弹出独立浏览器窗口进行飞书扫码登录，免开放平台权限审批）、feishu_auth_complete（确认飞书扫码登录并同步日历与对话）、delete、refresh（立即重算全局下一步建议）、promote_ticket（派工单）、模板与计划/代办管理（list_templates / add_template / update_template / delete_template / generate_plan_today / run_routine / list_routine_runs）。',
       parameters: objectSchema({
         action: {
           type: 'string',

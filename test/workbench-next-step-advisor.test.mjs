@@ -11,7 +11,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -33,11 +33,27 @@ import {
   probeScheduleHelper,
 } from '../src/workbench-system-schedule.js'
 import {
+  buildCookieHeader,
   createFeishuSourceProvider,
+  mergeSetCookies,
   normalizeFeishuCalendarEvents,
   normalizeFeishuChatMessages,
-  resolveLarkCliPath,
+  resolveFeishuLoginBrowser,
 } from '../src/workbench-feishu-source.js'
+import {
+  FEISHU_CMD,
+  FEISHU_MESSAGE_TYPE,
+  decodeChat,
+  decodeFields,
+  decodeMessage,
+  decodeMessageContent,
+  decodePacket,
+  encodeBoolField,
+  encodeBytesField,
+  encodePacket,
+  encodeStringField,
+  encodeVarintField,
+} from '../src/workbench-feishu-proto.js'
 
 const silentLogger = { debug() {}, info() {}, warn() {}, error() {} }
 
@@ -491,52 +507,103 @@ test('S7: 今日下一步有界两轮按需下钻 + SQLite 版本水印缓存防
   assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 14)
   assert.ok(store.getSource('session:v13-keep'), '迁移后不得丢失历史数据')
 
-  // 1b) 验证 createFeishuSourceProvider.fetchChatHistory 真实只读拉取与缺权限短路
-  let feishuCliHistoryCalls = 0
+  // 1b) 验证 createFeishuSourceProvider.fetchChatHistory 基于本机登录态客户端协议只读拉取与过期降级
+  const feishuStateDir = join(dir, 'feishu-bridge-s7')
+  mkdirSync(feishuStateDir, { recursive: true })
+  writeFileSync(join(feishuStateDir, 'cookies.json'), JSON.stringify([
+    { name: 'session', value: 'sess_s7', domain: '.feishu.cn' },
+    { name: 'sl_session', value: 'sl_s7', domain: '.feishu.cn' },
+  ]))
+  writeFileSync(join(feishuStateDir, 'session.json'), JSON.stringify({
+    tenant: 'https://s7.feishu.cn',
+    selfUserId: '90001',
+    userName: 'Vian',
+    brand: 'feishu',
+  }))
+  let feishuGwHistoryCalls = 0
+  let expireS7Session = false
+  const pbOk = (cmd, payload) => {
+    const bytes = encodePacket({ cmd, payload, payloadType: 1 })
+    return {
+      ok: true,
+      status: 200,
+      headers: { getSetCookie: () => [], get: () => null },
+      arrayBuffer: async () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
+    }
+  }
   const realFeishuProv = createFeishuSourceProvider({
-    binPath: '/fake/lark-cli',
+    stateDir: feishuStateDir,
     now: () => fakeNowMs,
     logger: silentLogger,
-    execFileImpl: async (_bin, args) => {
-      if (args[0] === 'im' && args[1] === '+chat-messages-list') {
-        feishuCliHistoryCalls += 1
-        if (args.includes('oc_scope_err')) {
-          const err = new Error('missing scope')
-          err.stdout = JSON.stringify({
-            ok: false,
-            error: {
-              type: 'missing_scope',
-              permission_violations: [{ scope: 'im:message.group_msg:get_as_user' }],
-            },
-          })
-          throw err
-        }
+    fetchImpl: async (url, init = {}) => {
+      const u = String(url)
+      if (u.includes('/suite/passport/auth/is_logged_in/')) {
         return {
-          stdout: JSON.stringify({
-            data: {
-              messages: [
-                { message_id: 'om_h2', msg_type: 'text', create_time: new Date(fakeNowMs - 5 * 60_000).toISOString(), sender: { id: 'ou_a', name: '王总' }, content: JSON.stringify({ text: '那就今天五点前发版' }) },
-                { message_id: 'om_h1', msg_type: 'text', create_time: new Date(fakeNowMs - 20 * 60_000).toISOString(), sender: { id: 'ou_b', name: '李工' }, content: JSON.stringify({ text: '灰度指标全部正常' }) },
-              ],
-            },
-          }),
+          ok: true,
+          status: 200,
+          headers: { getSetCookie: () => [], get: () => null },
+          json: async () => expireS7Session ? { is_logged: false } : { is_logged: true, user: { id: '90001', name: 'Vian' } },
         }
       }
-      throw new Error(`unexpected call: ${args.join(' ')}`)
+      if (u.includes('/im/gateway/')) {
+        const pkt = decodePacket(Buffer.from(init.body))
+        if (pkt.cmd === FEISHU_CMD.PULL_CHATS_BY_IDS) {
+          const chatBuf = Buffer.concat([
+            encodeStringField(1, '7100999'),
+            encodeVarintField(2, 2),
+            encodeStringField(4, '发版确认群'),
+            encodeVarintField(46, 50),
+          ])
+          const entry = Buffer.concat([encodeStringField(1, '7100999'), encodeBytesField(2, chatBuf)])
+          return pbOk(pkt.cmd, encodeBytesField(1, entry))
+        }
+        if (pkt.cmd === FEISHU_CMD.PULL_MESSAGES_BY_POSITIONS) {
+          feishuGwHistoryCalls += 1
+          const m1 = Buffer.concat([
+            encodeStringField(1, 'om_h1'),
+            encodeVarintField(2, FEISHU_MESSAGE_TYPE.TEXT),
+            encodeStringField(3, '88002'),
+            encodeBytesField(5, encodeStringField(1, '灰度指标全部正常')),
+            encodeStringField(10, '7100999'),
+            encodeVarintField(13, 49),
+            encodeVarintField(62, fakeNowMs - 20 * 60_000),
+          ])
+          const m2 = Buffer.concat([
+            encodeStringField(1, 'om_h2'),
+            encodeVarintField(2, FEISHU_MESSAGE_TYPE.TEXT),
+            encodeStringField(3, '88001'),
+            encodeBytesField(5, encodeStringField(1, '那就今天五点前发版')),
+            encodeStringField(10, '7100999'),
+            encodeVarintField(13, 50),
+            encodeVarintField(62, fakeNowMs - 5 * 60_000),
+          ])
+          return pbOk(pkt.cmd, Buffer.concat([
+            encodeBytesField(1, Buffer.concat([encodeVarintField(1, 50), encodeBytesField(2, m2)])),
+            encodeBytesField(1, Buffer.concat([encodeVarintField(1, 49), encodeBytesField(2, m1)])),
+          ]))
+        }
+        if (pkt.cmd === FEISHU_CMD.PULL_CHATTERS_BY_IDS) {
+          return pbOk(pkt.cmd, Buffer.concat([
+            encodeBytesField(1, Buffer.concat([encodeStringField(1, '88001'), encodeBytesField(2, Buffer.concat([encodeStringField(1, '88001'), encodeStringField(2, '王总')]))])),
+            encodeBytesField(1, Buffer.concat([encodeStringField(1, '88002'), encodeBytesField(2, Buffer.concat([encodeStringField(1, '88002'), encodeStringField(2, '李工')]))])),
+          ]))
+        }
+      }
+      throw new Error(`unexpected fetch: ${u}`)
     },
   })
-  const histOk = await realFeishuProv.fetchChatHistory('oc_hist_1')
+  const histOk = await realFeishuProv.fetchChatHistory('7100999')
   assert.equal(histOk.ok, true)
   assert.equal(histOk.status, 'ok')
   assert.equal(histOk.messages.length, 2)
   assert.equal(histOk.messages[0].messageId, 'om_h1', '历史消息应按时间从旧到新排列')
-  const histScopeErr = await realFeishuProv.fetchChatHistory('oc_scope_err')
-  assert.equal(histScopeErr.ok, false)
-  assert.equal(histScopeErr.reason, 'scope_required')
-  const callsBeforeShortCircuit = feishuCliHistoryCalls
-  const histShortCircuit = await realFeishuProv.fetchChatHistory('oc_hist_2')
-  assert.equal(histShortCircuit.reason, 'scope_required')
-  assert.equal(feishuCliHistoryCalls, callsBeforeShortCircuit, '已标记缺权限后应直接短路不再调用 lark-cli')
+  assert.equal(histOk.messages[0].senderName, '李工')
+  assert.equal(histOk.messages[1].senderName, '王总')
+  assert.equal(feishuGwHistoryCalls, 1)
+  expireS7Session = true
+  const histExpired = await realFeishuProv.refresh({ force: true })
+  assert.equal(histExpired.status, 'login_required')
+  realFeishuProv.dispose()
 
   store.updateSettings({
     provider: 'mock-provider',
@@ -1036,27 +1103,113 @@ test('S3: 用户反馈闭环（not_urgent / defer_evening / pin_now / skip）+ H
   }
 })
 
-test('S5: workbench-feishu-source 自动发现 lark-cli、日历/对话归一化、免打扰降级与两步 OAuth 授权缓存', async () => {
-  // 1) 自动发现优先顺序与 nvm 最新版本倒序扫描
-  const foundNvm = resolveLarkCliPath({
-    env: { PATH: '/usr/bin' },
-    homeDir: '/Users/tester',
+test('S5: workbench-feishu-source 纯 Node 客户端协议编解码、跨平台扫码登录、Cookie 自动续期、日历/IM 拉取与按需下钻', async () => {
+  // 1) 跨平台登录浏览器自动发现（macOS / Windows）
+  const foundMacBrowser = resolveFeishuLoginBrowser({
     platform: 'darwin',
-    existsImpl: (p) => p === '/Users/tester/.nvm/versions/node' || p === '/Users/tester/.nvm/versions/node/v26.13.1/bin/lark-cli',
-    readdirImpl: () => ['v20.11.0', 'v26.13.1', 'v22.9.0'],
+    env: {},
+    existsImpl: (p) => p === '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
   })
-  assert.equal(foundNvm, '/Users/tester/.nvm/versions/node/v26.13.1/bin/lark-cli')
+  assert.equal(foundMacBrowser, '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge')
 
-  const foundWin = resolveLarkCliPath({
-    env: { PATH: 'C:\\Windows\\System32', APPDATA: 'C:\\Users\\tester\\AppData\\Roaming' },
-    homeDir: 'C:\\Users\\tester',
+  const foundWinBrowser = resolveFeishuLoginBrowser({
     platform: 'win32',
-    existsImpl: (p) => p === 'C:\\Users\\tester\\AppData\\Roaming\\npm\\lark-cli.cmd',
-    readdirImpl: () => [],
+    env: { ProgramFiles: 'C:\\Program Files', 'ProgramFiles(x86)': 'C:\\Program Files (x86)', LOCALAPPDATA: 'C:\\Users\\tester\\AppData\\Local' },
+    existsImpl: (p) => p === 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
   })
-  assert.equal(foundWin, 'C:\\Users\\tester\\AppData\\Roaming\\npm\\lark-cli.cmd')
+  assert.equal(foundWinBrowser, 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe')
 
-  // 2) 飞书日程归一化：过滤已取消/已拒绝/已结束，保留进行中与即将开始
+  // 2) Set-Cookie 合并（含 Expires 日期逗号不误切）与去重 Cookie 头
+  const merged = mergeSetCookies(
+    [{ name: 'session', value: 'old_sess', domain: '.feishu.cn' }, { name: 'sl_session', value: 'sl_v1', domain: '.feishu.cn' }],
+    [
+      'sl_session=sl_v2; Path=/; Domain=.feishu.cn; Expires=Wed, 21 Oct 2027 07:28:00 GMT; HttpOnly; Secure',
+      'csrf_token=tok_99; Max-Age=3600; Path=/',
+    ],
+    { nowMs: Date.parse('2026-12-25T15:40:00+08:00') },
+  )
+  assert.equal(merged.updated, 2)
+  assert.equal(merged.cookies.find((c) => c.name === 'sl_session')?.value, 'sl_v2')
+  assert.ok(merged.cookies.find((c) => c.name === 'sl_session')?.expires > 1_800_000_000)
+  assert.equal(
+    buildCookieHeader([{ name: 'a', value: '1' }, { name: 'b', value: '2' }, { name: 'a', value: '3' }]),
+    'a=3; b=2',
+  )
+
+  // 3) Protobuf 实体编解码与 proto2 默认值校验（is_remind 默认 true，显式 0 才为免打扰）
+  const defaultChatBuf = Buffer.concat([
+    encodeStringField(1, '7001'),
+    encodeStringField(4, '研发群'),
+    encodeVarintField(2, 2), // GROUP
+  ])
+  const decodedDefaultChat = decodeChat(defaultChatBuf)
+  assert.equal(decodedDefaultChat.isRemind, true, '省略 is_remind 字段时必须按 proto2 默认 true 处理')
+  assert.equal(decodedDefaultChat.chatMode, 'group')
+
+  const mutedChatBuf = Buffer.concat([
+    encodeStringField(1, '7002'),
+    encodeStringField(4, '全员公告群'),
+    encodeVarintField(2, 2),
+    encodeBoolField(27, false),
+  ])
+  assert.equal(decodeChat(mutedChatBuf).isRemind, false)
+
+  const textContentBuf = encodeStringField(1, '<at user_id="90001">Vian</at> 请确认一下 V3.2 发布窗口')
+  const decodedTextContent = decodeMessageContent(FEISHU_MESSAGE_TYPE.TEXT, textContentBuf)
+  assert.equal(decodedTextContent.text, '@Vian 请确认一下 V3.2 发布窗口')
+  assert.deepEqual(decodedTextContent.mentionedUserIds, ['90001'])
+
+  const fileContentBuf = Buffer.concat([encodeStringField(1, 'file_key'), encodeStringField(2, '交付排期.xlsx')])
+  assert.equal(decodeMessageContent(FEISHU_MESSAGE_TYPE.FILE, fileContentBuf).text, '[文件] 交付排期.xlsx')
+
+  const postContentBuf = Buffer.concat([encodeStringField(1, '周报'), encodeStringField(2, '本周已完成两轮下钻改造')])
+  assert.equal(decodeMessageContent(FEISHU_MESSAGE_TYPE.POST, postContentBuf).text, '周报：本周已完成两轮下钻改造')
+
+  // 3b) 若本机装有飞书客户端（macOS /Applications/Lark.app），交叉验证所有 FEISHU_CMD 编号与真实 pb_server.desc 完全一致
+  const larkVersionsDir = '/Applications/Lark.app/Contents/Frameworks/Lark Framework.framework/Versions'
+  if (process.platform === 'darwin' && existsSync(larkVersionsDir)) {
+    const descPath = readdirSync(larkVersionsDir)
+      .sort((a, b) => b.localeCompare(a))
+      .map((v) => join(larkVersionsDir, v, 'Libraries', 'pb_server.desc'))
+      .find((p) => existsSync(p))
+    if (descPath) {
+      const descBuf = readFileSync(descPath)
+      const cmdMap = new Map()
+      for (const fileEntry of decodeFields(descBuf)) {
+        if (fileEntry.field !== 1 || fileEntry.wireType !== 2) continue
+        let pkg = ''
+        const enumBufs = []
+        for (const ff of decodeFields(fileEntry.value)) {
+          if (ff.field === 2 && ff.wireType === 2) pkg = ff.value.toString('utf8')
+          else if (ff.field === 5 && ff.wireType === 2) enumBufs.push(ff.value)
+        }
+        if (pkg !== 'improto') continue
+        for (const eb of enumBufs) {
+          let enumName = ''
+          const vals = []
+          for (const ef of decodeFields(eb)) {
+            if (ef.field === 1 && ef.wireType === 2) enumName = ef.value.toString('utf8')
+            else if (ef.field === 2 && ef.wireType === 2) vals.push(ef.value)
+          }
+          if (enumName !== 'Command') continue
+          for (const vb of vals) {
+            let vn = ''
+            let num = 0
+            for (const vf of decodeFields(vb)) {
+              if (vf.field === 1 && vf.wireType === 2) vn = vf.value.toString('utf8')
+              else if (vf.field === 2 && vf.wireType === 0) num = Number(vf.value)
+            }
+            if (vn) cmdMap.set(vn, num)
+          }
+        }
+      }
+      for (const [cmdName, expectedNum] of Object.entries(FEISHU_CMD)) {
+        assert.equal(cmdMap.get(cmdName), expectedNum, `FEISHU_CMD.${cmdName} 必须与本机 pb_server.desc 一致`)
+      }
+    }
+  }
+
+  // 4) 飞书日程与对话归一化（保持向后兼容 JSON 与协议对象）
   const nowMs = Date.parse('2026-12-25T15:40:00+08:00')
   const feishuEvents = normalizeFeishuCalendarEvents({
     data: {
@@ -1091,260 +1244,354 @@ test('S5: workbench-feishu-source 自动发现 lark-cli、日历/对话归一化
   assert.equal(feishuEvents[0].timingState, 'starting_soon')
   assert.equal(feishuEvents[0].source, 'feishu')
 
-  // 3) 飞书对话归一化：识别单聊待回复、群聊 @我 待回复、自己已回复
   const p2pPending = normalizeFeishuChatMessages(
-    { chat_id: 'oc_p2p_1', name: '张总', chat_mode: 'p2p' },
-    {
-      data: {
-        messages: [
-          {
-            message_id: 'om_1',
-            msg_type: 'text',
-            create_time: new Date(nowMs - 20 * 60_000).toISOString(),
-            sender: { id: 'ou_zhang', name: '张总' },
-            content: JSON.stringify({ text: '医院整包方案下午方便确认一下边界吗？' }),
-          },
-        ],
-      },
-    },
-    { selfOpenId: 'ou_me', nowMs },
+    { chat_id: '71001', name: '张总', chat_mode: 'p2p' },
+    { messages: [{ messageId: 'm1', msgType: 'text', createTimeMs: nowMs - 20 * 60_000, fromId: '88001', senderName: '张总', text: '下午方便确认边界吗？' }] },
+    { selfUserId: '90001', nowMs },
   )
   assert.equal(p2pPending.awaitingMyReply, true)
   assert.equal(p2pPending.lastSenderIsSelf, false)
 
-  const p2pReplied = normalizeFeishuChatMessages(
-    { chat_id: 'oc_p2p_2', name: '李明', chat_mode: 'p2p' },
-    {
-      data: {
-        messages: [
-          {
-            message_id: 'om_2',
-            msg_type: 'text',
-            create_time: new Date(nowMs - 10 * 60_000).toISOString(),
-            sender: { id: 'ou_me', name: '我' },
-            content: JSON.stringify({ text: '好的，晚点发你' }),
-          },
-        ],
+  // 5) 完整独立浏览器扫码登录 + Cookie 自动续期 + 飞书客户端网关只读同步（日历 + IM + 免打扰过滤 + 下钻）
+  const stateDir = mkdtempSync(join(tmpdir(), 'dsh-feishu-bridge-'))
+  try {
+    let browserLaunched = false
+    let browserClosed = false
+    let userScanned = false
+    let gatewayCalls = 0
+    let usePipeFallback = false
+    let useCalendarInstanceFallback = false
+    let sessionExpired = false
+
+    const makeMsgBuf = ({ id, chatId, fromId, position, createTimeMs, text, atUserIds = [] }) => Buffer.concat([
+      encodeStringField(1, id),
+      encodeVarintField(2, FEISHU_MESSAGE_TYPE.TEXT),
+      encodeStringField(3, fromId),
+      encodeVarintField(4, Math.floor(createTimeMs / 1000)),
+      encodeBytesField(5, encodeStringField(1, text)),
+      encodeVarintField(6, 1), // NORMAL
+      encodeStringField(10, chatId),
+      encodeVarintField(13, position),
+      encodeVarintField(62, createTimeMs),
+      ...atUserIds.map((u) => encodeStringField(38, u)),
+    ])
+    const makeChatBuf = ({ id, type, name, isRemind, lastMsgId, lastPos, updateTimeMs }) => Buffer.concat([
+      encodeStringField(1, id),
+      encodeVarintField(2, type),
+      encodeStringField(3, lastMsgId),
+      ...(name ? [encodeStringField(4, name)] : []),
+      encodeVarintField(15, lastPos),
+      encodeVarintField(26, updateTimeMs),
+      ...(isRemind !== undefined ? [encodeBoolField(27, isRemind)] : []),
+      encodeStringField(32, lastMsgId),
+      encodeVarintField(46, lastPos),
+    ])
+    const makeMapEntry = (k, valBuf) => Buffer.concat([encodeStringField(1, k), encodeBytesField(2, valBuf)])
+    const makePosEntry = (pos, msgBuf) => Buffer.concat([encodeVarintField(1, pos), encodeBytesField(2, msgBuf)])
+    const makeFeedCard = (id, rankTimeMs) => Buffer.concat([
+      encodeStringField(1, id),
+      encodeVarintField(2, 1), // CHAT
+      encodeVarintField(10, 1), // NORMAL
+      encodeVarintField(15, rankTimeMs),
+    ])
+    const makeChatterBuf = (id, name) => Buffer.concat([encodeStringField(1, id), encodeStringField(2, name)])
+
+    const p2pChatBuf = makeChatBuf({
+      id: '7100000001',
+      type: 1, // P2P
+      name: '',
+      lastMsgId: '790001',
+      lastPos: 42,
+      updateTimeMs: nowMs - 10 * 60_000,
+    })
+    const mutedGroupBuf = makeChatBuf({
+      id: '7100000002',
+      type: 2, // GROUP
+      name: '免打扰大群',
+      isRemind: false,
+      lastMsgId: '790002',
+      lastPos: 200,
+      updateTimeMs: nowMs - 5 * 60_000,
+    })
+    const activeGroupBuf = makeChatBuf({
+      id: '7100000003',
+      type: 2, // GROUP
+      name: '算力网核心群',
+      lastMsgId: '790003',
+      lastPos: 120,
+      updateTimeMs: nowMs - 15 * 60_000,
+    })
+
+    const p2pMsg1 = makeMsgBuf({
+      id: '790000',
+      chatId: '7100000001',
+      fromId: '88001',
+      position: 41,
+      createTimeMs: nowMs - 40 * 60_000,
+      text: '上次的私有化报价初稿发你了',
+    })
+    const p2pMsg2 = makeMsgBuf({
+      id: '790001',
+      chatId: '7100000001',
+      fromId: '88001',
+      position: 42,
+      createTimeMs: nowMs - 10 * 60_000,
+      text: '请确认一下最新接口清单',
+    })
+    const grpMsg = makeMsgBuf({
+      id: '790003',
+      chatId: '7100000003',
+      fromId: '88002',
+      position: 120,
+      createTimeMs: nowMs - 15 * 60_000,
+      text: '<at user_id="90001">Vian</at> 麻烦确认今天上线窗口',
+      atUserIds: ['90001'],
+    })
+
+    const pbResponse = (cmd, payload) => {
+      const bytes = encodePacket({ cmd, payload, payloadType: 1 })
+      return {
+        ok: true,
+        status: 200,
+        headers: { getSetCookie: () => [], get: () => null },
+        arrayBuffer: async () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
+      }
+    }
+
+    const provider = createFeishuSourceProvider({
+      stateDir,
+      browserPath: '/fake/Chrome',
+      existsImpl: (p) => p === '/fake/Chrome' || existsSync(p),
+      now: () => nowMs,
+      cacheTtlMs: 300_000,
+      loginPollIntervalMs: 60_000, // 单测中手动调用 completeLogin，不依赖后台计时器竞争
+      logger: silentLogger,
+      spawnBrowserImpl: async (_browser, args) => {
+        assert.ok(args.some((a) => a.startsWith('--remote-debugging-port=')))
+        assert.ok(args.some((a) => a.startsWith('--user-data-dir=')))
+        browserLaunched = true
       },
-    },
-    { selfOpenId: 'ou_me', nowMs },
-  )
-  assert.equal(p2pReplied.awaitingMyReply, false)
-
-  const groupMention = normalizeFeishuChatMessages(
-    { chat_id: 'oc_grp_1', name: '算力网核心群', chat_mode: 'group' },
-    {
-      data: {
-        messages: [
-          {
-            message_id: 'om_3',
-            msg_type: 'text',
-            create_time: new Date(nowMs - 30 * 60_000).toISOString(),
-            sender: { id: 'ou_dev', name: '研发A' },
-            mentions: [{ id: 'ou_me', name: '我' }],
-            content: JSON.stringify({ text: '@我 请帮忙拍板一下 V3.2 发布窗口' }),
-          },
-        ],
+      cdpCallImpl: async (_wsUrl, method) => {
+        if (method === 'Runtime.evaluate') {
+          return { result: { value: userScanned ? 'https://acme.feishu.cn/next/messenger/' : 'https://accounts.feishu.cn/accounts/page/login' } }
+        }
+        if (method === 'Network.getCookies') {
+          return {
+            cookies: [
+              { name: 'session', value: 'sess_abc', domain: '.feishu.cn', path: '/', secure: true, httpOnly: true, expires: Math.floor(nowMs / 1000) + 86400 * 300 },
+              { name: 'sl_session', value: 'sl_initial', domain: '.feishu.cn', path: '/', secure: true, httpOnly: true },
+            ],
+          }
+        }
+        if (method === 'Browser.close') {
+          browserClosed = true
+          return {}
+        }
+        return {}
       },
-    },
-    { selfOpenId: 'ou_me', nowMs },
-  )
-  assert.equal(groupMention.mentionedMe, true)
-  assert.equal(groupMention.awaitingMyReply, true)
-
-  // 4) Split-Flow OAuth + 免打扰缺失权限自动降级 + 缓存命中
-  let loggedIn = false
-  let calls = 0
-  let muteFallbackHit = false
-  const provider = createFeishuSourceProvider({
-    binPath: '/fake/lark-cli',
-    now: () => nowMs,
-    cacheTtlMs: 300_000,
-    logger: silentLogger,
-    execFileImpl: async (_bin, args) => {
-      calls += 1
-      if (args[0] === 'auth' && args[1] === 'status') {
-        return {
-          stdout: JSON.stringify({
-            brand: 'feishu',
-            identities: {
-              user: loggedIn
-                ? { status: 'ready', available: true, userName: 'Vian', openId: 'ou_me' }
-                : { status: 'missing', available: false },
-            },
-          }),
+      fetchImpl: async (url, init = {}) => {
+        const urlStr = String(url)
+        if (urlStr.includes('/json/version')) {
+          if (!browserLaunched || browserClosed) return { ok: false, status: 404, json: async () => ({}) }
+          return { ok: true, status: 200, json: async () => ({ webSocketDebuggerUrl: 'ws://127.0.0.1:9333/devtools/browser/1' }) }
         }
-      }
-      if (args[0] === 'auth' && args[1] === 'login' && args.includes('--no-wait')) {
-        return {
-          stdout: JSON.stringify({
-            verification_uri_complete: 'https://open.feishu.cn/device?code=ABC123',
-            device_code: 'dev_code_1',
-            expires_in: 300,
-          }),
-        }
-      }
-      if (args[0] === 'auth' && args[1] === 'login' && args.includes('--device-code')) {
-        loggedIn = true
-        return { stdout: JSON.stringify({ ok: true }) }
-      }
-      if (args[0] === 'calendar' && args[1] === '+agenda') {
-        return {
-          stdout: JSON.stringify({
-            data: {
-              items: [
-                {
-                  event_id: 'evt_1',
-                  summary: '飞书产品同步会',
-                  start_time: { timestamp: String(Math.floor((nowMs + 15 * 60_000) / 1000)) },
-                  end_time: { timestamp: String(Math.floor((nowMs + 60 * 60_000) / 1000)) },
-                },
-              ],
-            },
-          }),
-        }
-      }
-      if (args[0] === 'im' && args[1] === '+chat-list') {
-        if (args.includes('--exclude-muted')) {
-          muteFallbackHit = true
-          const err = new Error('missing scope im:chat.user_setting:read')
-          err.stderr = '{"ok":false,"error":{"missing_scopes":["im:chat.user_setting:read"]}}'
-          throw err
-        }
-        return {
-          stdout: JSON.stringify({
-            data: {
-              chats: [{ chat_id: 'oc_p2p_1', name: '张总', chat_mode: 'p2p', chat_status: 'normal' }],
-            },
-          }),
-        }
-      }
-      if (args[0] === 'im' && args[1] === '+chat-messages-list') {
-        return {
-          stdout: JSON.stringify({
-            data: {
-              messages: [
-                {
-                  message_id: 'om_1',
-                  msg_type: 'text',
-                  create_time: new Date(nowMs - 15 * 60_000).toISOString(),
-                  sender: { id: 'ou_zhang', name: '张总' },
-                  content: JSON.stringify({ text: '请确认一下最新接口清单' }),
-                },
-              ],
-            },
-          }),
-        }
-      }
-      throw new Error(`unexpected lark-cli call: ${args.join(' ')}`)
-    },
-  })
-
-  const s0 = await provider.refresh()
-  assert.equal(s0.available, true)
-  assert.equal(s0.status, 'login_required')
-
-  const started = await provider.startLogin()
-  assert.equal(started.ok, true)
-  assert.equal(started.verificationUrl, 'https://open.feishu.cn/device?code=ABC123')
-  assert.equal(provider.peek().pendingAuth?.deviceCode, 'dev_code_1')
-
-  const completed = await provider.completeLogin({ deviceCode: started.deviceCode })
-  assert.equal(completed.ok, true)
-  assert.equal(muteFallbackHit, true, '缺少免打扰过滤权限时应自动降级并成功拉取活跃对话')
-  assert.equal(completed.feishu.status, 'authorized')
-  assert.equal(completed.feishu.userName, 'Vian')
-  assert.equal(completed.feishu.events.length, 1)
-  assert.equal(completed.feishu.conversations.length, 1)
-  assert.equal(completed.feishu.conversations[0].awaitingMyReply, true)
-
-  const callsAfterSync = calls
-  await provider.refresh()
-  assert.equal(calls, callsAfterSync, 'TTL 内刷新应直接命中缓存')
-
-  // 5) 回归：兼容 lark-cli calendar +agenda 返回 start_time.datetime/end_time.datetime，并在 im +chat-messages-list
-  //    非零退出报 missing_scope（含 contact:user.base:readonly）时正确提取 missingScopes 与 imStatus='scope_required'
-  const dtEvents = normalizeFeishuCalendarEvents(
-    {
-      ok: true,
-      data: [
-        {
-          event_id: 'evt_ended_dt',
-          summary: '已结束早会',
-          start_time: { datetime: new Date(nowMs - 180 * 60_000).toISOString(), timezone: 'Asia/Shanghai' },
-          end_time: { datetime: new Date(nowMs - 60 * 60_000).toISOString(), timezone: 'Asia/Shanghai' },
-        },
-        {
-          event_id: 'evt_soon_dt',
-          summary: '下午评审会',
-          start_time: { datetime: new Date(nowMs + 20 * 60_000).toISOString(), timezone: 'Asia/Shanghai' },
-          end_time: { datetime: new Date(nowMs + 80 * 60_000).toISOString(), timezone: 'Asia/Shanghai' },
-        },
-      ],
-    },
-    nowMs,
-  )
-  assert.equal(dtEvents.length, 1, '已结束的 datetime 格式日程必须被过滤')
-  assert.equal(dtEvents[0].id, 'feishu:evt_soon_dt')
-  assert.equal(dtEvents[0].timingState, 'starting_soon')
-  assert.ok(dtEvents[0].startAt && dtEvents[0].endAt)
-
-  let msgCalls = 0
-  const scopeProvider = createFeishuSourceProvider({
-    binPath: '/fake/lark-cli',
-    now: () => nowMs,
-    logger: silentLogger,
-    execFileImpl: async (_bin, args) => {
-      if (args[0] === 'auth' && args[1] === 'status') {
-        return { stdout: JSON.stringify({ brand: 'feishu', identities: { user: { status: 'ready', available: true, userName: 'Vian', openId: 'ou_me' } } }) }
-      }
-      if (args[0] === 'calendar' && args[1] === '+agenda') {
-        return { stdout: JSON.stringify({ ok: true, data: [] }) }
-      }
-      if (args[0] === 'im' && args[1] === '+chat-list') {
-        return {
-          stdout: JSON.stringify({
+        if (urlStr.includes('/json/list')) {
+          if (!browserLaunched || browserClosed) return { ok: false, status: 404, json: async () => [] }
+          return {
             ok: true,
-            data: {
-              chats: [
-                { chat_id: 'oc_1', name: 'A', chat_mode: 'p2p', chat_status: 'normal' },
-                { chat_id: 'oc_2', name: 'B', chat_mode: 'group', chat_status: 'normal' },
-              ],
-            },
-          }),
+            status: 200,
+            json: async () => [{
+              type: 'page',
+              url: userScanned ? 'https://acme.feishu.cn/next/messenger/' : 'https://accounts.feishu.cn/accounts/page/login',
+              webSocketDebuggerUrl: 'ws://127.0.0.1:9333/devtools/page/1',
+            }],
+          }
         }
-      }
-      if (args[0] === 'im' && args[1] === '+chat-messages-list') {
-        msgCalls += 1
-        const err = new Error('missing scope')
-        err.stdout = JSON.stringify({
-          ok: false,
-          error: {
-            type: 'authorization',
-            subtype: 'missing_scope',
-            missing_scopes: ['im:message.group_msg:get_as_user', 'im:message.p2p_msg:get_as_user', 'im:message.reactions:read', 'contact:user.base:readonly'],
-          },
-        })
-        throw err
-      }
-      if (args[0] === 'auth' && args[1] === 'login') {
-        const scopeIdx = args.indexOf('--scope')
-        const requested = String(args[scopeIdx + 1] || '')
-        assert.match(requested, /im:message\.p2p_msg:get_as_user/u)
-        assert.match(requested, /im:message\.group_msg:get_as_user/u)
-        assert.match(requested, /contact:user\.base:readonly/u)
-        return { stdout: JSON.stringify({ verification_uri_complete: 'https://open.feishu.cn/device?code=XYZ', device_code: 'dc_2', expires_in: 300 }) }
-      }
-      throw new Error(`unexpected: ${args.join(' ')}`)
-    },
-  })
-  const scopedRes = await scopeProvider.refresh({ includeCalendar: true, includeIm: true, force: true })
-  assert.equal(scopedRes.imStatus, 'scope_required')
-  assert.ok(scopedRes.missingScopes.includes('im:message.p2p_msg:get_as_user'))
-  assert.ok(scopedRes.missingScopes.includes('contact:user.base:readonly'))
-  assert.ok(msgCalls >= 1)
-  const relogin = await scopeProvider.startLogin({ includeCalendar: true, includeIm: true })
-  assert.equal(relogin.ok, true)
+        if (urlStr.includes('/suite/passport/auth/is_logged_in/')) {
+          assert.match(String(init.headers?.cookie || ''), /session=sess_abc/u)
+          return {
+            ok: true,
+            status: 200,
+            headers: {
+              getSetCookie: () => sessionExpired ? [] : ['sl_session=sl_renewed; Path=/; Domain=.feishu.cn; Max-Age=31536000'],
+              get: () => null,
+            },
+            json: async () => sessionExpired
+              ? { is_logged: false }
+              : { is_logged: true, user: { id: '90001', name: 'Vian' } },
+          }
+        }
+        if (urlStr.includes('/im/gateway/')) {
+          gatewayCalls += 1
+          const reqPkt = decodePacket(Buffer.from(init.body))
+          const cmd = reqPkt.cmd
+          if (cmd === FEISHU_CMD.WEB_LIST_CALENDARS) {
+            const cal = Buffer.concat([encodeStringField(1, 'cal_primary'), encodeBoolField(10, true), encodeStringField(15, '工作主日历')])
+            return pbResponse(cmd, encodeBytesField(1, cal))
+          }
+          if (cmd === FEISHU_CMD.WEB_LIST_FIRST_SCREEN_CALENDAR_EVENTS) {
+            if (useCalendarInstanceFallback) return pbResponse(cmd, Buffer.alloc(0))
+            const ev = Buffer.concat([
+              encodeStringField(1, 'evt_proto_1'),
+              encodeStringField(4, 'cal_primary'),
+              encodeVarintField(19, 2), // CONFIRMED
+              encodeVarintField(24, 2), // ACCEPT
+              encodeVarintField(25, Math.floor((nowMs + 15 * 60_000) / 1000)),
+              encodeVarintField(27, Math.floor((nowMs + 60 * 60_000) / 1000)),
+              encodeStringField(29, '飞书产品同步会'),
+              encodeBytesField(32, encodeStringField(1, '飞书会议室 A')),
+            ])
+            const resultObj = encodeBytesField(1, ev)
+            return pbResponse(cmd, encodeBytesField(1, makeMapEntry('cal_primary', resultObj)))
+          }
+          if (cmd === FEISHU_CMD.WEB_LIST_CALENDAR_EVENTS) {
+            return pbResponse(cmd, Buffer.alloc(0))
+          }
+          if (cmd === FEISHU_CMD.LIST_CALENDAR_LIST) {
+            const cal = Buffer.concat([encodeStringField(1, 'cal_primary'), encodeStringField(2, '工作主日历'), encodeBoolField(16, true), encodeBoolField(17, true)])
+            return pbResponse(cmd, encodeBytesField(1, cal))
+          }
+          if (cmd === FEISHU_CMD.PULL_CALENDAR_INSTANCES) {
+            const span = Buffer.concat([
+              encodeVarintField(1, Math.floor((nowMs + 25 * 60_000) / 1000)),
+              encodeVarintField(2, Math.floor((nowMs + 55 * 60_000) / 1000)),
+            ])
+            const inst = Buffer.concat([
+              encodeStringField(1, 'evt_inst_fallback'),
+              encodeStringField(2, '兜底实例评审会'),
+              encodeVarintField(9, 2),
+              encodeBytesField(22, span),
+            ])
+            return pbResponse(cmd, encodeBytesField(1, inst))
+          }
+          if (cmd === FEISHU_CMD.PULL_FEED_CARDS) {
+            if (usePipeFallback) return pbResponse(cmd, Buffer.alloc(0))
+            const resp = Buffer.concat([
+              encodeBytesField(1, makeMapEntry('7100000001', p2pChatBuf)),
+              encodeBytesField(1, makeMapEntry('7100000002', mutedGroupBuf)),
+              encodeBytesField(1, makeMapEntry('7100000003', activeGroupBuf)),
+              encodeBytesField(2, makeMapEntry('790001', p2pMsg2)),
+              encodeBytesField(2, makeMapEntry('790003', grpMsg)),
+              encodeBytesField(3, makeFeedCard('7100000002', nowMs - 5 * 60_000)),
+              encodeBytesField(3, makeFeedCard('7100000001', nowMs - 10 * 60_000)),
+              encodeBytesField(3, makeFeedCard('7100000003', nowMs - 15 * 60_000)),
+            ])
+            return pbResponse(cmd, resp)
+          }
+          if (cmd === FEISHU_CMD.PULL_MULTI_PIPE_PACKETS) {
+            const innerPkt = encodePacket({
+              cmd: FEISHU_CMD.PUSH_GROUP_MESSAGE_READ_STATE,
+              payload: encodeStringField(1, '7100000001'),
+            })
+            const grp = Buffer.concat([
+              encodeBytesField(1, encodeStringField(1, 'FEED')),
+              encodeBytesField(2, innerPkt),
+              encodeBoolField(3, false),
+              encodeVarintField(4, 999),
+            ])
+            return pbResponse(cmd, encodeBytesField(1, grp))
+          }
+          if (cmd === FEISHU_CMD.PULL_CHATS_BY_IDS) {
+            const wanted = new Set(decodeFields(reqPkt.payload).filter((f) => f.field === 1 && f.wireType === 2).map((f) => f.value.toString('utf8')))
+            const chatMap = { '7100000001': p2pChatBuf, '7100000002': mutedGroupBuf, '7100000003': activeGroupBuf }
+            const entries = [...wanted].filter((id) => chatMap[id]).map((id) => encodeBytesField(1, makeMapEntry(id, chatMap[id])))
+            return pbResponse(cmd, Buffer.concat(entries))
+          }
+          if (cmd === FEISHU_CMD.PULL_MESSAGES_BY_POSITIONS) {
+            const rawStr = reqPkt.payload.toString('utf8')
+            if (rawStr.includes('7100000001')) {
+              return pbResponse(cmd, Buffer.concat([
+                encodeBytesField(1, makePosEntry(41, p2pMsg1)),
+                encodeBytesField(1, makePosEntry(42, p2pMsg2)),
+              ]))
+            }
+            return pbResponse(cmd, encodeBytesField(1, makePosEntry(120, grpMsg)))
+          }
+          if (cmd === FEISHU_CMD.PULL_CHATTERS_BY_IDS) {
+            return pbResponse(cmd, Buffer.concat([
+              encodeBytesField(1, makeMapEntry('88001', makeChatterBuf('88001', '张总'))),
+              encodeBytesField(1, makeMapEntry('88002', makeChatterBuf('88002', '研发A'))),
+            ]))
+          }
+          throw new Error(`unexpected gateway cmd: ${cmd}`)
+        }
+        throw new Error(`unexpected fetch url: ${urlStr}`)
+      },
+    })
+
+    try {
+      const s0 = await provider.refresh()
+      assert.equal(s0.available, true)
+      assert.equal(s0.status, 'login_required')
+
+      const started = await provider.startLogin()
+      assert.equal(started.ok, true)
+      assert.equal(started.mode, 'browser_qr')
+      assert.equal(browserLaunched, true)
+      assert.equal(provider.peek().pendingAuth?.mode, 'browser_qr')
+
+      // 未扫码前点击完成应提示尚未完成
+      const notYet = await provider.completeLogin()
+      assert.equal(notYet.ok, false)
+
+      // 模拟手机扫码进入飞书并完成同步
+      userScanned = true
+      const completed = await provider.completeLogin()
+      assert.equal(completed.ok, true)
+      assert.equal(browserClosed, true, '扫码捕获 Cookie 后应自动关闭临时登录浏览器')
+      assert.equal(completed.feishu.status, 'authorized')
+      assert.equal(completed.feishu.userName, 'Vian')
+      assert.equal(completed.feishu.selfUserId, '90001')
+      assert.equal(completed.feishu.tenant, 'https://acme.feishu.cn')
+      assert.deepEqual(completed.feishu.missingScopes, [])
+      assert.equal(completed.feishu.events.length, 1)
+      assert.equal(completed.feishu.events[0].title, '飞书产品同步会')
+      assert.equal(completed.feishu.events[0].calendarName, '工作主日历')
+      assert.equal(completed.feishu.conversations.length, 2, '免打扰大群(is_remind=false)应被自动过滤，保留单聊与未免打扰群聊')
+      const dmConv = completed.feishu.conversations.find((c) => c.chatId === '7100000001')
+      assert.ok(dmConv, '单聊应进入活跃对话')
+      assert.equal(dmConv.name, '张总', '单聊无群名时应自动解析对方联系人姓名')
+      assert.equal(dmConv.awaitingMyReply, true)
+      const grpConv = completed.feishu.conversations.find((c) => c.chatId === '7100000003')
+      assert.ok(grpConv?.mentionedMe, '群聊 @我 应被正确识别')
+      assert.equal(grpConv?.awaitingMyReply, true)
+
+      // TTL 缓存命中（0 额外网关调用）
+      const callsAfterSync = gatewayCalls
+      await provider.refresh()
+      assert.equal(gatewayCalls, callsAfterSync, 'TTL 内刷新应直接命中缓存')
+
+      // 按需下钻：单聊多条消息返回 ok，单条消息返回 exhausted，且零权限拦截
+      const drillDm = await provider.fetchChatHistory('7100000001', { limit: 10, lookbackHours: 72 })
+      assert.equal(drillDm.ok, true)
+      assert.equal(drillDm.status, 'ok')
+      assert.equal(drillDm.messages.length, 2)
+      assert.equal(drillDm.messages[0].senderName, '张总')
+      assert.equal(drillDm.messages[1].text, '请确认一下最新接口清单')
+
+      const drillSingle = await provider.fetchChatHistory('7100000003', { limit: 10, lookbackHours: 72 })
+      assert.equal(drillSingle.ok, true)
+      assert.equal(drillSingle.status, 'exhausted', '仅 1 条消息时应返回 exhausted 供外层写负缓存')
+
+      // 降级验证：PULL_FEED_CARDS 为空时走 FEED pipe + PULL_CHATS_BY_IDS；Web 日历为空时走 PULL_CALENDAR_INSTANCES
+      usePipeFallback = true
+      useCalendarInstanceFallback = true
+      const fallbackRes = await provider.refresh({ force: true })
+      assert.equal(fallbackRes.status, 'authorized')
+      assert.equal(fallbackRes.events[0]?.title, '兜底实例评审会')
+      assert.equal(fallbackRes.conversations.length, 1)
+      assert.equal(fallbackRes.conversations[0].chatId, '7100000001')
+
+      // 会话失效后应安全回落 login_required
+      sessionExpired = true
+      const expiredRes = await provider.refresh({ force: true })
+      assert.equal(expiredRes.status, 'login_required')
+    } finally {
+      provider.dispose()
+    }
+  } finally {
+    rmSync(stateDir, { recursive: true, force: true })
+  }
 })
 
 test('S6: 飞书日历去重、待回复飞书对话融入下一步建议、宠物临近提醒、HTTP 路由与小助理工具闭环', async () => {
@@ -1412,7 +1659,8 @@ test('S6: 飞书日历去重、待回复飞书对话融入下一步建议、宠�
 
   let feishuState = {
     available: true,
-    binPath: '/fake/lark-cli',
+    authMode: 'session_cookie',
+    browserPath: '/fake/Chrome',
     status: 'login_required',
     calendarStatus: 'login_required',
     imStatus: 'login_required',

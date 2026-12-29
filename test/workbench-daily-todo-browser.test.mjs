@@ -109,13 +109,13 @@ test('Daily Todo (Real Headless Chrome E2E): 三分区首屏、快速添加、�
       }
     },
   })
-  // 模拟 macOS 已授权日历（但提醒未授权，验证横幅不再滞留）+ 飞书待两步 OAuth 授权流程
+  // 模拟 macOS 日历与提醒事项均已授权（验证横幅不再滞留）+ 飞书待独立浏览器扫码登录流程
   const mockScheduleProvider = {
     supported: true,
     peek: () => ({
       supported: true,
       calendarStatus: 'authorized',
-      remindersStatus: 'permission_required',
+      remindersStatus: 'authorized',
       events: [],
       reminders: [],
       lastSyncedAt: new Date().toISOString(),
@@ -126,12 +126,14 @@ test('Daily Todo (Real Headless Chrome E2E): 三分区首屏、快速添加、�
   }
   let mockFeishuState = {
     available: true,
-    binPath: '/fake/lark-cli',
+    authMode: 'session_cookie',
+    browserPath: '/fake/Chrome',
     status: 'login_required',
     calendarStatus: 'login_required',
     imStatus: 'login_required',
     userName: '',
     openId: '',
+    selfUserId: '',
     brand: 'feishu',
     missingScopes: [],
     pendingAuth: null,
@@ -147,13 +149,13 @@ test('Daily Todo (Real Headless Chrome E2E): 三分区首屏、快速添加、�
       mockFeishuState = {
         ...mockFeishuState,
         pendingAuth: {
-          verificationUrl: 'https://open.feishu.cn/device?code=E2E',
-          deviceCode: 'dc_e2e',
-          scopes: ['calendar:calendar.event:read', 'im:chat:read', 'im:message:readonly'],
+          mode: 'browser_qr',
+          port: 9333,
+          loginUrl: 'https://www.feishu.cn/messenger/',
           expiresAt: new Date(Date.now() + 300_000).toISOString(),
         },
       }
-      return { ok: true, verificationUrl: mockFeishuState.pendingAuth.verificationUrl, deviceCode: 'dc_e2e', expiresIn: 300, feishu: mockFeishuState }
+      return { ok: true, mode: 'browser_qr', loginUrl: mockFeishuState.pendingAuth.loginUrl, port: 9333, expiresIn: 300, feishu: mockFeishuState }
     },
     completeLogin: async () => {
       const startIso = new Date(Date.now() + 90 * 60_000).toISOString()
@@ -734,16 +736,16 @@ test('Daily Todo (Real Headless Chrome E2E): 三分区首屏、快速添加、�
     hasFeishuAuthBanner: true,
   })
 
-  // 点击「飞书授权并同步」→ 出现外链与「我已授权，立即同步」→ 点击完成同步 → 横幅消失并渲染飞书日程芯片与待回复对话
+  // 点击「飞书扫码登录」→ 出现「我已扫码，立即同步」→ 点击完成同步 → 横幅消失并渲染飞书日程芯片与待回复对话
   await browser.evaluate(`(() => {
     const sr = document.querySelector('#app > div').shadowRoot
-    const btn = [...sr.querySelectorAll('[data-wb-feishu-auth-banner] button')].find((b) => b.textContent.includes('飞书授权'))
+    const btn = [...sr.querySelectorAll('[data-wb-feishu-auth-banner] button')].find((b) => b.textContent.includes('飞书扫码登录'))
     btn.click()
   })()`)
-  await waitUntil(`document.querySelector('#app > div')?.shadowRoot?.querySelector('[data-wb-feishu-auth-banner] a')?.getAttribute('href') === 'https://open.feishu.cn/device?code=E2E'`)
+  await waitUntil(`document.querySelector('#app > div')?.shadowRoot?.querySelector('[data-wb-feishu-auth-banner]')?.textContent?.includes('我已扫码，立即同步')`)
   await browser.evaluate(`(() => {
     const sr = document.querySelector('#app > div').shadowRoot
-    const btn = [...sr.querySelectorAll('[data-wb-feishu-auth-banner] button')].find((b) => b.textContent.includes('我已授权'))
+    const btn = [...sr.querySelectorAll('[data-wb-feishu-auth-banner] button')].find((b) => b.textContent.includes('我已扫码'))
     btn.click()
   })()`)
   await waitUntil(`!document.querySelector('#app > div')?.shadowRoot?.querySelector('[data-wb-feishu-auth-banner]')`)

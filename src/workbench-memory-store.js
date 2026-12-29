@@ -158,9 +158,9 @@ export const DEFAULT_SETTINGS = Object.freeze({
     lifeContext: '', // 主人个人与生活节奏说明（如作息、接娃、家庭安排、个人重点）
     includeAppleCalendar: true, // macOS 只读接入本机日历（未授权绝不自动弹窗）
     includeAppleReminders: true, // macOS 只读接入本机提醒事项
-    includeFeishuCalendar: true, // 飞书日历只读接入（基于本机 lark-cli 个人授权）
+    includeFeishuCalendar: true, // 飞书日历只读接入（基于本机飞书登录态协议，免开放平台权限审批）
     includeFeishuIm: true, // 飞书近期重要对话只读接入（单聊与活跃未免打扰群聊）
-    feishuCliPath: '', // 可选自定义 lark-cli 路径（留空自动发现）
+    feishuCliPath: '', // 可选自定义扫码登录浏览器路径（向后兼容旧字段名，留空自动发现 Chrome/Edge）
     alertUrgentViaPet: true, // 高紧迫下一步联动桌面宠物气泡轻提醒
     autoRefreshOnEvents: true, // 会话阻塞/录音消化/完成主建议后防抖重算
   },

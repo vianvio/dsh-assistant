@@ -4576,13 +4576,22 @@ export function mountWorkbench(element, options = {}) {
     })
   }
 
-  async function startFeishuAuth() {
+  async function startFeishuAuth({ forceRelogin = false } = {}) {
     return runBusy('feishuAuth', async () => {
       try {
-        const res = await api('/todos/feishu/auth/start', { method: 'POST', body: {} })
+        const res = await api('/todos/feishu/auth/start', {
+          method: 'POST',
+          body: forceRelogin ? { forceRelogin: true } : {},
+        })
         await loadState({ silent: true })
         if (state.modal?.kind === 'settings') renderModal()
-        if (res?.ok && res.verificationUrl) {
+        if (res?.ok && res.alreadyLoggedIn) {
+          const evCount = arr(res?.feishu?.events).length
+          const chatCount = arr(res?.feishu?.conversations).length
+          toast(`飞书登录态有效，已同步（日程 ${evCount} · 近期对话 ${chatCount}）`)
+        } else if (res?.ok && res.mode === 'browser_qr') {
+          toast('已弹出独立浏览器窗口，请用飞书手机端扫码登录（登录成功后自动同步）')
+        } else if (res?.ok && res.verificationUrl) {
           try {
             window.open(res.verificationUrl, '_blank', 'noopener,noreferrer')
           } catch (openErr) {
@@ -4590,10 +4599,10 @@ export function mountWorkbench(element, options = {}) {
           }
           toast('已生成飞书授权页，浏览器确认后请点击「我已授权，立即同步」')
         } else {
-          toast(`发起飞书授权失败：${res?.error || '请确认本机已安装并初始化 lark-cli'}`)
+          toast(`发起飞书扫码登录失败：${res?.error || '请确认本机已安装 Chrome 或 Edge 浏览器'}`)
         }
       } catch (err) {
-        toast(`发起飞书授权失败：${err.message}`)
+        toast(`发起飞书扫码登录失败：${err.message}`)
       }
     })
   }
@@ -4613,7 +4622,7 @@ export function mountWorkbench(element, options = {}) {
           const chatCount = arr(res?.feishu?.conversations).length
           toast(`已同步飞书（日程 ${evCount} · 近期对话 ${chatCount}）`)
         } else {
-          toast(res?.error ? `飞书授权未完成：${res.error}` : '尚未检测到飞书授权完成，请在浏览器确认后再试')
+          toast(res?.error ? `飞书登录未完成：${res.error}` : '尚未检测到飞书扫码登录完成，请在弹出窗口扫码后再试')
         }
       } catch (err) {
         toast(`同步飞书失败：${err.message}`)
@@ -5386,7 +5395,9 @@ export function mountWorkbench(element, options = {}) {
       ))
     }
 
-    const feishuHasPendingAuth = Boolean(feishuCtx.pendingAuth?.verificationUrl)
+    const feishuPendingUrl = feishuCtx.pendingAuth?.verificationUrl || ''
+    const feishuIsBrowserQr = feishuCtx.pendingAuth?.mode === 'browser_qr'
+    const feishuHasPendingAuth = Boolean(feishuPendingUrl || feishuIsBrowserQr)
     const feishuNeedsScope = feishuCtx.status === 'authorized' && arr(feishuCtx.missingScopes).length > 0
     const needsFeishuAuth = Boolean(
       feishuCtx.available
@@ -5397,17 +5408,19 @@ export function mountWorkbench(element, options = {}) {
     if (needsFeishuAuth) {
       blocks.push(el('div', { class: 'wb-banner is-info', dataset: { wbFeishuAuthBanner: 'true' } },
         el('span', {
-          text: feishuHasPendingAuth
-            ? '请在浏览器中完成飞书只读授权，确认后点击右侧同步日历与对话'
-            : feishuNeedsScope
-              ? '飞书日历或对话缺少部分只读权限，补充授权后即可自动纳入排序'
-              : '接入飞书日历与近期重要对话，可将飞书会议和待回复单聊/@提及纳入下一步建议',
+          text: feishuIsBrowserQr
+            ? '已在独立浏览器窗口打开飞书扫码页，扫码进入飞书后自动同步（或点击右侧立即同步）'
+            : feishuPendingUrl
+              ? '请在浏览器中完成飞书只读授权，确认后点击右侧同步日历与对话'
+              : feishuNeedsScope
+                ? '飞书日历或对话缺少部分只读权限，补充授权后即可自动纳入排序'
+                : '扫码登录本机飞书（免开放平台权限审批），将飞书会议和待回复单聊/@提及纳入下一步建议',
         }),
         el('div', { class: 'wb-action-row' },
-          feishuHasPendingAuth ? el('a', {
+          feishuPendingUrl ? el('a', {
             class: 'wb-btn is-subtle is-sm',
             attrs: {
-              href: feishuCtx.pendingAuth.verificationUrl,
+              href: feishuPendingUrl,
               target: '_blank',
               rel: 'noopener noreferrer',
             },
@@ -5418,14 +5431,14 @@ export function mountWorkbench(element, options = {}) {
               class: 'wb-btn is-primary is-sm',
               type: 'button',
               disabled: Boolean(state.busy.feishuAuth),
-              text: state.busy.feishuAuth ? '同步中…' : '我已授权，立即同步',
+              text: state.busy.feishuAuth ? '同步中…' : (feishuIsBrowserQr ? '我已扫码，立即同步' : '我已授权，立即同步'),
               onClick: () => void completeFeishuAuth(),
             })
             : el('button', {
               class: 'wb-btn is-primary is-sm',
               type: 'button',
               disabled: Boolean(state.busy.feishuAuth),
-              text: state.busy.feishuAuth ? '正在生成授权…' : '飞书授权并同步',
+              text: state.busy.feishuAuth ? '正在打开扫码窗口…' : '飞书扫码登录',
               onClick: () => void startFeishuAuth(),
             }),
           el('button', {
@@ -10900,18 +10913,24 @@ export function mountWorkbench(element, options = {}) {
         : '待授权读取'
     const feishuCtx = state.snapshot?.dailyTodo?.nextStepPlan?.feishuContext ?? {}
     const feishuPendingUrl = feishuCtx.pendingAuth?.verificationUrl || ''
+    const feishuIsBrowserQr = feishuCtx.pendingAuth?.mode === 'browser_qr'
+    const feishuHasPendingAuth = Boolean(feishuPendingUrl || feishuIsBrowserQr)
     const feishuMissing = arr(feishuCtx.missingScopes)
     const feishuStatusText = !feishuCtx.available
-      ? '未检测到 lark-cli'
+      ? '未检测到 Chrome / Edge'
       : feishuCtx.status === 'disabled'
         ? '已关闭'
         : feishuCtx.status === 'authorized' && feishuMissing.length > 0
           ? `缺少 ${feishuMissing.length} 项权限`
           : feishuCtx.status === 'authorized'
-            ? `已授权${feishuCtx.userName ? ` · ${feishuCtx.userName}` : ''}（日程 ${arr(feishuCtx.events).length} · 对话 ${arr(feishuCtx.conversations).length}）`
-            : feishuPendingUrl
-              ? '等待浏览器确认授权'
-              : '待飞书个人授权'
+            ? `已登录${feishuCtx.userName ? ` · ${feishuCtx.userName}` : ''}（日程 ${arr(feishuCtx.events).length} · 对话 ${arr(feishuCtx.conversations).length}）`
+            : feishuIsBrowserQr
+              ? '等待独立浏览器扫码登录'
+              : feishuPendingUrl
+                ? '等待浏览器确认授权'
+                : feishuCtx.status === 'error'
+                  ? '同步异常（可重试）'
+                  : '待飞书扫码登录'
     return el('section', { class: 'wb-form-group', dataset: { settingsSection: 'daily' } },
       settingsHeading(ICONS.checklist, '下一步建议与生活节奏'),
       el('label', { class: 'wb-field' },
@@ -10987,7 +11006,7 @@ export function mountWorkbench(element, options = {}) {
       }) : null,
       el('div', { class: 'wb-settings-divider' }),
       el('div', { class: 'wb-section-head' },
-        el('span', { class: 'wb-field-label', text: '飞书日历与对话（只读 · 基于本机 lark-cli）' }),
+        el('span', { class: 'wb-field-label', text: '飞书日历与对话（只读 · 本机登录态协议，免权限审批）' }),
         el('span', { class: 'wb-pill', text: feishuStatusText }),
       ),
       toggleRow('读取飞书日历日程（Feishu Calendar）', d.dailyTodoFeishuCalendar, (v) => { d.dailyTodoFeishuCalendar = v }, { focusKey: 'set-daily-feishu-cal' }),
@@ -11002,12 +11021,12 @@ export function mountWorkbench(element, options = {}) {
           },
           text: '打开飞书授权页 ↗',
         }) : null,
-        feishuPendingUrl
+        feishuHasPendingAuth
           ? el('button', {
             class: 'wb-btn is-primary is-sm',
             type: 'button',
             disabled: Boolean(state.busy.feishuAuth),
-            text: state.busy.feishuAuth ? '同步中…' : '我已授权，立即同步',
+            text: state.busy.feishuAuth ? '同步中…' : (feishuIsBrowserQr ? '我已扫码，立即同步' : '我已授权，立即同步'),
             onClick: () => void completeFeishuAuth(),
           })
           : el('button', {
@@ -11016,10 +11035,19 @@ export function mountWorkbench(element, options = {}) {
             disabled: Boolean(state.busy.feishuAuth),
             text: state.busy.feishuAuth
               ? '处理中…'
-              : (feishuCtx.status === 'authorized' && feishuMissing.length === 0 ? '立即同步飞书日程与对话' : '飞书授权并同步'),
+              : (feishuCtx.status === 'authorized' && feishuMissing.length === 0 ? '立即同步飞书日程与对话' : '飞书扫码登录'),
             onClick: () => void (feishuCtx.status === 'authorized' && feishuMissing.length === 0 ? completeFeishuAuth() : startFeishuAuth()),
           }),
-      ) : el('p', { class: 'wb-hint', text: '未检测到本机 lark-cli，安装并配置后即可只读接入飞书日历与近期重要对话。' }),
+        feishuCtx.status === 'authorized' && !feishuHasPendingAuth
+          ? el('button', {
+            class: 'wb-btn is-ghost is-sm',
+            type: 'button',
+            disabled: Boolean(state.busy.feishuAuth),
+            text: '重新扫码登录',
+            onClick: () => void startFeishuAuth({ forceRelogin: true }),
+          })
+          : null,
+      ) : el('p', { class: 'wb-hint', text: '未检测到本机 Chrome / Edge / Chromium 浏览器，安装后即可扫码登录只读接入飞书日历与近期重要对话。' }),
       el('div', { class: 'wb-settings-divider' }),
       (() => {
         const cloud = state.snapshot?.cloudSync ?? {}
