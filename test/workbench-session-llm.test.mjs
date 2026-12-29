@@ -2021,3 +2021,125 @@ test('星河启智兼容：PROJECT_NOT_FOUND 判定为不可恢复错误，分�
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('固定分析会话抗取消竞态：等待旧回合真正停稳、严格忽略旧回合延迟 turn/end(aborted)，并在失效队列积压时自动轮换', async () => {
+  const dir = makeTmpDir('dsh-analysis-cancel-race-')
+  const analysisDir = join(dir, HIDDEN_ANALYSIS_DIR_NAME)
+  const store = createMemoryStore({ filePath: ':memory:', logger: silentLogger })
+  try {
+    const host = createMockDshHost()
+    const created = await host.ctx.sessionController.create({ cwd: analysisDir })
+    const sid1 = created.sessionId
+    store.setMeta(ANALYSIS_SESSION_META_KEY, {
+      sessionId: sid1,
+      title: DEFAULT_ANALYSIS_SESSION_TITLE,
+      cwd: analysisDir,
+      provider: 'antigravity-bridge',
+      model: 'gemini-4-neon',
+      modelBound: true,
+      turnCount: 5,
+      lastCursor: 56,
+    })
+
+    // 1) 复现真实 DSH 时序：上一轮（turn 6）仍在运行，cancel 异步耗时 40ms 才发出 turn/end(aborted) 并把 running 置 false；
+    //    同时模拟 prompt 入队后仍有旧 turn 6 的延迟 interrupted/aborted 事件落到总线上，紧接着真实 DSH 按
+    //    turn/start(turn=7) → user/message(rpcId) → assistant/message(turn=7) → turn/end(turn=7) 顺序完成。
+    const sess1 = host.sessions.get(sid1)
+    sess1.running = true
+    let cancelCompletedAt = 0
+    let promptSubmittedAt = 0
+
+    host.ctx.sessionController.cancel = ({ sessionId }) => {
+      host.cancelledSessions.push(sessionId)
+      setTimeout(() => {
+        const s = host.sessions.get(sessionId)
+        if (s) {
+          s.running = false
+          cancelCompletedAt = Date.now()
+          const seq = s.events.length
+          const ev = { type: 'turn/end', seq, time: Date.now(), data: { turn: 6, reason: { kind: 'aborted', reason: { kind: 'user' } } } }
+          s.events.push(ev)
+          host.ctx.root.emit('session/event', { id: sessionId, header: s.header }, ev)
+        }
+      }, 40)
+      return { accepted: true }
+    }
+
+    host.ctx.sessionController.prompt = async (req) => {
+      promptSubmittedAt = Date.now()
+      const s = host.sessions.get(req.sessionId)
+      const text = req.content.filter((p) => p.type === 'text').map((p) => p.text).join('\n')
+      const emitEv = (type, data) => {
+        const seq = s.events.length
+        const ev = { type, seq, time: Date.now(), data }
+        s.events.push(ev)
+        host.ctx.root.emit('session/event', { id: req.sessionId, header: s.header }, ev)
+      }
+      queueMicrotask(() => {
+        // 即使在 prompt 提交后仍有一条来自旧 turn 6 的延迟 aborted 事件，也绝不可误杀本轮！
+        emitEv('assistant/message', {
+          turn: 6,
+          step: 1,
+          interrupted: true,
+          message: { role: 'assistant', content: [{ type: 'reasoning', text: 'stale turn 6' }] },
+        })
+        emitEv('turn/end', { turn: 6, reason: { kind: 'aborted', reason: { kind: 'user' } } })
+        // 真实 DSH 顺序：先 turn/start(turn=7)，再 user/message(rpcId=req.requestId)，再回复与 turn/end(turn=7)
+        emitEv('turn/start', { turn: 7 })
+        emitEv('user/message', {
+          role: 'user',
+          source: { kind: 'user', rpcId: req.requestId },
+          content: [{ type: 'text', text }],
+        })
+        emitEv('assistant/message', {
+          turn: 7,
+          step: 1,
+          message: { role: 'assistant', content: [{ type: 'text', text: '{"situationSummary":"ok","recommendations":[]}' }] },
+          usage: { inputTokens: 120, outputTokens: 30, totalTokens: 150 },
+        })
+        emitEv('turn/end', { turn: 7, reason: { kind: 'completed' } })
+      })
+      return { accepted: true }
+    }
+
+    const channel = createAnalysisSessionChannel({
+      ctx: host.ctx,
+      store,
+      analysisWorkspaceDir: analysisDir,
+      logger: silentLogger,
+    })
+
+    const res1 = await channel.generate({
+      role: 'daily_todo_plan',
+      provider: 'antigravity-bridge',
+      model: 'gemini-4-neon',
+      system: '输出 JSON',
+      prompt: '评估今日下一步',
+    })
+    assert.equal(res1.text, '{"situationSummary":"ok","recommendations":[]}')
+    assert.ok(cancelCompletedAt > 0 && promptSubmittedAt >= cancelCompletedAt, '必须在旧回合取消真正空闲后再提交新 prompt')
+
+    // 2) 若固定分析会话存在失效排队指令（state.queue 非空），应自动轮换新建干净会话并成功完成
+    const rawState = host.ctx.sessionController.state.bind(host.ctx.sessionController)
+    host.ctx.sessionController.state = async ({ sessionId }) => {
+      const base = await rawState({ sessionId })
+      if (sessionId === sid1) {
+        return { ...base, queue: [{ id: 'orphan-queued-1' }] }
+      }
+      return base
+    }
+    const res2 = await channel.generate({
+      role: 'daily_todo_plan',
+      provider: 'antigravity-bridge',
+      model: 'gemini-4-neon',
+      system: '输出 JSON',
+      prompt: '再次评估',
+    })
+    assert.equal(res2.text, '{"situationSummary":"ok","recommendations":[]}')
+    assert.notEqual(res2.sessionId, sid1, '存在失效排队指令时应自动轮换新建干净分析会话')
+    assert.equal(host.createCount, 2)
+  } finally {
+    store.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

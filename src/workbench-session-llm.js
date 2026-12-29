@@ -313,6 +313,26 @@ function extractUserRpcId(event) {
     ?? null
 }
 
+function matchesUserRequestEvent(event, requestId) {
+  if (!event || !requestId) return false
+  const rpcId = extractUserRpcId(event)
+  if (rpcId !== null && rpcId !== undefined && String(rpcId).trim() !== '') {
+    return String(rpcId) === String(requestId)
+  }
+  const content = event?.data?.message?.content ?? event?.data?.content
+  const marker = `[dsh-assistant-analysis-turn:${requestId}`
+  if (typeof content === 'string') return content.includes(marker)
+  if (Array.isArray(content)) {
+    return content.some((part) => typeof part?.text === 'string' && part.text.includes(marker))
+  }
+  return false
+}
+
+function numericTurn(event) {
+  const turn = Number(event?.data?.turn)
+  return Number.isSafeInteger(turn) && turn >= 0 ? turn : null
+}
+
 function eventSessionId(session) {
   if (typeof session === 'string') return session
   return String(session?.header?.id ?? session?.id ?? '')
@@ -716,6 +736,7 @@ export function createAnalysisSessionChannel({
         return {
           cursor: Number.isSafeInteger(st?.cursor) ? st.cursor : -1,
           running: Boolean(st?.running),
+          queueLength: Array.isArray(st?.queue) ? st.queue.length : 0,
         }
       } catch (err) {
         if (isUnrecoverableSessionError(err)) {
@@ -733,7 +754,7 @@ export function createAnalysisSessionChannel({
         const snap = await q.readSession(sessionId)
         const events = Array.isArray(snap?.events) ? snap.events : []
         const lastSeq = events.length ? numericSeq(events[events.length - 1]) : -1
-        return { cursor: lastSeq ?? -1, running: false }
+        return { cursor: lastSeq ?? -1, running: false, queueLength: 0 }
       } catch (err) {
         if (isUnrecoverableSessionError(err)) {
           throw channelError(String(err?.code ?? 'SESSION_NOT_FOUND'), err?.message ?? '固定分析会话已不存在', {
@@ -744,7 +765,7 @@ export function createAnalysisSessionChannel({
         logger?.debug?.(`dsh-assistant: 读取固定分析会话历史游标失败: ${err?.message ?? err}`)
       }
     }
-    return { cursor: -1, running: false }
+    return { cursor: -1, running: false, queueLength: 0 }
   }
 
   async function cancelSessionBestEffort(sessionId, reason) {
@@ -755,6 +776,50 @@ export function createAnalysisSessionChannel({
     } catch (err) {
       logger?.debug?.(`dsh-assistant: 取消固定分析会话回合跳过（${reason}）: ${err?.message ?? err}`)
     }
+  }
+
+  /**
+   * 取消正在运行的残留回合，并等待宿主真正发出 turn/end 且 state.running 归零，
+   * 防止旧回合异步收尾的 turn/end(aborted) 串入下一轮新请求引发误取消。
+   */
+  async function cancelAndWaitUntilIdle(sessionId, reason, { maxWaitMs = 6_000, pollIntervalMs = 100, signal = null } = {}) {
+    await cancelSessionBestEffort(sessionId, reason)
+    let state = await readBaselineState(sessionId, signal)
+    if (!state.running) return state
+
+    const bus = resolveEventBus(ctx)
+    const deadline = Date.now() + Math.max(200, maxWaitMs)
+    let sawTurnEnd = false
+    let unsub = null
+    if (bus && typeof bus.on === 'function') {
+      try {
+        const d = bus.on('session/event', (session, event) => {
+          if (eventSessionId(session) !== sessionId) return
+          if (String(event?.type ?? '') === 'turn/end') sawTurnEnd = true
+        }, { global: true })
+        unsub = typeof d === 'function' ? d : null
+      } catch (err) {
+        logger?.debug?.(`dsh-assistant: 等待分析会话空闲订阅跳过: ${err?.message ?? err}`)
+      }
+    }
+    try {
+      while (state.running && Date.now() < deadline && !disposed && !signal?.aborted) {
+        const sleepMs = sawTurnEnd ? 20 : Math.min(pollIntervalMs, Math.max(15, deadline - Date.now()))
+        await new Promise((r) => {
+          const t = setTimeout(r, sleepMs)
+          t.unref?.()
+        })
+        sawTurnEnd = false
+        state = await readBaselineState(sessionId, signal)
+      }
+    } finally {
+      try {
+        unsub?.()
+      } catch (err) {
+        logger?.debug?.(`dsh-assistant: 清理分析会话空闲等待订阅跳过: ${err?.message ?? err}`)
+      }
+    }
+    return state
   }
 
   async function executeSingleTurn({
@@ -780,19 +845,39 @@ export function createAnalysisSessionChannel({
     const wrappedPrompt = buildAnalysisTurnPrompt({ role, system, prompt, turnId: requestId })
 
     let baseline = await readBaselineState(sessionId, opController.signal)
+    if (baseline.queueLength > 0) {
+      logger?.warn?.(`dsh-assistant: 固定分析会话 ${sessionId} 存在 ${baseline.queueLength} 条失效排队指令，轮换新建干净会话`)
+      await cancelSessionBestEffort(sessionId, 'dirty_queue_rotate')
+      throw channelError('analysis_session_dirty_queue', '固定后台分析会话存在积压的失效队列指令，已触发自动轮换', {
+        sessionId,
+        requestId,
+        queueLength: baseline.queueLength,
+        recreateSession: true,
+      })
+    }
     if (baseline.running) {
       logger?.warn?.(`dsh-assistant: 固定分析会话 ${sessionId} 上一轮仍在运行，先执行取消清理`)
-      await cancelSessionBestEffort(sessionId, 'stale_running_turn')
-      baseline = await readBaselineState(sessionId, opController.signal)
+      baseline = await cancelAndWaitUntilIdle(sessionId, 'stale_running_turn', { maxWaitMs: 6_000, signal: opController.signal })
+      if (baseline.running || baseline.queueLength > 0) {
+        logger?.warn?.(`dsh-assistant: 固定分析会话 ${sessionId} 取消旧回合后仍未空闲（running=${baseline.running}, queue=${baseline.queueLength}），自动轮换重建`)
+        throw channelError('analysis_session_stuck', '固定后台分析会话上一轮取消后仍未空闲，已触发自动轮换', {
+          sessionId,
+          requestId,
+          recreateSession: true,
+        })
+      }
     }
     const baselineSeq = baseline.cursor
 
     let matchedUserSeq = null
+    let currentTurnNum = null
+    let matchedTurnNum = null
     let turnStarted = false
     let lastObservedSeq = baselineSeq
     let promptAccepted = false
     let turnCountRecorded = false
     let willRecreateSession = false
+    let needsCancelDrain = false
     const assistantMessages = []
     let turnUsage = null
     let disposeBus = null
@@ -823,6 +908,7 @@ export function createAnalysisSessionChannel({
 
     const onAbort = () => {
       opController.abort()
+      needsCancelDrain = true
       void cancelSessionBestEffort(sessionId, 'caller_aborted')
       finishErr(channelError('llm_aborted', '模型调用被取消', { sessionId, requestId }))
     }
@@ -837,6 +923,7 @@ export function createAnalysisSessionChannel({
     const effectiveTimeout = Math.max(100, Number(timeoutMs ?? turnTimeoutMs) || DEFAULT_ANALYSIS_TURN_TIMEOUT_MS)
     timer = setTimeout(() => {
       opController.abort()
+      needsCancelDrain = true
       void cancelSessionBestEffort(sessionId, 'timeout')
       finishErr(channelError('llm_timeout', `后台分析会话响应超时（${Math.round(effectiveTimeout / 1000)}s）`, {
         sessionId,
@@ -854,25 +941,36 @@ export function createAnalysisSessionChannel({
       if (seq !== null && seq > lastObservedSeq) lastObservedSeq = seq
       if (seq !== null && seq <= baselineSeq) return
 
+      if (type === 'turn/start') {
+        const turnNum = numericTurn(event)
+        if (turnNum !== null) currentTurnNum = turnNum
+        if (matchedUserSeq !== null) {
+          turnStarted = true
+          if (matchedTurnNum === null && turnNum !== null) matchedTurnNum = turnNum
+        }
+        return
+      }
+
       if (type === 'user/message') {
-        const rpcId = extractUserRpcId(event)
-        if (rpcId === requestId) {
+        if (matchesUserRequestEvent(event, requestId)) {
           matchedUserSeq = seq ?? baselineSeq
+          turnStarted = true
+          matchedTurnNum = currentTurnNum
           assistantMessages.length = 0
           turnUsage = null
         }
         return
       }
 
-      const lowerSeq = matchedUserSeq ?? baselineSeq
-      if (seq !== null && seq <= lowerSeq) return
-
-      if (type === 'turn/start') {
-        turnStarted = true
-        return
-      }
+      // 必须先观测到归属本次 requestId 的 user/message 才受理后续助手输出与 turn/end，
+      // 彻底杜绝上一轮延迟送达的 assistant/message(interrupted) 或 turn/end(aborted) 误杀当前分析。
+      if (matchedUserSeq === null) return
+      if (seq !== null && seq <= matchedUserSeq) return
+      const evTurn = numericTurn(event)
+      if (matchedTurnNum !== null && evTurn !== null && evTurn < matchedTurnNum) return
 
       if (type === 'approval/asked') {
+        needsCancelDrain = true
         void cancelSessionBestEffort(sessionId, 'approval_asked')
         finishErr(channelError('analysis_session_blocked', '后台分析会话触发了工具审批请求，已自动取消本轮', {
           sessionId,
@@ -908,6 +1006,7 @@ export function createAnalysisSessionChannel({
           return
         }
         if (kind === 'blocked') {
+          needsCancelDrain = true
           void cancelSessionBestEffort(sessionId, 'turn_blocked')
           finishErr(channelError('analysis_session_blocked', '后台分析会话被阻塞（等待外部审批或输入）', { sessionId, requestId, reason }))
           return
@@ -980,10 +1079,12 @@ export function createAnalysisSessionChannel({
       } else if (typeof ctrl.wait === 'function') {
         const waited = await ctrl.wait({ sessionId, afterSeq: baselineSeq, timeoutMs: effectiveTimeout }, opController.signal)
         if (waited?.reason === 'timeout') {
+          needsCancelDrain = true
           void cancelSessionBestEffort(sessionId, 'wait_timeout')
           throw channelError('llm_timeout', `后台分析会话等待超时（${Math.round(effectiveTimeout / 1000)}s）`, { sessionId, requestId })
         }
         if (waited?.reason === 'input-required') {
+          needsCancelDrain = true
           void cancelSessionBestEffort(sessionId, 'wait_input_required')
           throw channelError('analysis_session_blocked', '后台分析会话进入等待人工输入态，已自动取消', { sessionId, requestId })
         }
@@ -1117,6 +1218,14 @@ export function createAnalysisSessionChannel({
         disposeBus?.()
       } catch (err) {
         logger?.debug?.(`dsh-assistant: 释放分析会话事件监听失败: ${err?.message ?? err}`)
+      }
+      // 在释放串行锁前等待已取消回合真正停稳，避免把正在收尾的旧回合泄漏给队列里的下一笔调用
+      if (needsCancelDrain && !disposed) {
+        try {
+          await cancelAndWaitUntilIdle(sessionId, 'post_turn_drain', { maxWaitMs: 4_000 })
+        } catch (drainErr) {
+          logger?.debug?.(`dsh-assistant: 回收取消中的分析回合跳过: ${drainErr?.message ?? drainErr}`)
+        }
       }
     }
   }
