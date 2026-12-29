@@ -806,8 +806,7 @@ export function createAnalysisSessionChannel({
       while (state.running && Date.now() < deadline && !disposed && !signal?.aborted) {
         const sleepMs = sawTurnEnd ? 20 : Math.min(pollIntervalMs, Math.max(15, deadline - Date.now()))
         await new Promise((r) => {
-          const t = setTimeout(r, sleepMs)
-          t.unref?.()
+          setTimeout(r, sleepMs)
         })
         sawTurnEnd = false
         state = await readBaselineState(sessionId, signal)
@@ -931,7 +930,6 @@ export function createAnalysisSessionChannel({
         timeoutMs: effectiveTimeout,
       }))
     }, effectiveTimeout)
-    timer.unref?.()
 
     const onSessionEvent = (session, event) => {
       if (settled) return
